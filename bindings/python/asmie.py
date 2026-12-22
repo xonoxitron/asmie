@@ -30,6 +30,7 @@ __version__ = "0.1.0"
 __all__ = [
     "AsmieError",
     "CpuInfo",
+    "ModelConfig",
     "MemoryBudget",
     "PerfStats",
     "AsmieModel",
@@ -75,6 +76,9 @@ __all__ = [
 # ============================================================================
 
 OK = 0
+ERR_OOM = -2
+ERR_BOUNDS = -8
+ERR_STATE = -10
 
 # asmie_format_t
 FMT_AUTO = 0
@@ -108,6 +112,10 @@ SPEC_NONE = 0
 SPEC_NGRAM = 1
 SPEC_LAYERSKIP = 2
 SPEC_DRAFT_MODEL = 3
+
+# asmie_io_flags
+IO_FLAG_READONLY = 1 << 0
+IO_FLAG_XIP = 1 << 1
 
 # asmie_file_flags
 FILE_FLAG_XIP_READY = 1 << 0
@@ -516,6 +524,15 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.asmie_format_name.argtypes = [ctypes.c_int]
     lib.asmie_format_name.restype = ctypes.c_char_p
 
+    # In-memory / XIP IO
+    lib.asmie_io_from_memory.argtypes = [
+        ctypes.POINTER(_CAsmieIo),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_uint32,
+    ]
+    lib.asmie_io_from_memory.restype = ctypes.c_int
+
     # Model loading / freeing / export
     lib.asmie_load_default_options.argtypes = []
     lib.asmie_load_default_options.restype = _CAsmieLoadOptions
@@ -526,6 +543,13 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
         ctypes.POINTER(_CAsmieLoadOptions),
     ]
     lib.asmie_model_load_file.restype = ctypes.c_int
+
+    lib.asmie_model_load_io.argtypes = [
+        ctypes.POINTER(_CAsmieModel),
+        ctypes.POINTER(_CAsmieIo),
+        ctypes.POINTER(_CAsmieLoadOptions),
+    ]
+    lib.asmie_model_load_io.restype = ctypes.c_int
 
     lib.asmie_model_free.argtypes = [ctypes.POINTER(_CAsmieModel)]
     lib.asmie_model_free.restype = None
@@ -706,6 +730,23 @@ class CpuInfo:
 
 
 @dataclasses.dataclass(frozen=True)
+class ModelConfig:
+    arch: int
+    weight_dtype: str
+    vocab_size: int
+    hidden_size: int
+    intermediate_size: int
+    n_layers: int
+    n_heads: int
+    n_kv_heads: int
+    head_dim: int
+    max_seq_len: int
+    n_experts: int
+    n_experts_used: int
+    kv_lora_rank: int
+
+
+@dataclasses.dataclass(frozen=True)
 class MemoryBudget:
     activation_peak_bytes: int
     kv_cache_bytes: int
@@ -795,7 +836,7 @@ class AsmieModel:
 
     def __init__(
         self,
-        path: Union[str, os.PathLike],
+        path: Optional[Union[str, os.PathLike]] = None,
         *,
         fmt: int = FMT_AUTO,
         use_mmap: bool = True,
@@ -804,10 +845,17 @@ class AsmieModel:
         config_json_path: Optional[Union[str, os.PathLike]] = None,
         tokenizer_path: Optional[Union[str, os.PathLike]] = None,
         lib_path: Optional[Union[str, os.PathLike]] = None,
+        _skip_load: bool = False,
     ) -> None:
         self._lib = load_library(lib_path)
         self._model = _CAsmieModel()
+        self._mem_buf = None
         self._closed = True
+
+        if _skip_load:
+            return
+        if path is None:
+            raise ValueError("AsmieModel requires `path` (or use AsmieModel.from_bytes(data))")
 
         opts = self._lib.asmie_load_default_options()
         opts.format = int(fmt)
@@ -830,6 +878,41 @@ class AsmieModel:
         _check(self._lib, st, f"asmie_model_load_file({path})")
         self._closed = False
 
+    @classmethod
+    def from_bytes(
+        cls,
+        data: Union[bytes, bytearray, memoryview],
+        *,
+        fmt: int = FMT_AUTO,
+        verify_crc: bool = True,
+        lib_path: Optional[Union[str, os.PathLike]] = None,
+    ) -> "AsmieModel":
+        """Load a model directly from an in-memory buffer (zero-copy XIP style)."""
+        raw_bytes = bytes(data)
+        if not raw_bytes:
+            raise ValueError("from_bytes() requires non-empty model bytes")
+        inst = cls(lib_path=lib_path, _skip_load=True)
+        buf = ctypes.create_string_buffer(raw_bytes, len(raw_bytes))
+        io = _CAsmieIo()
+        st = inst._lib.asmie_io_from_memory(
+            ctypes.byref(io),
+            ctypes.cast(buf, ctypes.c_void_p),
+            len(raw_bytes),
+            IO_FLAG_READONLY | IO_FLAG_XIP,
+        )
+        _check(inst._lib, st, "asmie_io_from_memory")
+
+        opts = inst._lib.asmie_load_default_options()
+        opts.format = int(fmt)
+        opts.verify_crc = 1 if verify_crc else 0
+        st = inst._lib.asmie_model_load_io(
+            ctypes.byref(inst._model), ctypes.byref(io), ctypes.byref(opts)
+        )
+        _check(inst._lib, st, "asmie_model_load_io")
+        inst._mem_buf = buf  # Pin memory for lifetime of model
+        inst._closed = False
+        return inst
+
     def __enter__(self) -> "AsmieModel":
         return self
 
@@ -842,11 +925,32 @@ class AsmieModel:
     def close(self) -> None:
         if not getattr(self, "_closed", True):
             self._lib.asmie_model_free(ctypes.byref(self._model))
+            self._mem_buf = None
             self._closed = True
 
     def _ensure_open(self) -> None:
         if self._closed:
-            raise AsmieError(-10, "AsmieModel is closed")
+            raise AsmieError(ERR_STATE, "AsmieModel is closed")
+
+    @property
+    def config(self) -> ModelConfig:
+        self._ensure_open()
+        c = self._model.cfg
+        return ModelConfig(
+            arch=int(c.arch),
+            weight_dtype=dtype_name(int(c.weight_dtype), self._lib),
+            vocab_size=int(c.vocab_size),
+            hidden_size=int(c.hidden_size),
+            intermediate_size=int(c.intermediate_size),
+            n_layers=int(c.n_layers),
+            n_heads=int(c.n_heads),
+            n_kv_heads=int(c.n_kv_heads),
+            head_dim=int(c.head_dim),
+            max_seq_len=int(c.max_seq_len),
+            n_experts=int(c.n_experts),
+            n_experts_used=int(c.n_experts_used),
+            kv_lora_rank=int(c.kv_lora_rank),
+        )
 
     @property
     def vocab_size(self) -> int:
@@ -910,33 +1014,44 @@ class AsmieModel:
         self._ensure_open()
         raw = text.encode("utf-8")
         cap = max(len(raw) + 16, 64)
-        buf = (ctypes.c_int32 * cap)()
-        out_count = ctypes.c_size_t(0)
-        st = self._lib.asmie_tokenize(
-            ctypes.byref(self._model.tokenizer),
-            raw,
-            len(raw),
-            buf,
-            cap,
-            ctypes.byref(out_count),
-            bool(add_bos),
-        )
-        _check(self._lib, st, "asmie_tokenize")
-        return [int(buf[i]) for i in range(out_count.value)]
+        for _ in range(4):
+            buf = (ctypes.c_int32 * cap)()
+            out_count = ctypes.c_size_t(0)
+            st = self._lib.asmie_tokenize(
+                ctypes.byref(self._model.tokenizer),
+                raw,
+                len(raw),
+                buf,
+                cap,
+                ctypes.byref(out_count),
+                bool(add_bos),
+            )
+            if st == OK:
+                return [int(buf[i]) for i in range(out_count.value)]
+            if st not in (ERR_BOUNDS, ERR_OOM):
+                _check(self._lib, st, "asmie_tokenize")
+            cap = max(out_count.value + 16, cap * 2 + 32)
+        raise AsmieError(ERR_BOUNDS, "asmie_tokenize: output buffer exceeded retry limit")
 
     def detokenize(self, token_id: int) -> str:
         self._ensure_open()
-        buf = ctypes.create_string_buffer(256)
-        out_len = ctypes.c_size_t(0)
-        st = self._lib.asmie_detokenize(
-            ctypes.byref(self._model.tokenizer),
-            int(token_id),
-            buf,
-            len(buf),
-            ctypes.byref(out_len),
-        )
-        _check(self._lib, st, "asmie_detokenize")
-        return buf.raw[: out_len.value].decode("utf-8", errors="replace")
+        cap = 256
+        for _ in range(3):
+            buf = ctypes.create_string_buffer(cap)
+            out_len = ctypes.c_size_t(0)
+            st = self._lib.asmie_detokenize(
+                ctypes.byref(self._model.tokenizer),
+                int(token_id),
+                buf,
+                cap,
+                ctypes.byref(out_len),
+            )
+            if st == OK:
+                return buf.raw[: out_len.value].decode("utf-8", errors="replace")
+            if st != ERR_BOUNDS:
+                _check(self._lib, st, "asmie_detokenize")
+            cap = max(out_len.value + 16, cap * 2)
+        raise AsmieError(ERR_BOUNDS, "asmie_detokenize: piece length exceeded buffer limit")
 
     def export_asmie(
         self,
@@ -969,12 +1084,15 @@ class AsmieContext:
         kv_sink_len: int = 0,
         isa_force_mask: int = 0,
         enable_fused_ops: bool = True,
+        stream_buf_bytes: int = 0,
         speculative: Union[int, str] = SPEC_NONE,
         spec_draft_k: int = 4,
         spec_exit_layer: int = 0,
+        spec_draft_model: Optional[AsmieModel] = None,
     ) -> None:
         model._ensure_open()
         self._model = model
+        self._draft_model = spec_draft_model
         self._lib = model._lib
         self._ctx_ptr = ctypes.POINTER(_CAsmieCtx)()
         self._closed = True
@@ -987,9 +1105,16 @@ class AsmieContext:
         params.kv_sink_len = int(kv_sink_len)
         params.isa_force_mask = int(isa_force_mask)
         params.enable_fused_ops = 1 if enable_fused_ops else 0
+        params.stream_buf_bytes = int(stream_buf_bytes)
         params.spec.mode = _resolve_spec(speculative)
         params.spec.draft_k = int(spec_draft_k)
         params.spec.draft_exit_layer = int(spec_exit_layer)
+        if spec_draft_model is not None:
+            spec_draft_model._ensure_open()
+            params.spec.mode = SPEC_DRAFT_MODEL
+            params.spec.draft_model = ctypes.cast(
+                ctypes.byref(spec_draft_model._model), ctypes.c_void_p
+            )
 
         st = self._lib.asmie_ctx_create(
             ctypes.byref(self._ctx_ptr),
@@ -1016,7 +1141,7 @@ class AsmieContext:
 
     def _ensure_open(self) -> None:
         if self._closed or not self._ctx_ptr:
-            raise AsmieError(-10, "AsmieContext is closed")
+            raise AsmieError(ERR_STATE, "AsmieContext is closed")
 
     @property
     def backend_name(self) -> str:
@@ -1060,6 +1185,8 @@ class AsmieContext:
     def eval_batch(self, tokens: Sequence[int], pos0: int) -> List[float]:
         self._ensure_open()
         n = len(tokens)
+        if n == 0:
+            raise ValueError("eval_batch() requires at least 1 token")
         arr = (ctypes.c_int32 * n)(*(int(t) for t in tokens))
         logits_ptr = ctypes.POINTER(ctypes.c_float)()
         st = self._lib.asmie_eval_batch(
@@ -1085,18 +1212,29 @@ class AsmieContext:
     ) -> str:
         """Generate text from `prompt`, optionally streaming each token piece via `on_token`."""
         self._ensure_open()
+        if max_tokens <= 0:
+            return ""
         chunks: List[str] = []
+        cb_error: List[BaseException] = []
 
         @_ASMIE_TOKEN_CB
         def _cb(token_id: int, piece_ptr: bytes, piece_len: int, _uctx: int) -> int:
-            raw_bytes = ctypes.string_at(piece_ptr, piece_len) if piece_ptr and piece_len > 0 else b""
-            piece = raw_bytes.decode("utf-8", errors="replace")
-            chunks.append(piece)
-            if on_token is not None:
-                cont = on_token(int(token_id), piece)
-                if cont is False:
-                    return 1
-            return 0
+            try:
+                raw_bytes = (
+                    ctypes.string_at(piece_ptr, piece_len)
+                    if piece_ptr and piece_len > 0
+                    else b""
+                )
+                piece = raw_bytes.decode("utf-8", errors="replace")
+                chunks.append(piece)
+                if on_token is not None:
+                    cont = on_token(int(token_id), piece)
+                    if cont is False:
+                        return 1
+                return 0
+            except BaseException as exc:
+                cb_error.append(exc)
+                return 1
 
         gp = self._lib.asmie_gen_default_params()
         gp.max_new_tokens = int(max_tokens)
@@ -1114,6 +1252,8 @@ class AsmieContext:
         st = self._lib.asmie_generate_text(
             self._ctx_ptr, prompt_bytes, len(prompt_bytes), ctypes.byref(gp)
         )
+        if cb_error:
+            raise cb_error[0]
         _check(self._lib, st, "asmie_generate_text")
         return "".join(chunks)
 
@@ -1132,8 +1272,14 @@ class AsmieContext:
     ) -> List[int]:
         """Generate raw token IDs from a sequence of prompt token IDs."""
         self._ensure_open()
+        if max_tokens <= 0:
+            return []
         n_prompt = len(prompt_tokens)
-        in_arr = (ctypes.c_int32 * n_prompt)(*(int(t) for t in prompt_tokens))
+        in_arr = (
+            (ctypes.c_int32 * n_prompt)(*(int(t) for t in prompt_tokens))
+            if n_prompt > 0
+            else (ctypes.c_int32 * 1)(0)
+        )
         out_arr = (ctypes.c_int32 * max_tokens)()
         n_gen = ctypes.c_uint32(0)
 

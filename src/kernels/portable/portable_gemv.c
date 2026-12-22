@@ -23,9 +23,23 @@ static void asmie_k4_scale_min(uint32_t j, const uint8_t *q,
  * 1. Vector Dot Products (11 Kernels)
  * ============================================================================ */
 
+static void asmie_zero_f32_rows(float *y, size_t m) {
+    size_t r;
+    for (r = 0U; r < m; ++r) {
+        y[r] = 0.0f;
+    }
+}
+
 void asmie_portable_vec_dot_f32(float *out, const float *w, const float *x, size_t n) {
     float acc = 0.0f;
     size_t i;
+    if (out == NULL) {
+        return;
+    }
+    if (n == 0U || w == NULL || x == NULL) {
+        *out = 0.0f;
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         acc += w[i] * x[i];
     }
@@ -35,6 +49,13 @@ void asmie_portable_vec_dot_f32(float *out, const float *w, const float *x, size
 void asmie_portable_vec_dot_f16(float *out, const asmie_f16_t *w, const float *x, size_t n) {
     float acc = 0.0f;
     size_t i;
+    if (out == NULL) {
+        return;
+    }
+    if (n == 0U || w == NULL || x == NULL) {
+        *out = 0.0f;
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         acc += asmie_f16_to_f32(w[i]) * x[i];
     }
@@ -44,6 +65,13 @@ void asmie_portable_vec_dot_f16(float *out, const asmie_f16_t *w, const float *x
 void asmie_portable_vec_dot_bf16(float *out, const asmie_bf16_t *w, const float *x, size_t n) {
     float acc = 0.0f;
     size_t i;
+    if (out == NULL) {
+        return;
+    }
+    if (n == 0U || w == NULL || x == NULL) {
+        *out = 0.0f;
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         acc += asmie_bf16_to_f32(w[i]) * x[i];
     }
@@ -56,6 +84,14 @@ void asmie_portable_vec_dot_q8_0_q8_0(float *out, const void *w, const void *x_q
     size_t nb = n / ASMIE_QK_Q8_0;
     float acc = 0.0f;
     size_t b, j;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8 == NULL) {
+        *out = 0.0f;
+        return;
+    }
 
     for (b = 0U; b < nb; ++b) {
         int32_t isum = 0;
@@ -73,6 +109,14 @@ void asmie_portable_vec_dot_q4_0_q8_0(float *out, const void *w, const void *x_q
     size_t nb = n / ASMIE_QK_Q4_0;
     float acc = 0.0f;
     size_t b, j;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8 == NULL) {
+        *out = 0.0f;
+        return;
+    }
 
     for (b = 0U; b < nb; ++b) {
         int32_t isum = 0;
@@ -93,6 +137,14 @@ void asmie_portable_vec_dot_q4_1_q8_0(float *out, const void *w, const void *x_q
     size_t nb = n / ASMIE_QK_Q4_1;
     float acc = 0.0f;
     size_t b, j;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8 == NULL) {
+        *out = 0.0f;
+        return;
+    }
 
     for (b = 0U; b < nb; ++b) {
         int32_t isum = 0;
@@ -119,6 +171,14 @@ void asmie_portable_vec_dot_q4_k_q8_0(float *out, const void *w, const void *x_q
     size_t nb = n / ASMIE_QK_Q4_K;
     float acc = 0.0f;
     size_t b;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8 == NULL) {
+        *out = 0.0f;
+        return;
+    }
 
     for (b = 0U; b < nb; ++b) {
         float d_w    = asmie_f16_to_f32(wb[b].d);
@@ -158,6 +218,14 @@ void asmie_portable_vec_dot_q6_k_q8_0(float *out, const void *w, const void *x_q
     size_t nb = n / ASMIE_QK_Q6_K;
     float acc = 0.0f;
     size_t b;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8 == NULL) {
+        *out = 0.0f;
+        return;
+    }
 
     for (b = 0U; b < nb; ++b) {
         float d_w = asmie_f16_to_f32(wb[b].d);
@@ -216,6 +284,14 @@ void asmie_portable_vec_dot_q4_k_q8_k(float *out, const void *w, const void *x_q
     float acc = 0.0f;
     size_t b;
 
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8k == NULL) {
+        *out = 0.0f;
+        return;
+    }
+
     for (b = 0U; b < nb; ++b) {
         float d_w    = asmie_f16_to_f32(wb[b].d);
         float dmin_w = asmie_f16_to_f32(wb[b].dmin);
@@ -256,6 +332,14 @@ void asmie_portable_vec_dot_q6_k_q8_k(float *out, const void *w, const void *x_q
     size_t nb = n / ASMIE_QK_Q6_K;
     float acc = 0.0f;
     size_t b;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8k == NULL) {
+        *out = 0.0f;
+        return;
+    }
 
     for (b = 0U; b < nb; ++b) {
         float d_w = asmie_f16_to_f32(wb[b].d);
@@ -312,6 +396,14 @@ void asmie_portable_vec_dot_tq1_58_lut(float *out, const void *w_row, const void
     float acc = 0.0f;
     size_t b, j;
 
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w_row == NULL || lut == NULL) {
+        *out = 0.0f;
+        return;
+    }
+
     for (b = 0U; b < nb; ++b) {
         int16_t acc16 = 0;
         for (j = 0U; j < 32U; ++j) {
@@ -331,6 +423,13 @@ void asmie_portable_vec_dot_tq1_58_lut(float *out, const void *w_row, const void
 
 void asmie_portable_gemv_f32(float *y, const float *w, const float *x, size_t m, size_t k) {
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (k == 0U || w == NULL || x == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_f32(&y[r], w + r * k, x, k);
     }
@@ -338,6 +437,13 @@ void asmie_portable_gemv_f32(float *y, const float *w, const float *x, size_t m,
 
 void asmie_portable_gemv_f16(float *y, const asmie_f16_t *w, const float *x, size_t m, size_t k) {
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (k == 0U || w == NULL || x == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_f16(&y[r], w + r * k, x, k);
     }
@@ -345,6 +451,13 @@ void asmie_portable_gemv_f16(float *y, const asmie_f16_t *w, const float *x, siz
 
 void asmie_portable_gemv_bf16(float *y, const asmie_bf16_t *w, const float *x, size_t m, size_t k) {
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (k == 0U || w == NULL || x == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_bf16(&y[r], w + r * k, x, k);
     }
@@ -354,6 +467,13 @@ void asmie_portable_gemv_q8_0_q8_0(float *y, const void *w, const void *x_q8, si
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q8_0) * sizeof(asmie_block_q8_0_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q8_0_q8_0(&y[r], wp + r * row_bytes, x_q8, k);
     }
@@ -363,6 +483,13 @@ void asmie_portable_gemv_q4_0_q8_0(float *y, const void *w, const void *x_q8, si
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q4_0) * sizeof(asmie_block_q4_0_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q4_0_q8_0(&y[r], wp + r * row_bytes, x_q8, k);
     }
@@ -372,6 +499,13 @@ void asmie_portable_gemv_q4_1_q8_0(float *y, const void *w, const void *x_q8, si
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q4_1) * sizeof(asmie_block_q4_1_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q4_1_q8_0(&y[r], wp + r * row_bytes, x_q8, k);
     }
@@ -381,6 +515,13 @@ void asmie_portable_gemv_q4_k_q8_0(float *y, const void *w, const void *x_q8, si
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q4_K) * sizeof(asmie_block_q4_k_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q4_k_q8_0(&y[r], wp + r * row_bytes, x_q8, k);
     }
@@ -390,6 +531,13 @@ void asmie_portable_gemv_q6_k_q8_0(float *y, const void *w, const void *x_q8, si
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q6_K) * sizeof(asmie_block_q6_k_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q6_k_q8_0(&y[r], wp + r * row_bytes, x_q8, k);
     }
@@ -399,6 +547,13 @@ void asmie_portable_gemv_q4_k_q8_k(float *y, const void *w, const void *x_q8k, s
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q4_K) * sizeof(asmie_block_q4_k_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8k == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q4_k_q8_k(&y[r], wp + r * row_bytes, x_q8k, k);
     }
@@ -408,6 +563,13 @@ void asmie_portable_gemv_q6_k_q8_k(float *y, const void *w, const void *x_q8k, s
     const uint8_t *wp = (const uint8_t *)w;
     size_t row_bytes  = (k / ASMIE_QK_Q6_K) * sizeof(asmie_block_q6_k_t);
     size_t r;
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w == NULL || x_q8k == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         asmie_portable_vec_dot_q6_k_q8_k(&y[r], wp + r * row_bytes, x_q8k, k);
     }
@@ -466,6 +628,13 @@ void asmie_portable_gemv_tq1_58_lut(float *y, const void *w_tiles, const void *l
     size_t nb = k / ASMIE_QK_TQ1_58;
     size_t row0;
 
+    if (y == NULL || m == 0U) {
+        return;
+    }
+    if (nb == 0U || w_tiles == NULL || lut == NULL) {
+        asmie_zero_f32_rows(y, m);
+        return;
+    }
     for (row0 = 0U; row0 < m; row0 += ASMIE_TILE_M_TQ1_58) {
         size_t strip = row0 / ASMIE_TILE_M_TQ1_58;
         size_t rcnt  = (m - row0 < ASMIE_TILE_M_TQ1_58) ? (m - row0) : ASMIE_TILE_M_TQ1_58;
@@ -486,6 +655,13 @@ void asmie_portable_gemv_tq1_58_lut(float *y, const void *w_tiles, const void *l
 void asmie_portable_fused_gate_up_swiglu_f32(float *out, const float *w_gate, const float *w_up,
                                              const float *x, size_t m, size_t k) {
     size_t r;
+    if (out == NULL || m == 0U) {
+        return;
+    }
+    if (k == 0U || w_gate == NULL || w_up == NULL || x == NULL) {
+        asmie_zero_f32_rows(out, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         float g_val = 0.0f, u_val = 0.0f;
         asmie_portable_vec_dot_f32(&g_val, w_gate + r * k, x, k);
@@ -501,6 +677,13 @@ void asmie_portable_fused_gate_up_swiglu_q8_0(float *out, const void *w_gate, co
     size_t row_bytes  = (k / ASMIE_QK_Q8_0) * sizeof(asmie_block_q8_0_t);
     size_t r;
 
+    if (out == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w_gate == NULL || w_up == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(out, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         float g_val = 0.0f, u_val = 0.0f;
         asmie_portable_vec_dot_q8_0_q8_0(&g_val, gp + r * row_bytes, x_q8, k);
@@ -516,6 +699,13 @@ void asmie_portable_fused_gate_up_swiglu_q4_0(float *out, const void *w_gate, co
     size_t row_bytes  = (k / ASMIE_QK_Q4_0) * sizeof(asmie_block_q4_0_t);
     size_t r;
 
+    if (out == NULL || m == 0U) {
+        return;
+    }
+    if (row_bytes == 0U || w_gate == NULL || w_up == NULL || x_q8 == NULL) {
+        asmie_zero_f32_rows(out, m);
+        return;
+    }
     for (r = 0U; r < m; ++r) {
         float g_val = 0.0f, u_val = 0.0f;
         asmie_portable_vec_dot_q4_0_q8_0(&g_val, gp + r * row_bytes, x_q8, k);
@@ -533,6 +723,13 @@ void asmie_portable_fused_gate_up_swiglu_tq1_58(float *out, const void *w_gate_t
     size_t nb = k / ASMIE_QK_TQ1_58;
     size_t row0;
 
+    if (out == NULL || m == 0U) {
+        return;
+    }
+    if (nb == 0U || w_gate_tiles == NULL || w_up_tiles == NULL || lut == NULL) {
+        asmie_zero_f32_rows(out, m);
+        return;
+    }
     for (row0 = 0U; row0 < m; row0 += ASMIE_TILE_M_TQ1_58) {
         size_t strip = row0 / ASMIE_TILE_M_TQ1_58;
         size_t rcnt  = (m - row0 < ASMIE_TILE_M_TQ1_58) ? (m - row0) : ASMIE_TILE_M_TQ1_58;
@@ -553,6 +750,16 @@ void asmie_portable_fused_gate_up_swiglu_tq1_58(float *out, const void *w_gate_t
  *    Computes C[M, N] = A[M, K] * B[N, K]^T (or C += ... if ASMIE_GEMM_FLAG_ACCUM)
  * ============================================================================ */
 
+static void asmie_zero_gemm_c(uint8_t *cp, size_t m, size_t n, size_t ldc) {
+    size_t i, j;
+    for (i = 0U; i < m; ++i) {
+        float *c_row = (float *)(void *)(cp + i * ldc);
+        for (j = 0U; j < n; ++j) {
+            c_row[j] = 0.0f;
+        }
+    }
+}
+
 void asmie_portable_gemm_tiled_f32(float *c, const void *a, const void *b,
                                    const asmie_gemm_params_t *p) {
     const uint8_t *ap = (const uint8_t *)a;
@@ -561,7 +768,7 @@ void asmie_portable_gemm_tiled_f32(float *c, const void *a, const void *b,
     size_t m, n, k, lda, ldb, ldc, i, j;
     int accum;
 
-    if (p == NULL || p->m == 0U || p->n == 0U) {
+    if (c == NULL || p == NULL || p->m == 0U || p->n == 0U) {
         return;
     }
     m     = (size_t)p->m;
@@ -572,6 +779,12 @@ void asmie_portable_gemm_tiled_f32(float *c, const void *a, const void *b,
     ldc   = (p->ldc_bytes != 0U) ? (size_t)p->ldc_bytes : n * sizeof(float);
     accum = ((p->flags & ASMIE_GEMM_FLAG_ACCUM) != 0U);
 
+    if (k == 0U || a == NULL || b == NULL) {
+        if (!accum) {
+            asmie_zero_gemm_c(cp, m, n, ldc);
+        }
+        return;
+    }
     for (i = 0U; i < m; ++i) {
         const float *a_row = (const float *)(const void *)(ap + i * lda);
         float *c_row       = (float *)(void *)(cp + i * ldc);
@@ -596,7 +809,7 @@ void asmie_portable_gemm_tiled_q4_0_q8_0(float *c, const void *a_q8, const void 
     size_t m, n, k, lda, ldb, ldc, i, j;
     int accum;
 
-    if (p == NULL || p->m == 0U || p->n == 0U) {
+    if (c == NULL || p == NULL || p->m == 0U || p->n == 0U) {
         return;
     }
     m     = (size_t)p->m;
@@ -607,6 +820,12 @@ void asmie_portable_gemm_tiled_q4_0_q8_0(float *c, const void *a_q8, const void 
     ldc   = (p->ldc_bytes != 0U) ? (size_t)p->ldc_bytes : n * sizeof(float);
     accum = ((p->flags & ASMIE_GEMM_FLAG_ACCUM) != 0U);
 
+    if ((k / ASMIE_QK_Q4_0) == 0U || a_q8 == NULL || b_q4 == NULL) {
+        if (!accum) {
+            asmie_zero_gemm_c(cp, m, n, ldc);
+        }
+        return;
+    }
     for (i = 0U; i < m; ++i) {
         const void *a_row = (const void *)(ap + i * lda);
         float *c_row      = (float *)(void *)(cp + i * ldc);
@@ -631,7 +850,7 @@ void asmie_portable_gemm_tiled_q8_0_q8_0(float *c, const void *a_q8, const void 
     size_t m, n, k, lda, ldb, ldc, i, j;
     int accum;
 
-    if (p == NULL || p->m == 0U || p->n == 0U) {
+    if (c == NULL || p == NULL || p->m == 0U || p->n == 0U) {
         return;
     }
     m     = (size_t)p->m;
@@ -642,6 +861,12 @@ void asmie_portable_gemm_tiled_q8_0_q8_0(float *c, const void *a_q8, const void 
     ldc   = (p->ldc_bytes != 0U) ? (size_t)p->ldc_bytes : n * sizeof(float);
     accum = ((p->flags & ASMIE_GEMM_FLAG_ACCUM) != 0U);
 
+    if ((k / ASMIE_QK_Q8_0) == 0U || a_q8 == NULL || b_q8 == NULL) {
+        if (!accum) {
+            asmie_zero_gemm_c(cp, m, n, ldc);
+        }
+        return;
+    }
     for (i = 0U; i < m; ++i) {
         const void *a_row = (const void *)(ap + i * lda);
         float *c_row      = (float *)(void *)(cp + i * ldc);

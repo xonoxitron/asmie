@@ -45,10 +45,17 @@ size_t asmie_dtype_row_bytes(asmie_dtype_t dtype, size_t n_elems) {
     if (info->type_size == 0U || n_elems == 0U) {
         return 0U;
     }
+    size_t ts = (size_t)info->type_size;
     if (info->block_size <= 1U) {
-        return n_elems * (size_t)info->type_size;
+        if (n_elems > (~(size_t)0U) / ts) {
+            return 0U;
+        }
+        return n_elems * ts;
     }
     size_t blk = (size_t)info->block_size;
-    size_t n_blocks = (n_elems + blk - 1U) / blk;
-    return n_blocks * (size_t)info->type_size;
+    size_t n_blocks = (n_elems / blk) + ((n_elems % blk) != 0U ? 1U : 0U);
+    if (n_blocks > (~(size_t)0U) / ts) {
+        return 0U;
+    }
+    return n_blocks * ts;
 }

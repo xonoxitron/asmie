@@ -1,116 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="ASMIE — Assembly Inference Engine Logo">
-  <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B1221"/>
-      <stop offset="55%" stop-color="#0F172A"/>
-      <stop offset="100%" stop-color="#070B14"/>
-    </linearGradient>
-    <linearGradient id="frameGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#00E5FF"/>
-      <stop offset="50%" stop-color="#3B82F6"/>
-      <stop offset="100%" stop-color="#FFB800"/>
-    </linearGradient>
-    <linearGradient id="monolithGrad" x1="15%" y1="0%" x2="85%" y2="100%">
-      <stop offset="0%" stop-color="#38F2FF"/>
-      <stop offset="55%" stop-color="#0EA5E9"/>
-      <stop offset="100%" stop-color="#2563EB"/>
-    </linearGradient>
-    <linearGradient id="boltGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#FFE066"/>
-      <stop offset="55%" stop-color="#FFB800"/>
-      <stop offset="100%" stop-color="#FF6B00"/>
-    </linearGradient>
-    <linearGradient id="pinGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.85"/>
-      <stop offset="100%" stop-color="#3B82F6" stop-opacity="0.55"/>
-    </linearGradient>
-    <filter id="glowCyan" x="-20%" y="-20%" width="140%" height="140%">
-      <feGaussianBlur stdDeviation="4" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
-    <filter id="glowAmber" x="-25%" y="-25%" width="150%" height="150%">
-      <feGaussianBlur stdDeviation="3.5" result="blur"/>
-      <feMerge>
-        <feMergeNode in="blur"/>
-        <feMergeNode in="SourceGraphic"/>
-      </feMerge>
-    </filter>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ASMIE — Assembly Inference Engine Logo">
+  <!-- Clean obsidian squircle container (pure neutral carbon + 1.5px hairline) -->
+  <rect x="16" y="16" width="480" height="480" rx="104" fill="#09090B" stroke="#26262B" stroke-width="1.5"/>
+  <!-- Subtle inner specular rim -->
+  <rect x="17.5" y="17.5" width="477" height="477" rx="102.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.05" stroke-width="1"/>
 
-  <!-- Silicon IC Package Register-Bus Pins (Top, Bottom, Left, Right) -->
-  <g fill="url(#pinGrad)">
-    <!-- Top pins -->
-    <rect x="96" y="4" width="10" height="18" rx="2"/>
-    <rect x="123" y="4" width="10" height="18" rx="2"/>
-    <rect x="150" y="4" width="10" height="18" rx="2"/>
-    <!-- Bottom pins -->
-    <rect x="96" y="234" width="10" height="18" rx="2"/>
-    <rect x="123" y="234" width="10" height="18" rx="2"/>
-    <rect x="150" y="234" width="10" height="18" rx="2"/>
-    <!-- Left pins -->
-    <rect x="4" y="96" width="18" height="10" rx="2"/>
-    <rect x="4" y="123" width="18" height="10" rx="2"/>
-    <rect x="4" y="150" width="18" height="10" rx="2"/>
-    <!-- Right pins -->
-    <rect x="234" y="96" width="18" height="10" rx="2"/>
-    <rect x="234" y="123" width="18" height="10" rx="2"/>
-    <rect x="234" y="150" width="18" height="10" rx="2"/>
-  </g>
-
-  <!-- Octagonal Silicon Die Monolith Outer Body -->
-  <polygon points="74,20 182,20 236,74 236,182 182,236 74,236 20,182 20,74"
-           fill="url(#bgGrad)" stroke="url(#frameGrad)" stroke-width="5" stroke-linejoin="miter"/>
-
-  <!-- Precision Inner Die Trace Ring -->
-  <polygon points="82,34 174,34 222,82 222,174 174,222 82,222 34,174 34,82"
-           fill="none" stroke="#1E3A5F" stroke-width="1.5" stroke-dasharray="10 6"/>
-
-  <!-- Subtle Horizontal SIMD Register Lane Backplane Lines -->
-  <g stroke="#1E293B" stroke-width="1.5" opacity="0.85">
-    <line x1="48" y1="88" x2="208" y2="88"/>
-    <line x1="42" y1="128" x2="214" y2="128"/>
-    <line x1="48" y1="168" x2="208" y2="168"/>
-  </g>
-
-  <!-- Corner Silicon Die Fiducial Markers -->
-  <g fill="#00E5FF" opacity="0.6">
-    <circle cx="80" cy="46" r="2.5"/>
-    <circle cx="176" cy="46" r="2.5"/>
-    <circle cx="80" cy="210" r="2.5"/>
-    <circle cx="176" cy="210" r="2.5"/>
-  </g>
-
-  <!-- Geometric Unlocked-Monolith "A" (Left & Right Parallel Register Pipeline Pillars) -->
-  <g filter="url(#glowCyan)">
-    <!-- Left ascending vector pipeline pillar -->
-    <polygon points="122,50 122,84 89,198 62,198 106,50"
-             fill="url(#monolithGrad)"/>
-    <!-- Right ascending vector pipeline pillar -->
-    <polygon points="134,50 150,50 194,198 167,198 134,84"
-             fill="url(#monolithGrad)"/>
-  </g>
-
-  <!-- Subtle inner bevel highlight on the "A" legs -->
-  <polygon points="108,54 114,54 74,194 68,194" fill="#E0F7FF" opacity="0.28"/>
-  <polygon points="142,54 148,54 188,194 182,194" fill="#E0F7FF" opacity="0.16"/>
-
-  <!-- Register-Pipeline Lightning / Unlock Bolt cleaving the monolith crossbar -->
-  <g filter="url(#glowAmber)">
-    <polygon points="146,96 96,144 127,144 110,186 164,132 132,132"
-             fill="url(#boltGrad)"/>
-  </g>
-  <!-- Crisp specular core on bolt -->
-  <polygon points="139,107 109,138 128,138 120,165 151,137 131,137"
-           fill="#FFFBEB" opacity="0.55"/>
-
-  <!-- Bottom Register-Width Precision Bars (4 SIMD Lanes) -->
-  <g fill="#38BDF8" opacity="0.9">
-    <rect x="92" y="192" width="14" height="6" rx="1"/>
-    <rect x="111" y="192" width="14" height="6" rx="1"/>
-    <rect x="131" y="192" width="14" height="6" rx="1"/>
-    <rect x="150" y="192" width="14" height="6" rx="1"/>
+  <!-- ASMIE Swiss Slice "A" (Exact 64x64 unit grid x 6.25 = 400x400 optically balanced inside 512x512) -->
+  <g transform="translate(56, 56) scale(6.25)">
+    <!-- Monolithic arch (4.5u uniform perpendicular kerf) -->
+    <polygon points="26.50,9.00 37.50,9.00 49.57,38.50 38.57,38.50 32.00,22.44 19.50,53.00 8.50,53.00" fill="#F4F4F6"/>
+    <!-- Baseline-aligned Silicon Vermilion register execution bar -->
+    <polygon points="28.45,43.00 51.41,43.00 55.50,53.00 24.36,53.00" fill="#FF541F"/>
   </g>
 </svg>

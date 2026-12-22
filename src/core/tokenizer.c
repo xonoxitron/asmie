@@ -45,8 +45,14 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
     if (!tok || (text_len > 0U && !text) || (max_ids > 0U && !out_ids)) {
         return ASMIE_ERR_INVALID_ARG;
     }
+    if (tok->type != ASMIE_TOK_RAW_BYTE && tok->type != ASMIE_TOK_NONE &&
+        tok->vocab_size == 0U) {
+        if (out_count) *out_count = 0U;
+        return ASMIE_ERR_INVALID_ARG;
+    }
     size_t count = 0U;
-    if (add_bos && tok->bos_id >= 0) {
+    if (add_bos && tok->bos_id >= 0 &&
+        (tok->vocab_size == 0U || (uint32_t)tok->bos_id < tok->vocab_size)) {
         if (count >= max_ids) {
             if (out_count) *out_count = count;
             return ASMIE_ERR_BOUNDS;
@@ -65,12 +71,16 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
             uint32_t b = (uint8_t)text[i++];
             out_ids[count++] = (tok->vocab_size == 0U || b < tok->vocab_size)
                                    ? (int32_t)b
-                                   : ((tok->unk_id >= 0) ? tok->unk_id : 0);
+                                   : ((tok->unk_id >= 0 && (uint32_t)tok->unk_id < tok->vocab_size)
+                                          ? tok->unk_id
+                                          : 0);
         } else {
             /* Single-byte / char piece match against flat XIP vocabulary */
             int32_t id = tok_find_piece(tok, text + i, 1U);
             if (id < 0) {
-                id = (tok->unk_id >= 0) ? tok->unk_id : 0;
+                id = (tok->unk_id >= 0 && (uint32_t)tok->unk_id < tok->vocab_size)
+                         ? tok->unk_id
+                         : 0;
             }
             out_ids[count++] = id;
             i++;
@@ -84,8 +94,15 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
                                 int32_t token_id,
                                 char *out_buf, size_t out_cap,
                                 size_t *out_len) {
-    if (!tok || token_id < 0 || (out_cap > 0U && !out_buf)) {
+    if (!tok || (out_cap > 0U && !out_buf)) {
         return ASMIE_ERR_INVALID_ARG;
+    }
+    if (token_id < 0) {
+        return ASMIE_ERR_BOUNDS;
+    }
+    if (tok->type != ASMIE_TOK_RAW_BYTE && tok->type != ASMIE_TOK_NONE &&
+        tok->vocab_size == 0U) {
+        return ASMIE_ERR_BOUNDS;
     }
     if (tok->type == ASMIE_TOK_RAW_BYTE ||
         !tok->string_blob || !tok->token_offsets || !tok->token_lens) {
@@ -103,7 +120,8 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
     }
     uint32_t off  = tok->token_offsets[token_id];
     size_t   plen = (size_t)tok->token_lens[token_id];
-    if (off + plen > (size_t)tok->string_blob_bytes) {
+    if (plen > (size_t)tok->string_blob_bytes ||
+        (size_t)off > (size_t)tok->string_blob_bytes - plen) {
         return ASMIE_ERR_CORRUPT;
     }
     if (out_len) *out_len = plen;
@@ -113,7 +131,7 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
     if (plen > 0U) {
         asmie_fs_memcpy(out_buf, tok->string_blob + off, plen);
     }
-    if (plen < out_cap) {
+    if (out_buf && plen < out_cap) {
         out_buf[plen] = '\0';
     }
     return ASMIE_OK;
@@ -194,18 +212,50 @@ static uint32_t tok_find_merge_rank(const asmie_tokenizer_t *tok,
     return UINT32_MAX;
 }
 
-static size_t tok_utf8_char_len(uint8_t lead, size_t max_rem) {
-    size_t n = 1U;
-    if ((lead & 0x80U) == 0x00U) {
-        n = 1U;
-    } else if ((lead & 0xE0U) == 0xC0U) {
-        n = 2U;
-    } else if ((lead & 0xF0U) == 0xE0U) {
-        n = 3U;
-    } else if ((lead & 0xF8U) == 0xF0U) {
-        n = 4U;
+static size_t tok_utf8_char_len(const char *s, size_t max_rem) {
+    if (max_rem == 0U) {
+        return 0U;
     }
-    return (n <= max_rem) ? n : max_rem;
+    uint8_t b0 = (uint8_t)s[0];
+    if ((b0 & 0x80U) == 0x00U) {
+        return 1U;
+    }
+    if ((b0 & 0xE0U) == 0xC0U) {
+        /* Reject overlong 2-byte leads 0xC0, 0xC1 and invalid continuation */
+        if (b0 >= 0xC2U && max_rem >= 2U && (((uint8_t)s[1] & 0xC0U) == 0x80U)) {
+            return 2U;
+        }
+        return 1U;
+    }
+    if ((b0 & 0xF0U) == 0xE0U) {
+        if (max_rem >= 3U &&
+            (((uint8_t)s[1] & 0xC0U) == 0x80U) &&
+            (((uint8_t)s[2] & 0xC0U) == 0x80U)) {
+            uint32_t cp = (((uint32_t)(b0 & 0x0FU)) << 12) |
+                          (((uint32_t)((uint8_t)s[1] & 0x3FU)) << 6) |
+                          (uint32_t)((uint8_t)s[2] & 0x3FU);
+            if (cp >= 0x800U && !(cp >= 0xD800U && cp <= 0xDFFFU)) {
+                return 3U;
+            }
+        }
+        return 1U;
+    }
+    if ((b0 & 0xF8U) == 0xF0U) {
+        if (b0 <= 0xF4U && max_rem >= 4U &&
+            (((uint8_t)s[1] & 0xC0U) == 0x80U) &&
+            (((uint8_t)s[2] & 0xC0U) == 0x80U) &&
+            (((uint8_t)s[3] & 0xC0U) == 0x80U)) {
+            uint32_t cp = (((uint32_t)(b0 & 0x07U)) << 18) |
+                          (((uint32_t)((uint8_t)s[1] & 0x3FU)) << 12) |
+                          (((uint32_t)((uint8_t)s[2] & 0x3FU)) << 6) |
+                          (uint32_t)((uint8_t)s[3] & 0x3FU);
+            if (cp >= 0x10000U && cp <= 0x10FFFFU) {
+                return 4U;
+            }
+        }
+        return 1U;
+    }
+    return 1U;
 }
 
 /*
@@ -281,22 +331,23 @@ static size_t tok_encode_utf8(uint32_t cp, char out[4]) {
 }
 
 static size_t tok_decode_utf8(const char *s, size_t max_len, uint32_t *cp_out) {
-    uint8_t b0 = (uint8_t)s[0];
-    if ((b0 & 0x80U) == 0U) {
-        *cp_out = (uint32_t)b0;
-        return 1U;
+    if (max_len == 0U) {
+        *cp_out = 0U;
+        return 0U;
     }
-    if ((b0 & 0xE0U) == 0xC0U && max_len >= 2U) {
+    size_t  len = tok_utf8_char_len(s, max_len);
+    uint8_t b0  = (uint8_t)s[0];
+    if (len == 2U) {
         *cp_out = (((uint32_t)(b0 & 0x1FU)) << 6) | (uint32_t)((uint8_t)s[1] & 0x3FU);
         return 2U;
     }
-    if ((b0 & 0xF0U) == 0xE0U && max_len >= 3U) {
+    if (len == 3U) {
         *cp_out = (((uint32_t)(b0 & 0x0FU)) << 12) |
                   (((uint32_t)((uint8_t)s[1] & 0x3FU)) << 6) |
                   (uint32_t)((uint8_t)s[2] & 0x3FU);
         return 3U;
     }
-    if ((b0 & 0xF8U) == 0xF0U && max_len >= 4U) {
+    if (len == 4U) {
         *cp_out = (((uint32_t)(b0 & 0x07U)) << 18) |
                   (((uint32_t)((uint8_t)s[1] & 0x3FU)) << 12) |
                   (((uint32_t)((uint8_t)s[2] & 0x3FU)) << 6) |
@@ -305,6 +356,14 @@ static size_t tok_decode_utf8(const char *s, size_t max_len, uint32_t *cp_out) {
     }
     *cp_out = (uint32_t)b0;
     return 1U;
+}
+
+static int32_t tok_safe_unk(const asmie_tokenizer_t *tok) {
+    if (tok->unk_id >= 0 &&
+        (tok->vocab_size == 0U || (uint32_t)tok->unk_id < tok->vocab_size)) {
+        return tok->unk_id;
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -336,11 +395,15 @@ static void tok_run_bpe_merges(const asmie_tokenizer_t *tok,
             }
             size_t la = (size_t)tok->token_lens[a];
             size_t lb = (size_t)tok->token_lens[b];
-            if (la == 0U || lb == 0U || la + lb > sizeof(merge_buf)) {
+            uint32_t oa = tok->token_offsets[a];
+            uint32_t ob = tok->token_offsets[b];
+            if (la == 0U || lb == 0U || la + lb > sizeof(merge_buf) ||
+                (uint64_t)oa + (uint64_t)la > (uint64_t)tok->string_blob_bytes ||
+                (uint64_t)ob + (uint64_t)lb > (uint64_t)tok->string_blob_bytes) {
                 continue;
             }
-            const char *pa = tok->string_blob + tok->token_offsets[a];
-            const char *pb = tok->string_blob + tok->token_offsets[b];
+            const char *pa = tok->string_blob + oa;
+            const char *pb = tok->string_blob + ob;
 
             asmie_fs_memcpy(merge_buf, pa, la);
             asmie_fs_memcpy(merge_buf + la, pb, lb);
@@ -414,12 +477,14 @@ static void tok_run_bpe_merges(const asmie_tokenizer_t *tok,
                     if (tid < 0 || (uint32_t)tid >= tok->vocab_size) {
                         break;
                     }
-                    size_t tl = (size_t)tok->token_lens[tid];
-                    if (tl == 0U || total_len + tl > sizeof(merge_buf)) {
+                    size_t   tl = (size_t)tok->token_lens[tid];
+                    uint32_t to = tok->token_offsets[tid];
+                    if (tl == 0U || total_len + tl > sizeof(merge_buf) ||
+                        (uint64_t)to + (uint64_t)tl > (uint64_t)tok->string_blob_bytes) {
                         break;
                     }
                     asmie_fs_memcpy(merge_buf + total_len,
-                                    tok->string_blob + tok->token_offsets[tid], tl);
+                                    tok->string_blob + to, tl);
                     total_len += tl;
                     sub_sum   += tok->token_scores[tid];
 
@@ -464,10 +529,16 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
     if (!tok || (text_len > 0U && !text) || (max_ids > 0U && !out_ids)) {
         return ASMIE_ERR_INVALID_ARG;
     }
+    if (tok->type != ASMIE_TOK_RAW_BYTE && tok->type != ASMIE_TOK_NONE &&
+        tok->vocab_size == 0U) {
+        if (out_count) *out_count = 0U;
+        return ASMIE_ERR_INVALID_ARG;
+    }
 
     size_t count = 0U;
 
-    if (add_bos && tok->bos_id >= 0) {
+    if (add_bos && tok->bos_id >= 0 &&
+        (tok->vocab_size == 0U || (uint32_t)tok->bos_id < tok->vocab_size)) {
         if (count >= max_ids) {
             if (out_count) *out_count = count;
             return ASMIE_ERR_BOUNDS;
@@ -496,7 +567,7 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
             if (tok->vocab_size == 0U || b < tok->vocab_size) {
                 out_ids[count++] = (int32_t)b;
             } else {
-                out_ids[count++] = (tok->unk_id >= 0) ? tok->unk_id : 0;
+                out_ids[count++] = tok_safe_unk(tok);
             }
         }
         if (out_count) *out_count = count;
@@ -554,7 +625,7 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
                     out_ids[count++] = found_id;
                     cur = found_end;
                 } else {
-                    out_ids[count++] = (tok->unk_id >= 0) ? tok->unk_id : 0;
+                    out_ids[count++] = tok_safe_unk(tok);
                     break;
                 }
             }
@@ -587,7 +658,7 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
                 id = tok_find_byte_fallback(tok, b);
             }
             if (id < 0) {
-                id = (tok->unk_id >= 0) ? tok->unk_id : 0;
+                id = tok_safe_unk(tok);
             }
             if (count >= max_ids) {
                 if (out_count) *out_count = count;
@@ -598,7 +669,7 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
             continue;
         }
 
-        size_t clen = tok_utf8_char_len((uint8_t)text[i], text_len - i);
+        size_t clen = tok_utf8_char_len(text + i, text_len - i);
         int32_t id  = -1;
 
         if (has_spm_space && clen == 1U && text[i] == ' ') {
@@ -620,7 +691,7 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
             for (b_idx = 0U; b_idx < clen; b_idx++) {
                 int32_t bid = tok_find_byte_fallback(tok, (uint8_t)text[i + b_idx]);
                 if (bid < 0) {
-                    bid = (tok->unk_id >= 0) ? tok->unk_id : 0;
+                    bid = tok_safe_unk(tok);
                 }
                 if (count >= max_ids) {
                     if (out_count) *out_count = count;
@@ -653,6 +724,10 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
         return ASMIE_ERR_INVALID_ARG;
     }
     if (token_id < 0) {
+        return ASMIE_ERR_BOUNDS;
+    }
+    if (tok->type != ASMIE_TOK_RAW_BYTE && tok->type != ASMIE_TOK_NONE &&
+        tok->vocab_size == 0U) {
         return ASMIE_ERR_BOUNDS;
     }
 

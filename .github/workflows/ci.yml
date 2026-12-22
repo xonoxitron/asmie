@@ -12,23 +12,24 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 1. Linux x86_64: Native AVX2/SSE2 + Shared Lib + Demo + Bindings + Portable Freestanding + ASan/UBSan
+  # 1. Linux x86_64: Native AVX2/SSE2 + Shared Lib + Demo + Bindings + Portable + ASan/UBSan + TSan + CMake
   linux-x86_64:
-    name: Linux x86_64 (Native, Portable, ASan/UBSan, CMake, Bindings)
+    name: Linux x86_64 (Native, Portable, ASan/UBSan, TSan, CMake, Bindings)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install cross-toolchains & Ninja
+      - name: Install toolchains, Ninja & Python
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc g++ make cmake ninja-build \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
             gcc-arm-none-eabi binutils-arm-none-eabi \
-            python3
+            python3 python3-pil
 
-      - name: Strict 5-target header ABI check
+      - name: Strict 9-target header ABI check (C99/C11/C++17/Freestanding/ARM64/ARMv7/M4/M4F/M0+)
         run: make check-headers
 
       - name: Build native library, shared library, CLI & run full test suite
@@ -42,8 +43,11 @@ jobs:
       - name: Build pure freestanding ISO C99 portable profile (zero libc, zero asm)
         run: make PROFILE=portable lib
 
-      - name: Build & run full test suite under ASan + UBSan
+      - name: Build & run full test suite under ASan + UBSan + LSan
         run: make PROFILE=sanitize test
+
+      - name: Build & run full test suite under ThreadSanitizer (TSan)
+        run: make PROFILE=tsan test
 
       - name: Verify CMake + Ninja build (static + shared + CTest)
         run: |
@@ -51,16 +55,18 @@ jobs:
           cmake --build build/cmake-ci
           ctest --test-dir build/cmake-ci --output-on-failure
 
-      - name: Verify C++17 & Python zero-dependency bindings + install scripts
+      - name: Verify C++17/C++20 & Python zero-dependency bindings + install scripts
         run: |
           sh -n scripts/install.sh
           bash -n scripts/install.sh
           python3 -m py_compile bindings/python/asmie.py
-          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -Ibindings/cpp \
-            -x c++ -c -o /dev/null - << 'EOF'
+          for std in c++17 c++20; do
+            g++ -std="$std" -Wall -Wextra -Werror -pedantic -Wshadow -Iinclude -Ibindings/cpp \
+              -x c++ -c -o /dev/null - << 'EOF'
           #include "asmie.hpp"
           int check_cpp_binding() { return static_cast<int>(asmie::detect_isa() & ASMIE_ISA_PORTABLE); }
           EOF
+          done
           ASMIE_LIB_PATH="$(pwd)/build/native/libasmie.so" python3 -c "
           import sys; sys.path.insert(0, 'bindings/python')
           import asmie
@@ -81,51 +87,74 @@ jobs:
           PREFIX=/tmp/asmie-ci-install make uninstall
           rm -rf /tmp/asmie-ci-install
 
-      - name: Validate SVG brand assets XML
+      - name: Validate SVG XML & lossless PNG brand assets
         run: |
           python3 -c "
           import xml.etree.ElementTree as ET
-          for f in ['assets/asmie-logo.svg', 'assets/asmie-banner-dark.svg', 'assets/asmie-banner-light.svg']:
+          from PIL import Image
+          for f in [
+              'assets/asmie-logo.svg',
+              'assets/asmie-banner-dark.svg',
+              'assets/asmie-banner-light.svg',
+              'assets/asmie-arch-dark.svg',
+              'assets/asmie-arch-light.svg',
+          ]:
               ET.parse(f)
               print('Valid SVG XML:', f)
+          assert Image.open('assets/asmie-icon.png').size == (512, 512)
+          assert Image.open('assets/asmie-social-preview.png').size == (1280, 640)
+          print('Lossless PNG dimensions verified!')
           "
 
-  # 2. AArch64 Cross-Compile (NEON + DotProd + I8MM + FP16 + SVE2)
-  linux-aarch64-cross:
-    name: Linux AArch64 Cross-Compile
+  # 2. AArch64 & ARMv7-A Cross-Compile + Live QEMU Execution
+  linux-arm-cross-qemu:
+    name: Linux AArch64 & ARMv7-A Cross-Compile + Live QEMU
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install AArch64 cross-toolchain
+      - name: Install ARM64/ARMv7 cross-toolchains & QEMU user-mode emulators
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu make
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            qemu-user-static make python3
 
-      - name: Cross-compile libasmie.a, libasmie.so & asmie-cli for AArch64
+      - name: Cross-compile & live-test AArch64 (SVE2/I8MM/DotProd/NEON) on QEMU
         run: |
           make PROFILE=aarch64 all shared
           aarch64-linux-gnu-readelf -h build/aarch64/asmie-cli | grep -i "AArch64"
+          make PROFILE=aarch64 QEMU="qemu-aarch64-static -cpu max" test
 
-  # 3. Bare-Metal ARM Cortex-M4 & Cortex-M0+ Firmware & Strict Flash/SRAM Size Gate
+      - name: Cross-compile & live-test ARMv7-A hard-float (NEON/DSP) on QEMU
+        run: |
+          make PROFILE=armv7 all shared
+          arm-linux-gnueabihf-readelf -h build/armv7/asmie-cli | grep -i "ARM"
+          make PROFILE=armv7 QEMU=qemu-arm-static test
+
+  # 3. Bare-Metal ARM Cortex-M4 / M4F / M0+ Firmware, Size Gate & Live QEMU
   baremetal-mcu:
-    name: Bare-Metal ARM Cortex-M4 & M0+ (Flash <24KB & SRAM <32KB Gate)
+    name: Bare-Metal ARM Cortex-M4/M4F/M0+ (<24KB Flash, <32KB SRAM, QEMU)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install ARM bare-metal toolchain
+      - name: Install ARM bare-metal toolchain & QEMU system emulator
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc gcc-arm-none-eabi binutils-arm-none-eabi make
+            gcc gcc-arm-none-eabi binutils-arm-none-eabi qemu-system-arm make
 
-      - name: Build Cortex-M4, Cortex-M0+ bare-metal ELFs & host simulation
+      - name: Build Cortex-M4, Cortex-M4F, Cortex-M0+ ELFs, host sim & live QEMU verify
         run: |
+          make PROFILE=cortex-m4f lib
           make mcu
           make -C mcu verify-isa
           make -C mcu run-sim
+          if make -C mcu -n verify-qemu >/dev/null 2>&1; then
+            make -C mcu verify-qemu
+          fi
 
       - name: Enforce strict bare-metal Flash (<24 KB .text) & SRAM (<32 KB) size gate
         run: |

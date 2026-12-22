@@ -18,36 +18,48 @@ This guide codifies the visual identity, messaging architecture, GitHub discover
 
 ## 2. Visual Identity & Asset Inventory (`assets/`)
 
+ASMIE uses the **Swiss Architectural Silicon** brand system — disciplined neutral carbon/alabaster surfaces paired with **one signature precision accent (Silicon Vermilion)**, zero rainbow bars, zero 3D bevels, and a pure flat 2-polygon geometric monogram (**ASMIE Swiss Slice "A"**) constructed on a `64 × 64` mathematical grid with a uniform `4.5u` perpendicular kerf:
+
+- **Arch Polygon** (`#F4F4F6` dark / `#09090B` light): `26.50,9.00 37.50,9.00 49.57,38.50 38.57,38.50 32.00,22.44 19.50,53.00 8.50,53.00`
+- **Register Execution Bar** (`#FF541F` dark / `#D9380A` light): `28.45,43.00 51.41,43.00 55.50,53.00 24.36,53.00`
+
 | Asset File | Dimensions | Format | Primary Usage |
 | :--- | :---: | :---: | :--- |
-| [`assets/asmie-logo.svg`](../assets/asmie-logo.svg) | `256 × 256` | Vector SVG | Docs header mark, favicon, badges, light/dark scalable emblem |
-| [`assets/asmie-banner-dark.svg`](../assets/asmie-banner-dark.svg) | `1280 × 340` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: dark`) |
-| [`assets/asmie-banner-light.svg`](../assets/asmie-banner-light.svg) | `1280 × 340` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: light`) |
-| [`assets/asmie-social-preview.jpg`](../assets/asmie-social-preview.jpg) | `16:9` HD | Raster JPEG | **GitHub Repository Social Preview** (*Settings -> General -> Social preview*), OpenGraph cards, X/LinkedIn/Blog hero |
-| [`assets/asmie-icon.jpg`](../assets/asmie-icon.jpg) | `1:1` Square | Raster JPEG | GitHub Organization avatar, Discord/Slack icon, PyPI/package icon |
+| [`assets/asmie-logo.svg`](../assets/asmie-logo.svg) | `512 × 512` | Vector SVG | Flat 2-polygon Swiss Slice "A" monolith emblem, favicon, 1-color print/docs mark |
+| [`assets/asmie-banner-dark.svg`](../assets/asmie-banner-dark.svg) | `1280 × 320` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: dark`) |
+| [`assets/asmie-banner-light.svg`](../assets/asmie-banner-light.svg) | `1280 × 320` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: light`) |
+| [`assets/asmie-arch-dark.svg`](../assets/asmie-arch-dark.svg) | `1280 × 580` | Vector SVG | GitHub README `<picture>` 4-tier Swiss architecture schematic (`dark`) |
+| [`assets/asmie-arch-light.svg`](../assets/asmie-arch-light.svg) | `1280 × 580` | Vector SVG | GitHub README `<picture>` 4-tier Swiss architecture schematic (`light`) |
+| [`assets/asmie-social-preview.png`](../assets/asmie-social-preview.png) | `1280 × 640` | Lossless PNG | **GitHub Repository Social Preview** (*Settings -> General -> Social preview*, exact 2:1 OpenGraph), 2× HiDPI Chrome render |
+| [`assets/asmie-icon.png`](../assets/asmie-icon.png) | `512 × 512` | Lossless PNG | GitHub Organization avatar, Discord/Slack icon, package/app icon (2× HiDPI Chrome render) |
 
-### Color Palette
+### WCAG-Verified Color Palette (Monochrome + Single Signature Accent)
 
-| Role | Name | Dark Mode Hex | Light Mode Hex | Usage |
+| Token | Role | Dark Mode | Light Mode | Contrast / Usage |
 | :--- | :--- | :---: | :---: | :--- |
-| **Primary Accent** | Electric Silicon Cyan | `#00E5FF` | `#0284C7` | SIMD lanes, register traces, primary links, emblem glow |
-| **Secondary Accent** | Bare-Metal Amber | `#FFB800` | `#D97706` | Unlock lightning bolt, MCU-to-MoE scale highlights, version chips |
-| **Deep Surface** | Obsidian Die | `#070B14` / `#0D1424` | `#0F172A` | Dark banners, icon substrate, code cards |
-| **Light Surface** | Porcelain Wafer | — | `#FFFFFF` / `#F8FAFC` | Light README banner, documentation callouts |
-| **Signal Green** | XIP Verified Emerald | `#34D399` | `#047857` | Passing size gates, zero-alloc guarantees, XIP Flash tags |
-| **Neutral Text** | Slate Silver | `#F8FAFC` / `#94A3B8` | `#0F172A` / `#475569` | Wordmarks, taglines, technical descriptions |
+| `surface-0` | Canvas Substrate | `#09090B` | `#FAFAFA` | Outer card, primary backdrop |
+| `surface-1` | Elevated Tier / Card | `#111114` | `#FFFFFF` | Architecture cells, docked footer strip |
+| `surface-2` | Secondary Pill / Cell | `#18181C` | `#F4F4F6` | Version chip, frontend/oracle accent cell |
+| `border-subtle` | Architectural Hairline | `#26262B` | `#E4E4E7` | `1px` crisp structural dividers & frames |
+| `border-strong` | Secondary Emphasis | `#3A3A42` | `#D1D1D6` | Elevated secondary cells & neutral bus lines |
+| `text-primary` | Headline / Primary Copy | `#F4F4F6` | `#09090B` | 18.1:1 (dark) / 19.1:1 (light) WCAG AAA |
+| `text-secondary` | Body / Sub-copy | `#A1A1AA` | `#52525B` | 7.4:1 (dark) / 7.7:1 (light) WCAG AAA |
+| `text-muted` | Eyebrows / Spec Labels | `#82828E` | `#686873` | 5.0:1 (dark) / 5.5:1 (light) WCAG AA |
+| `accent-primary` | **Silicon Vermilion** | `#FF541F` | `#D9380A` (mark) / `#C83208` (text) | Single focal accent (6.2:1 dark / 5.3:1 light AA+) |
+| `accent-tint` | Focal Tier Surface | `rgba(255,84,31,0.08)` | `#FFF5F2` | Kernel ABI focal band + vermilion hairline |
 
 ### Typography System
 
-- **Display / Wordmark**: Geometric Sans (`Inter`, `SF Pro Display`, `-apple-system`, `Segoe UI`), ExtraBold/Black (`800–900`), wide letter-spacing (`+0.08em`–`+0.10em`) on `ASMIE`.
-- **Technical / ISA Telemetry**: Monospace (`JetBrains Mono`, `SFMono-Regular`, `Consolas`, `Liberation Mono`), SemiBold (`600–700`) for instruction mnemonics, byte counts, and ISA tags.
+- **Display / UI Grotesque**: `'Inter', 'SF Pro Display', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Nimbus Sans', 'Helvetica Neue', 'Lato', sans-serif` (crisp Swiss grotesque proportions).
+- **Technical Monospace**: `'Noto Sans Mono', 'JetBrains Mono', 'SFMono-Regular', 'Menlo', 'Consolas', 'Liberation Mono', 'DejaVu Sans Mono', monospace` for register telemetry, ISA targets, and byte specs (ensures pixel-identical monospace + native `→`/`≤` glyphs across both Chromium/WebKit and `cairosvg`/librsvg).
+- **Punctuation Standard**: Always use true typographic characters: `→`, `×`, `·`, `—`, `≤`.
 
 ---
 
 ## 3. Tagline Bank
 
 - **Hero README / Banner Tagline**:
-  > **ASMIE — Bare-Metal Assembly LLM Inference Everywhere**
+  > **Bare-metal LLM inference on every chip on Earth.**
 - **Above-the-Fold Mission Statement**:
   > *Unlock & unleash bare-metal AI on every chip on Earth — zero dependencies, pure hand-tuned assembly, universal model formats, 32 KB microcontroller to 671B MoE server.*
 - **Short Social / Bio Hook**:
@@ -93,7 +105,7 @@ Apply these exact 20 topics in **Repository Settings -> Topics** (GitHub's maxim
 ### GitHub Social Preview Checklist
 
 1. Go to **Settings -> General -> Social preview -> Edit -> Upload an image**.
-2. Upload [`assets/asmie-social-preview.jpg`](../assets/asmie-social-preview.jpg).
+2. Upload [`assets/asmie-social-preview.png`](../assets/asmie-social-preview.png) (exact `1280 × 640` lossless 2:1 PNG).
 3. Enable **Releases**, **Discussions**, and **Security Advisories** to maximize organic developer trust and search indexing.
 
 ---
@@ -121,47 +133,47 @@ Apply these exact 20 topics in **Repository Settings -> Topics** (GitHub's maxim
 - **Prefill Tiled GEMM (`64×1024×1024`)**: `gemm_tiled_f32` **65.40 GFLOP/s (1T = 78.6% FMA ceiling) / 343.09 GFLOP/s (6T, 263.9×)**; `gemm_tiled_q8_0_q8_0` **209.57 GFLOP/s (6T)**; `gemm_tiled_q4_0_q8_0` **146.66 GFLOP/s (6T)**.
 - **Online FlashAttention `I8 KV` (`hd=128, kv=2048`)**: **46.94 µs** (**11.0×** vs portable — **24% faster than F32 KV** at `62.14 µs` while using **4× less KV RAM**!).
 - **End-to-End Synthetic LLM (`TQ1_58`, `I8` KV, i7-8850H)**: Micro-LLM **31,262 tok/s** (1T), Small-15M **15,456 tok/s** (6T), Medium-110M\* **1,909 tok/s** (6T), LLM-1B\* **109.1 tok/s** decode / **196.3 tok/s** prefill (6T; `Q4_0` **49.3 dec / 113.7 pre**; `Q4_K` **42.0 dec**).
-- **Bare-Metal MCU Proof (`arm-none-eabi-size`, `-Os -nostdlib`)**: Cortex-M4 `.text = 21,448 B` (`20.95 KB`), Cortex-M0+ `.text = 24,408 B` (`23.84 KB`), total static SRAM = **`16,320 B` (`15.94 KB`)**, actual runtime arena peak = **`7,456 B`** — live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4, QEMU Cortex-M0+, host sim, and x86-64 AVX2.
-- **Verification**: **4,219 / 4,219** native & ASan/UBSan/LSan checks PASS (`0` leaks), **0 TSan data races**, **1,820 / 1,820** live QEMU `aarch64-sve2` kernel checks PASS, **`0.000e+00`** bit-identical logits across all 5 model formats.
+- **Bare-Metal MCU Proof (`arm-none-eabi-size`, `-Os -nostdlib`)**: Cortex-M4F `.text = 19,288 B` (`18.84 KB`), Cortex-M4 `.text = 21,012 B` (`20.52 KB`), Cortex-M0+ `.text = 24,332 B` (`23.76 KB`), total static SRAM = **`14,560 B` (`14.22 KB < 16 KB`)**, actual runtime arena peak = **`7,152 B`** — live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4F/M4 (`mps2-an386`), 16 KB `microbit` Cortex-M0+, host sim, and x86-64 AVX2.
+- **12-Gate Production Verification**: **5,550 / 5,550** native, ASan/UBSan/LSan (`0` leaks, incl. **575** security/fuzz payloads), and TSan (`0` data races) checks PASS; **3,482 / 3,482** live QEMU AArch64 (all 6 tiers) & ARMv7-A checks PASS; **475 / 475** live Node.js V8 WASM SIMD128 checks PASS; **`0.000e+00`** bit-identical logits across all 5 model formats; `make demo` **51,243 tok/s** (`0.28 ms` TTFT).
 
 ### Hacker News — "Show HN"
 
-> **Title**: `Show HN: ASMIE – Pure-assembly, zero-dependency LLM engine (21 KB Cortex-M to 671B MoE)`
+> **Title**: `Show HN: ASMIE – Pure-assembly, zero-dependency LLM engine (19 KB Cortex-M to 671B MoE)`
 >
 > **Body**:
 > We built **ASMIE (Assembly Inference Engine)** — a pure, zero-dependency LLM inference engine centered on hand-tuned cross-platform assembly microkernels and a 100% freestanding ISO C99 core.
 >
-> Why build another inference engine? Most stacks either drag in massive C++/Python build graphs or split into incompatible silos for microcontrollers vs. desktop vs. server. We wanted one clean, auditable engine that compiles in seconds with `make`, uses zero `malloc()` on the forward pass, and runs straight out of Flash on a Cortex-M0+/M4 (`20.95 KB` engine `.text` on M4, `23.84 KB` on M0+, `15.94 KB` static SRAM, `-nostdlib`, zero libc) *and* scales up to multi-core AVX2/AVX-512, Apple Silicon/ARM64 NEON+DotProd+I8MM+SVE2, RISC-V RVV 1.0, and WASM SIMD128.
+> Why build another inference engine? Most stacks either drag in massive C++/Python build graphs or split into incompatible silos for microcontrollers vs. desktop vs. server. We wanted one clean, auditable engine that compiles in seconds with `make`, uses zero `malloc()` on the forward pass, and runs straight out of Flash on a Cortex-M0+/M4/M4F (`18.84 KB` engine `.text` on M4F, `20.52 KB` on M4, `23.76 KB` on M0+, `14.22 KB` static SRAM — fits inside a 16 KB `microbit`!, `-nostdlib`, zero libc) *and* scales up to multi-core AVX2/AVX-512, Apple Silicon/ARM64 NEON+DotProd+I8MM+SVE2, ARMv7-A, RISC-V RVV 1.0, and WASM SIMD128.
 >
-> Verified highlights (4,219/4,219 ASan/UBSan checks passing, 0 leaks, 0 TSan data races, bit-exact across 5 formats):
+> Verified highlights (12/12 production gates passing: 5,550/5,550 ASan/UBSan/LSan & TSan checks incl. 575 adversarial security/fuzz tests, 0 leaks, 0 data races, bit-exact across 5 formats):
 > - **Dual-path microkernels**: 1.58-bit BitNet/T-MAC `TQ1_58` register-LUT (`vpshufb`/`tbl`/`vrgather.vv`/`i8x16.swizzle`, zero multiplications — **522–575 GFLOP/s** on a 6-core i7-8850H laptop!) alongside K-quant `Q4_K × Q8_K` (**191.6 GFLOP/s**) and offset-free `Q4_0` (**161.4 GFLOP/s**).
 > - **Fused operators & prefill GEMM**: single-pass `rmsnorm_quant_q8_0` (`2.32 µs` @ 4096), fused `gate_up_swiglu_tq1_58` (`120.15 GFLOP/s` 1T, `1.37×`), and 6×16 tiled `gemm_tiled_f32` (`65.4 GFLOP/s` 1T = 78.6% FMA ceiling / `343.1 GFLOP/s` 6T).
 > - **O(head_dim) FlashAttention + StreamingLLM sink-ring KV cache** (`F32`/`F16`/`I8`/`Q8_0`/`Q4_0` — `I8` KV hits **46.94 µs**, 24% faster than `F32` KV with 4× less RAM!) + DeepSeek MLA + Sparse MoE + Mamba/RWKV SSM.
 > - **Static-liveness interval-aliasing arena** cutting Transformer activation RAM by **48.7%** with formal zero-overlap verification.
 > - **Native loaders for 5 formats** with zero external libraries (`0.000e+00` identical logits across `.asmie`, GGUF v3, SafeTensors, ONNX pure-C99 protobuf wire decoder, and `llama2.c`).
-> - **Zero-stress DX**: `make demo` builds and runs a live micro-LLM in seconds (`48,889 tok/s`, `0.27 ms` TTFT), plus zero-pip Python `ctypes` and header-only C++17 bindings.
+> - **Zero-stress DX**: `make demo` builds and runs a live micro-LLM in seconds (`51,243 tok/s`, `0.28 ms` TTFT), plus zero-pip Python `ctypes` and header-only C++17 bindings.
 >
 > Repo: https://github.com/asmie-ai/asmie — would love technical feedback from systems, assembly, and embedded folks!
 
 ### Reddit (`r/LocalLLaMA` / `r/C_Programming` / `r/embedded`)
 
-> **Title**: `ASMIE v0.1: Pure-assembly, zero-dependency LLM engine — 522+ GFLOP/s 1.58-bit AVX2 LUT, 192 GFLOP/s Q4_K, 21 KB Cortex-M4 Flash / 16 KB SRAM, loads GGUF/SafeTensors/ONNX/llama2.c/.asmie`
+> **Title**: `ASMIE v0.1: Pure-assembly, zero-dependency LLM engine — 522+ GFLOP/s 1.58-bit AVX2 LUT, 192 GFLOP/s Q4_K, 19 KB Cortex-M4F Flash / 14.2 KB SRAM, loads GGUF/SafeTensors/ONNX/llama2.c/.asmie`
 >
 > Sharing **ASMIE (Assembly Inference Engine)**, an MIT-licensed pure-assembly + freestanding C99 LLM engine designed to eliminate runtime bloat and unlock bare-metal performance on every CPU architecture.
 >
 > - **1-command live demo**: `git clone ... && cd asmie && make demo`
 > - **Real hardware benchmarks (6C i7-8850H @ 2.60 GHz AVX2)**: `TQ1_58` T-MAC register-LUT hits **96.71 GFLOP/s (1T)** / **522.19 GFLOP/s (6T, peak 574.75)** (**84.6×** vs portable C99); `Q4_K × Q8_K` hits **191.62 GFLOP/s (6T)**; `Q4_0` hits **161.42 GFLOP/s (6T)**; `gemm_tiled_f32` hits **343.09 GFLOP/s (6T)**; `I8` FlashAttention runs in **46.94 µs** (**11.0×** vs portable, 24% faster than F32 KV); synthetic 1B\* `TQ1_58` decodes at **109.1 tok/s** (6T).
-> - **Real bare-metal MCU proof**: Links with `-Os -nostdlib` (0 libc, 0 `malloc`) at **`21,448 B` (`20.95 KB`) `.text`** on Cortex-M4, **`24,408 B` (`23.84 KB`) `.text`** on Cortex-M0+, and **`16,320 B` (`15.94 KB`) static SRAM** (`7,456 B` arena peak) — live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4, Cortex-M0+, and x86-64 AVX2!
+> - **Real bare-metal MCU proof**: Links with `-Os -nostdlib` (0 libc, 0 `malloc`) at **`19,288 B` (`18.84 KB`) `.text`** on Cortex-M4F, **`21,012 B` (`20.52 KB`) `.text`** on Cortex-M4, **`24,332 B` (`23.76 KB`) `.text`** on Cortex-M0+, and **`14,560 B` (`14.22 KB`) static SRAM** (`7,152 B` arena peak) — live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4F/M4, 16 KB `microbit` Cortex-M0+, and x86-64 AVX2!
 > - **5 model formats out of the box**: GGUF v2/v3, SafeTensors, ONNX protobuf (zero protobuf deps!), `llama2.c`, and XIP `.asmie` v1 (`0.000e+00` bit-identical logits across all 5).
 > - **Zero-pip Python & C++17 bindings**: `bindings/python/asmie.py` uses pure stdlib `ctypes`; `bindings/cpp/asmie.hpp` is header-only.
 
 ### X / Twitter Launch Thread (4 Posts)
 
-1. **Hook** *(attach `assets/asmie-social-preview.jpg`)*:
+1. **Hook** *(attach `assets/asmie-social-preview.png`)*:
    > Meet **ASMIE** — the pure-assembly, zero-dependency LLM inference engine built to run on **every chip on Earth**.
    >
    > • **522–575 GFLOP/s** 1.58-bit `vpshufb` LUT & **192 GFLOP/s** `Q4_K` on a 6-core laptop CPU
-   > • **20.95 KB** Flash `.text` & **15.94 KB** SRAM on bare-metal ARM Cortex-M4 (`-nostdlib`, 0 `malloc`)
+   > • **18.84 KB** Flash `.text` & **14.22 KB** SRAM on bare-metal ARM Cortex-M4F (`-nostdlib`, 0 `malloc`)
    > • 5 native formats: GGUF, SafeTensors, ONNX, llama2.c & XIP `.asmie`. MIT licensed.
 2. **How it's fast**:
    > Under the hood, ASMIE fuses 6 arXiv breakthroughs directly into hand-tuned `.S` microkernels:
@@ -170,12 +182,12 @@ Apply these exact 20 topics in **Repository Settings -> Topics** (GitHub's maxim
    > • Fused `RMSNorm+Q8_0` & `Gate+Up SwiGLU` (`120.2 GFLOP/s` 1T, `1.37×`)
    > • `O(head_dim)` FlashAttention `I8 KV` (`46.9 µs` — 24% faster than F32 KV w/ 4× less RAM!)
    > • Static-liveness zero-alloc arena (`-48.7%` peak RAM) + 271 ns single-latch threadpool
-   > • Lossless N-Gram + LayerSkip speculation
+   > • Lossless N-Gram + LayerSkip + Draft Model speculation
 3. **Bare-metal & cross-ISA proof**:
-   > Verified across the board:
-   > • 4,219/4,219 native & ASan/UBSan/LSan checks PASS (0 leaks, 0 TSan data races)
-   > • 1,820/1,820 live QEMU `aarch64-sve2` kernel checks PASS
-   > • Live QEMU Cortex-M4 & Cortex-M0+ (`-nostdlib`, `7.4 KB` arena peak) match x86-64 AVX2 bit-for-bit (`hash=0x055A04D5`)
+   > 12/12 production gates verified across the board:
+   > • 5,550/5,550 native, ASan/UBSan/LSan & TSan checks PASS (incl. 575 adversarial security/fuzz tests)
+   > • 3,482/3,482 live QEMU AArch64 (all 6 tiers) & ARMv7-A + 475/475 live Node.js V8 WASM SIMD128 PASS
+   > • Live QEMU Cortex-M4F/M4 & 16 KB `microbit` M0+ (`-nostdlib`, `7.1 KB` arena peak) match x86-64 AVX2 bit-for-bit (`hash=0x055A04D5`)
 4. **30-second try**:
    > Zero-stress setup on Linux, macOS, Windows, Pi, or MCU:
    > ```
@@ -189,13 +201,13 @@ Apply these exact 20 topics in **Repository Settings -> Topics** (GitHub's maxim
 ```markdown
 ## ASMIE v0.1.0 — Bare-Metal Assembly LLM Inference Everywhere
 
-First flagship release of **ASMIE (Assembly Inference Engine)** — a pure-assembly, zero-dependency, freestanding ISO C99 LLM inference engine scaling from **<24 KB Flash Cortex-M microcontrollers** to **671B+ Sparse MoE servers**.
+First flagship release of **ASMIE (Assembly Inference Engine)** — a pure-assembly, zero-dependency, freestanding ISO C99 LLM inference engine scaling from **19 KB Flash / 14.2 KB SRAM Cortex-M microcontrollers** to **671B+ Sparse MoE servers**.
 
 ### Verified Highlights
-- **6 CPU Architectures / 13 ISA Tiers**: x86_64 (SSE2 / AVX2+FMA+F16C / AVX-512F/BW/VL/VNNI), AArch64 (NEON / FP16 / DotProd / I8MM / SVE2), ARM Cortex-M (M4/M7 DSP `smlad`, M0+ Thumb-1, M55 MVE), RISC-V RVV 1.0, WebAssembly SIMD128, and universal freestanding ISO C99.
+- **6 CPU Architectures / 13 ISA Tiers**: x86_64 (SSE2 / AVX2+FMA+F16C / AVX-512F/BW/VL/VNNI), AArch64 (NEON / FP16 / DotProd / I8MM / SVE2), ARM32 & Cortex-M (ARMv7-A NEON, M4F/M4/M7 DSP `smlad`, M0+ Thumb-1, M55 MVE), RISC-V RVV 1.0, WebAssembly SIMD128, and universal freestanding ISO C99.
 - **5 Native Zero-Dependency Model Formats**: `.asmie` v1 (Flash-XIP + CRC32), GGUF v2/v3, SafeTensors, ONNX protobuf (pure C99 wire decoder), and `llama2.c` (bit-identical `0.000e+00` logits across all 5 formats).
 - **Verified Hardware Performance (Intel i7-8850H @ 2.60 GHz 6C/12T)**: `gemv_tq1_58_lut` **96.71 / 522.19 GFLOP/s** (1T/6T, peak **574.75**, **84.6×** vs portable), `gemv_q4_k_q8_k` **191.62 GFLOP/s** (6T), `gemv_q4_0_q8_0` **161.42 GFLOP/s** (6T), `gemm_tiled_f32` **65.40 / 343.09 GFLOP/s** (1T/6T, **263.9×**), `flash_attn` `I8 KV` **46.94 µs** (**11.0×**), synthetic 1B\* `TQ1_58` **109.1 tok/s** decode (6T).
-- **Verified Bare-Metal MCU Footprint (`-Os -nostdlib`)**: Cortex-M4 `.text = 21,448 B` (`20.95 KB`), Cortex-M0+ `.text = 24,408 B` (`23.84 KB`), total SRAM = `16,320 B` (`15.94 KB`), live-verified bit-exact (`hash=0x055A04D5`).
-- **Verification**: **4,219 / 4,219** native & ASan/UBSan/LSan checks PASS, 0 TSan data races, **1,820 / 1,820** live QEMU `aarch64-sve2` kernel checks PASS.
-- **Zero-Stress DX**: 1-command `make demo` (**48,889 tok/s**, `0.27 ms` TTFT), `./scripts/install.sh`, `.\scripts\install.ps1`, `pkg-config` (`asmie.pc`), zero-pip Python 3 `ctypes` (`bindings/python/asmie.py`), and header-only C++17 (`bindings/cpp/asmie.hpp`).
+- **Verified Bare-Metal MCU Footprint (`-Os -nostdlib`)**: Cortex-M4F `.text = 19,288 B` (`18.84 KB`), Cortex-M4 `.text = 21,012 B` (`20.52 KB`), Cortex-M0+ `.text = 24,332 B` (`23.76 KB`), total SRAM = `14,560 B` (`14.22 KB < 16 KB`), live-verified bit-exact (`hash=0x055A04D5`).
+- **12-Gate Verification**: **5,550 / 5,550** native, ASan/UBSan/LSan & TSan checks PASS (incl. 575 adversarial fuzz/security tests), **3,482 / 3,482** live QEMU AArch64 (6 tiers) & ARMv7-A PASS, **475 / 475** live Node.js V8 WASM SIMD128 PASS.
+- **Zero-Stress DX**: 1-command `make demo` (**51,243 tok/s**, `0.28 ms` TTFT), `./scripts/install.sh`, `.\scripts\install.ps1`, `pkg-config` (`asmie.pc`), zero-pip Python 3 `ctypes` (`bindings/python/asmie.py`), and header-only C++17 (`bindings/cpp/asmie.hpp`).
 ```

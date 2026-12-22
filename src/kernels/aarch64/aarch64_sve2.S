@@ -16,9 +16,9 @@
  * ABI: Strict AAPCS64 (ZERO x18 usage; uses only caller-saved z0..z7, z16..z31).
  * ============================================================================ */
 
-#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__APPLE__)
-
 #include "../common/asm_macros.inc"
+
+#if (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__APPLE__)
 
 ASMIE_FILE_HEADER
 ASMIE_A64_EXT_SVE2
@@ -336,6 +336,11 @@ ASMIE_L(sve_rms_p1):
     fdiv    s1, s1, s2
     fadd    s1, s1, s0
 
+    /* Guard mean_sq <= 0.0f -> inv_rms = 0.0f (no NaN!) */
+    fmov    s2, wzr
+    fcmp    s1, #0.0
+    b.le    ASMIE_L(sve_rms_inv_ready)
+
     /* inv_rms via frsqrte + 2x frsqrts (< 1 ULP) */
     frsqrte s2, s1
     fmul    s3, s2, s2
@@ -344,6 +349,7 @@ ASMIE_L(sve_rms_p1):
     fmul    s3, s2, s2
     frsqrts s3, s1, s3
     fmul    s2, s2, s3
+ASMIE_L(sve_rms_inv_ready):
     dup     z2.s, z2.s[0]                   /* broadcast inv_rms across Z */
 
     /* Pass 2: VLA normalize & scale */
@@ -397,6 +403,6 @@ ASMIE_L(sve_vadd_done):
     ret
 ASMIE_FUNC_END asmie_vec_add_f32_sve
 
-ASMIE_FILE_FOOTER
-
 #endif /* (__aarch64__ || _M_ARM64) && !__APPLE__ */
+
+ASMIE_FILE_FOOTER

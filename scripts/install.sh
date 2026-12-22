@@ -29,8 +29,9 @@ Usage:
 
 Options:
   --prefix <dir>      Install prefix (default: $HOME/.local)
-  --profile <name>    Build profile: native | portable | sanitize | aarch64 |
-                      cortex-m4 | cortex-m0plus (default: native)
+  --profile <name>    Build profile: native | portable | sanitize | tsan |
+                      aarch64 | armv7 | cortex-m4 | cortex-m4f | cortex-m0plus
+                      (default: native)
   --jobs <N>          Parallel build jobs (default: auto-detected CPU count)
   --skip-tests        Skip post-build self-check (`make test`)
   --demo              Run 1-command live micro-LLM showcase (`make demo`)
@@ -148,9 +149,18 @@ if [ -z "$JOBS" ]; then
     fi
 fi
 
-# Detect C compiler for native/portable/sanitize profiles
+# Validate requested profile early with a helpful message
+case "$PROFILE" in
+    native|portable|sanitize|tsan|aarch64|armv7|cortex-m4|cortex-m4f|cortex-m0plus) ;;
+    *)
+        log_err "Unknown profile '$PROFILE'. Expected: native|portable|sanitize|tsan|aarch64|armv7|cortex-m4|cortex-m4f|cortex-m0plus"
+        exit 1
+        ;;
+esac
+
+# Detect C compiler for host profiles
 CC_OVERRIDE=""
-if [ "$PROFILE" = "native" ] || [ "$PROFILE" = "portable" ] || [ "$PROFILE" = "sanitize" ]; then
+if [ "$PROFILE" = "native" ] || [ "$PROFILE" = "portable" ] || [ "$PROFILE" = "sanitize" ] || [ "$PROFILE" = "tsan" ]; then
     if [ -n "${CC:-}" ]; then
         CC_OVERRIDE="$CC"
     elif command -v gcc >/dev/null 2>&1; then
@@ -183,8 +193,8 @@ fi
 # 2. Run self-check test suite on host-executable profiles
 if [ "$SKIP_TESTS" -eq 0 ]; then
     case "$PROFILE" in
-        native|sanitize)
-            log_info "Running self-check test suite (`make PROFILE=$PROFILE test`)..."
+        native|sanitize|tsan)
+            log_info "Running self-check test suite (make PROFILE=$PROFILE test)..."
             if [ -n "$CC_OVERRIDE" ]; then
                 "$MAKE_BIN" -j"$JOBS" PROFILE="$PROFILE" CC="$CC_OVERRIDE" test
             else
@@ -207,7 +217,7 @@ fi
 
 # 4. Optional live demo
 if [ "$RUN_DEMO" -eq 1 ] && [ "$PROFILE" = "native" ]; then
-    log_info "Running live micro-LLM showcase (`make demo`)..."
+    log_info "Running live micro-LLM showcase (make demo)..."
     if [ -n "$CC_OVERRIDE" ]; then
         "$MAKE_BIN" CC="$CC_OVERRIDE" demo
     else

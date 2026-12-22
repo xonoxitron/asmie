@@ -111,7 +111,10 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
     uint32_t vocab_size = model->cfg.vocab_size;
 
     int32_t stop_id = eff.stop_token_id;
-    if (stop_id < 0 && model->tokenizer.eos_id >= 0) {
+    if (stop_id < 0 &&
+        model->tokenizer.type != ASMIE_TOK_NONE &&
+        model->tokenizer.vocab_size > 0U &&
+        model->tokenizer.eos_id >= 0) {
         stop_id = model->tokenizer.eos_id;
     }
 
@@ -141,7 +144,9 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
         }
         pos += n_prompt;
     } else {
-        int32_t seed_tok = (model->tokenizer.bos_id >= 0 &&
+        int32_t seed_tok = (model->tokenizer.type != ASMIE_TOK_NONE &&
+                            model->tokenizer.vocab_size > 0U &&
+                            model->tokenizer.bos_id >= 0 &&
                             (uint32_t)model->tokenizer.bos_id < vocab_size)
                                ? model->tokenizer.bos_id
                                : 0;
@@ -195,7 +200,8 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
                 break;
             }
 
-            int      stopped = 0;
+            int      stopped  = 0;
+            uint32_t consumed = 0U;
             uint32_t k;
             for (k = 0U; k < n_acc && generated < eff.max_new_tokens; k++) {
                 int32_t tok = accepted[k];
@@ -207,13 +213,18 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
                     out_tokens[generated] = tok;
                 }
                 generated++;
+                consumed++;
                 if (gen_emit_token(model, &eff, tok) != 0) {
                     stopped = 1;
                     break;
                 }
             }
-            pos += n_acc;
-            next_tok = accepted[n_acc - 1U];
+            if (stopped && consumed < n_acc && ctx->kv.sink_len == 0U &&
+                pos + consumed <= ctx->kv.seq_len) {
+                (void)asmie_kv_rollback(&ctx->kv, pos + consumed);
+            }
+            pos += consumed;
+            next_tok = (consumed > 0U) ? accepted[consumed - 1U] : accepted[0];
             if (stopped) {
                 break;
             }
@@ -271,7 +282,10 @@ asmie_status_t asmie_generate_text(asmie_ctx_t *ctx,
     }
 #endif
 
-    bool add_bos = (ctx->kv.total_seen == 0U && ctx->model->tokenizer.bos_id >= 0);
+    bool add_bos = (ctx->kv.total_seen == 0U &&
+                    ctx->model->tokenizer.type != ASMIE_TOK_NONE &&
+                    ctx->model->tokenizer.vocab_size > 0U &&
+                    ctx->model->tokenizer.bos_id >= 0);
     asmie_status_t st = asmie_tokenize(&ctx->model->tokenizer, prompt, prompt_len,
                                        ids_buf, ids_cap, &n_ids, add_bos);
     if (st == ASMIE_OK) {

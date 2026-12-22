@@ -617,19 +617,27 @@ ASMIE_L(s2_rms_inv):
     divss       xmm0, xmm1
     addss       xmm0, xmm7                  /* xmm0 = mean_sq */
 
-    /* inv_rms = rsqrtss(mean_sq) + 1 Newton-Raphson step (< 1 ULP) */
-    rsqrtss     xmm1, xmm0                  /* y = rsqrt(x) */
-    movss       xmm2, xmm1
-    mulss       xmm2, xmm1                  /* y*y */
-    mulss       xmm2, xmm0                  /* x*y*y */
-    mulss       xmm2, dword ptr [rip + ASMIE_L(s2_half)] /* 0.5*x*y*y */
-    movss       xmm3, dword ptr [rip + ASMIE_L(s2_one_half)]
-    subss       xmm3, xmm2                  /* 1.5 - 0.5*x*y*y */
-    mulss       xmm1, xmm3                  /* refined inv_rms */
+    /* Exact IEEE-754 inv_rms = (mean_sq > 0) ? (1.0f / sqrtf(mean_sq)) : 0.0f
+     * Safe on x==0 && eps==0, +Inf (1/+Inf = 0), subnormals, and NaN! */
+    xorps       xmm2, xmm2
+    ucomiss     xmm0, xmm2
+    jp          ASMIE_L(s2_rms_sqrt)        /* preserve NaN */
+    jbe         ASMIE_L(s2_rms_zero_inv)    /* <= 0.0f -> 0.0f */
+ASMIE_L(s2_rms_sqrt):
+    sqrtss      xmm0, xmm0
+    movss       xmm1, dword ptr [rip + ASMIE_L(s2_one)]
+    divss       xmm1, xmm0
+    jmp         ASMIE_L(s2_rms_bcast)
+ASMIE_L(s2_rms_zero_inv):
+    xorps       xmm1, xmm1
+ASMIE_L(s2_rms_bcast):
     shufps      xmm1, xmm1, 0x00            /* broadcast inv_rms */
 
-    /* Pass 2: out[i] = x[i] * inv_rms * w[i] */
+    /* Pass 2: out[i] = x[i] * inv_rms * (w ? w[i] : 1.0f) */
     xor         rax, rax
+    test        rdx, rdx
+    jz          ASMIE_L(s2_rms_p2_nw_chk)
+
     cmp         rax, r8                     /* r8 = (n & ~3) * 4 */
     jae         ASMIE_L(s2_rms_p2_tail_chk)
 
@@ -656,6 +664,33 @@ ASMIE_L(s2_rms_p2_tail):
     add         rax, 4
     cmp         rax, r9
     jb          ASMIE_L(s2_rms_p2_tail)
+    jmp         ASMIE_L(s2_rms_done)
+
+    /* Unit-weight path when weight == NULL */
+ASMIE_L(s2_rms_p2_nw_chk):
+    cmp         rax, r8
+    jae         ASMIE_L(s2_rms_p2_nw_tail_chk)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(s2_rms_p2_nw_4):
+    movups      xmm4, xmmword ptr [rsi + rax]
+    mulps       xmm4, xmm1
+    movups      xmmword ptr [rdi + rax], xmm4
+    add         rax, 16
+    cmp         rax, r8
+    jb          ASMIE_L(s2_rms_p2_nw_4)
+
+ASMIE_L(s2_rms_p2_nw_tail_chk):
+    cmp         rax, r9
+    jae         ASMIE_L(s2_rms_done)
+
+ASMIE_L(s2_rms_p2_nw_tail):
+    movss       xmm4, dword ptr [rsi + rax]
+    mulss       xmm4, xmm1
+    movss       dword ptr [rdi + rax], xmm4
+    add         rax, 4
+    cmp         rax, r9
+    jb          ASMIE_L(s2_rms_p2_nw_tail)
 
 ASMIE_L(s2_rms_done):
     ASMIE_X64_EPILOGUE 0, 2, 0, 0
@@ -665,7 +700,7 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_sse2
  * 6. void asmie_vec_add_f32_sse2(float *dst, const float *a, const float *b, size_t n)
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_vec_add_f32_sse2
-    ASMIE_X64_PROLOGUE 4, 0, 0, 0, 0        /* uses only xmm0..xmm3 */
+    ASMIE_X64_PROLOGUE 4, 0, 0, 0, 0        /* uses only xmm0..xmm5 */
 
     xor         rax, rax
     mov         r8, rcx
@@ -817,10 +852,8 @@ ASMIE_L(s2_mask_0f):
     .byte 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F, 0x0F
 ASMIE_L(s2_bias_8):
     .byte 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
-ASMIE_L(s2_half):
-    .long 0x3F000000                        /* 0.5f */
-ASMIE_L(s2_one_half):
-    .long 0x3FC00000                        /* 1.5f */
+ASMIE_L(s2_one):
+    .long 0x3F800000                        /* 1.0f */
 
 ASMIE_FILE_FOOTER
 

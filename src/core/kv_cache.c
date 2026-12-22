@@ -168,12 +168,27 @@ asmie_status_t asmie_kv_init_static(asmie_kv_cache_t *kv,
     if (cfg->arch != ASMIE_ARCH_MAMBA && cfg->arch != ASMIE_ARCH_RWKV &&
         cfg->n_layers > 0U && n_kv_heads > 0U && max_seq > 0U) {
         size_t tok_stride = kv_token_stride(dt, head_dim, v_head_dim);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (tok_stride == 0U || (size_t)max_seq > (~(size_t)0U) / tok_stride) {
+            return ASMIE_ERR_OVERFLOW;
+        }
+#endif
         kv->token_stride_k = tok_stride;
         kv->token_stride_v = tok_stride;
         kv->head_stride_k  = (size_t)max_seq * tok_stride;
-        kv->head_stride_v  = (size_t)max_seq * tok_stride;
+        kv->head_stride_v  = kv->head_stride_k;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if ((size_t)n_kv_heads > (~(size_t)0U) / kv->head_stride_k) {
+            return ASMIE_ERR_OVERFLOW;
+        }
+#endif
         kv->layer_stride_k = (size_t)n_kv_heads * kv->head_stride_k;
-        kv->layer_stride_v = (size_t)n_kv_heads * kv->head_stride_v;
+        kv->layer_stride_v = kv->layer_stride_k;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if ((size_t)cfg->n_layers > (~(size_t)0U) / kv->layer_stride_k) {
+            return ASMIE_ERR_OVERFLOW;
+        }
+#endif
 
         size_t total_k = (size_t)cfg->n_layers * kv->layer_stride_k;
         size_t total_v = (size_t)cfg->n_layers * kv->layer_stride_v;
@@ -264,29 +279,36 @@ asmie_status_t asmie_kv_rollback(asmie_kv_cache_t *kv, uint32_t target_seq_len) 
     if (target_seq_len > kv->max_seq_len) {
         return ASMIE_ERR_BOUNDS;
     }
-    if (target_seq_len > kv->seq_len && kv->total_seen <= (uint64_t)kv->max_seq_len) {
+    if (target_seq_len > kv->seq_len) {
         return ASMIE_ERR_INVALID_ARG;
     }
 
-    if (kv->sink_len == 0U || kv->total_seen <= (uint64_t)kv->max_seq_len) {
+    /*
+     * Linear mode, pre-wrap ring, or rollback into/before the pinned sink region:
+     * reset ring_head to sink_len and set logical count directly.
+     */
+    if (kv->sink_len == 0U ||
+        target_seq_len == 0U ||
+        target_seq_len < kv->sink_len ||
+        (kv->ring_head == kv->sink_len && kv->total_seen <= (uint64_t)kv->max_seq_len)) {
         kv->seq_len    = target_seq_len;
         kv->ring_head  = kv->sink_len;
         kv->total_seen = (uint64_t)target_seq_len;
         return ASMIE_OK;
     }
 
-    /* StreamingLLM wrapped mode rollback by delta = kv->seq_len - target_seq_len */
-    uint32_t ring_cap = kv->max_seq_len - kv->sink_len;
-    uint32_t delta    = (kv->seq_len > target_seq_len) ? (kv->seq_len - target_seq_len) : 0U;
-    if (delta > ring_cap) {
-        return ASMIE_ERR_BOUNDS;
-    }
-    uint32_t cur_off = kv->ring_head - kv->sink_len;
-    uint32_t new_off = (cur_off + ring_cap - (delta % ring_cap)) % ring_cap;
-    kv->ring_head    = kv->sink_len + new_off;
-    kv->seq_len      = target_seq_len;
+    /*
+     * StreamingLLM wrapped-ring rollback:
+     * Discards the newest `delta = kv->seq_len - target_seq_len` entries at the
+     * tail of the ring while keeping `kv->ring_head` pinned on the oldest
+     * surviving ring entry so chronological attention order remains 100% intact.
+     */
+    uint32_t delta = kv->seq_len - target_seq_len;
+    kv->seq_len    = target_seq_len;
     if (kv->total_seen >= (uint64_t)delta) {
         kv->total_seen -= (uint64_t)delta;
+    } else {
+        kv->total_seen = (uint64_t)target_seq_len;
     }
     return ASMIE_OK;
 }
@@ -320,30 +342,56 @@ asmie_status_t asmie_kv_resolve_write_slot(const asmie_kv_cache_t *kv,
         return ASMIE_ERR_STATE;
     }
 
-    if (pos < kv->max_seq_len && kv->total_seen <= (uint64_t)pos) {
-        /* Still filling initial [0, max_seq_len) linearly */
+    if (pos < kv->sink_len) {
+        /* Filling or rewriting pinned attention-sink region [0, sink_len) */
         *phys_slot_out     = pos;
         *new_seq_len_out   = pos + 1U;
         *new_ring_head_out = kv->sink_len;
         return ASMIE_OK;
     }
 
-    if (pos < kv->max_seq_len && kv->total_seen < (uint64_t)kv->max_seq_len) {
-        /* Re-writing/overwriting within pre-wrap linear range */
+    /* Pre-wrap linear overwrite of an earlier position before any eviction */
+    if (kv->ring_head == kv->sink_len &&
+        kv->total_seen <= (uint64_t)kv->max_seq_len &&
+        pos < kv->max_seq_len &&
+        pos < kv->seq_len) {
         *phys_slot_out     = pos;
         *new_seq_len_out   = pos + 1U;
         *new_ring_head_out = kv->sink_len;
         return ASMIE_OK;
     }
 
-    /* Ring is full: evict oldest slot at kv->ring_head and advance ring_head */
-    uint32_t phys    = kv->ring_head;
-    uint32_t cur_off = phys - kv->sink_len;
-    uint32_t nxt_off = (cur_off + 1U) % ring_cap;
+    uint32_t ring_start = 0U;
+    if (kv->ring_head >= kv->sink_len) {
+        ring_start = kv->ring_head - kv->sink_len;
+        if (ring_start >= ring_cap) {
+            ring_start %= ring_cap;
+        }
+    }
 
-    *phys_slot_out     = phys;
+    if (kv->seq_len < kv->max_seq_len) {
+        /* Ring has free capacity (initial fill OR refilling after wrapped rollback) */
+        uint32_t ring_used = (kv->seq_len > kv->sink_len)
+                                 ? (kv->seq_len - kv->sink_len)
+                                 : 0U;
+        uint32_t write_off = ring_start + ring_used;
+        if (write_off >= ring_cap) {
+            write_off -= ring_cap;
+        }
+        *phys_slot_out     = kv->sink_len + write_off;
+        *new_seq_len_out   = ((kv->seq_len < kv->sink_len) ? kv->sink_len : kv->seq_len) + 1U;
+        *new_ring_head_out = kv->sink_len + ring_start;
+        return ASMIE_OK;
+    }
+
+    /* Ring is full: evict oldest slot at ring_start and advance ring_head by 1 */
+    uint32_t next_start = ring_start + 1U;
+    if (next_start >= ring_cap) {
+        next_start = 0U;
+    }
+    *phys_slot_out     = kv->sink_len + ring_start;
     *new_seq_len_out   = kv->max_seq_len;
-    *new_ring_head_out = kv->sink_len + nxt_off;
+    *new_ring_head_out = kv->sink_len + next_start;
     return ASMIE_OK;
 }
 
@@ -462,7 +510,7 @@ asmie_status_t asmie_kv_write_layer(asmie_kv_cache_t *kv,
                                     uint32_t phys_slot,
                                     const float *k_vec,
                                     const float *v_vec) {
-    if (!kv || !k_vec || !v_vec) {
+    if (!kv || !k_vec || !v_vec || !kv->k_data || !kv->v_data) {
         return ASMIE_ERR_INVALID_ARG;
     }
     if (layer_idx >= kv->n_layers || phys_slot >= kv->max_seq_len) {

@@ -216,7 +216,7 @@ void asmie_portable_flash_attn_head_f32(float *out, const float *q,
     for (d = 0U; d < v_head_dim; ++d) {
         o_acc[d] = 0.0f;
     }
-    if (kv_len == 0U) {
+    if (kv_len == 0U || p->k_cache == NULL || p->v_cache == NULL) {
         if (o_acc != out) {
             for (d = 0U; d < v_head_dim; ++d) {
                 out[d] = 0.0f;
@@ -287,7 +287,8 @@ void asmie_portable_flash_attn_head_f32(float *out, const float *q,
 
         /* 3. Accumulate exp(scores[j] - m_new) * V[phys_idx[j]] */
         for (j = 0U; j < tile_n; ++j) {
-            float w = asmie_portable_expf(scores[j] - m_new);
+            float diff = (scores[j] == m_new) ? 0.0f : (scores[j] - m_new);
+            float w = asmie_portable_expf(diff);
             uint32_t phys = phys_idx[j];
             const uint8_t *v_ptr = v_base + (size_t)phys * v_stride;
             l_run += w;

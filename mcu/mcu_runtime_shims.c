@@ -247,6 +247,19 @@ uint32_t mcu_cycles_read(void) {
 #endif
 }
 
+#if defined(ASMIE_MCU_OUT_SEMIHOST) && (ASMIE_MCU_OUT_SEMIHOST == 1)
+void mcu_halt(int exit_code) {
+    /* ARM Semihosting SYS_EXIT (0x18): 0x20026 = ApplicationExit (status 0) */
+    register uint32_t r0 __asm__("r0") = UINT32_C(0x18);
+    register uint32_t r1 __asm__("r1") = (exit_code == 0)
+                                             ? UINT32_C(0x20026)
+                                             : UINT32_C(0x20023);
+    __asm__ volatile ("bkpt #0xAB" : : "r"(r0), "r"(r1) : "memory");
+    for (;;) {
+    }
+}
+#endif
+
 #endif /* ASMIE_MCU_HOST_SIM */
 
 /* ============================================================================

@@ -16,6 +16,7 @@ import array
 import json
 import math
 import os
+import re
 import struct
 import sys
 import zlib
@@ -200,18 +201,16 @@ def quantize_f16_bytes(vals):
     out = bytearray(len(vals) * 2)
     pack_into = struct.pack_into
     for i, v in enumerate(vals):
-        if v > 65504.0:
-            v = 65504.0
-        elif v < -65504.0:
-            v = -65504.0
-        pack_into("<e", out, i * 2, v)
+        pack_into("<H", out, i * 2, f32_to_f16_bits(v))
     return bytes(out)
 
 def quantize_q8_0(vals, ne0):
     """Quantize row-major floats (ne0 innermost, multiple of 32) -> GGML Q8_0 (34B/32)."""
-    assert ne0 % 32 == 0, f"Q8_0 requires ne0 % 32 == 0, got {ne0}"
+    if ne0 <= 0 or (ne0 % 32) != 0:
+        raise ValueError(f"Q8_0 requires ne0 % 32 == 0, got {ne0}")
     n = len(vals)
-    assert n % 32 == 0
+    if (n % 32) != 0:
+        raise ValueError(f"Q8_0 requires element count % 32 == 0, got {n}")
     nb = n // 32
     out = bytearray(nb * 34)
     pack_into = struct.pack_into
@@ -219,7 +218,10 @@ def quantize_q8_0(vals, ne0):
         base = b * 32
         amax = 0.0
         for i in range(32):
-            av = abs(vals[base + i])
+            v = vals[base + i]
+            if not math.isfinite(v):
+                raise ValueError("Non-finite float (NaN/Inf) encountered during Q8_0 quantization")
+            av = abs(v)
             if av > amax:
                 amax = av
         d = amax / 127.0
@@ -238,9 +240,11 @@ def quantize_q8_0(vals, ne0):
 
 def quantize_q4_0(vals, ne0):
     """Quantize row-major floats (ne0 multiple of 32) -> GGML Q4_0 split-half (18B/32)."""
-    assert ne0 % 32 == 0, f"Q4_0 requires ne0 % 32 == 0, got {ne0}"
+    if ne0 <= 0 or (ne0 % 32) != 0:
+        raise ValueError(f"Q4_0 requires ne0 % 32 == 0, got {ne0}")
     n = len(vals)
-    assert n % 32 == 0
+    if (n % 32) != 0:
+        raise ValueError(f"Q4_0 requires element count % 32 == 0, got {n}")
     nb = n // 32
     out = bytearray(nb * 18)
     pack_into = struct.pack_into
@@ -248,7 +252,10 @@ def quantize_q4_0(vals, ne0):
         base = b * 32
         amax = 0.0
         for i in range(32):
-            av = abs(vals[base + i])
+            v = vals[base + i]
+            if not math.isfinite(v):
+                raise ValueError("Non-finite float (NaN/Inf) encountered during Q4_0 quantization")
+            av = abs(v)
             if av > amax:
                 amax = av
         d = amax / 7.0
@@ -270,6 +277,8 @@ def _quant_ternary_128(blk_vals):
     """Absmean BitNet b1.58 ternary quantization of 128 floats -> (d_f16_bits, 64 pair nibbles)."""
     s = 0.0
     for v in blk_vals:
+        if not math.isfinite(v):
+            raise ValueError("Non-finite float (NaN/Inf) encountered during TQ1_58 quantization")
         s += abs(v)
     mean_abs = s / 128.0
     if mean_abs < 1e-12:
@@ -287,8 +296,11 @@ def _quant_ternary_128(blk_vals):
 
 def quantize_tq1_58_rowmajor(vals, ne0):
     """Quantize row-major floats (ne0 multiple of 128) -> asmie_block_tq1_58_t (34B/128)."""
-    assert ne0 % 128 == 0, f"TQ1_58 requires ne0 % 128 == 0, got {ne0}"
+    if ne0 <= 0 or (ne0 % 128) != 0:
+        raise ValueError(f"TQ1_58 requires ne0 % 128 == 0, got {ne0}")
     n = len(vals)
+    if (n % 128) != 0:
+        raise ValueError(f"TQ1_58 requires element count % 128 == 0, got {n}")
     nb = n // 128
     out = bytearray(nb * 34)
     pack_into = struct.pack_into
@@ -305,7 +317,8 @@ def quantize_tq1_58_tiles(vals, m_rows, k_cols):
     Pack 2D matrix [M, K] (row-major, K % 128 == 0) into 16x128 T-MAC compute tiles
     (asmie_tile_tq1_58_t, 544B each, exact match to include/asmie/asmie_types.h).
     """
-    assert k_cols % 128 == 0, f"TQ1_58_TILE requires K % 128 == 0, got {k_cols}"
+    if k_cols <= 0 or (k_cols % 128) != 0:
+        raise ValueError(f"TQ1_58_TILE requires K % 128 == 0, got {k_cols}")
     k_blocks = k_cols // 128
     m_tiles = (m_rows + 15) // 16
     out = bytearray(m_tiles * k_blocks * 544)
@@ -391,6 +404,63 @@ def dequantize_to_f32(raw, dtype, ne):
                 byte = raw[off + 4 + j]
                 out[b * 32 + j]      = d * (byte & 0x0F) + m
                 out[b * 32 + j + 16] = d * (byte >> 4) + m
+        return out
+    if dtype == DTYPE_Q4_K:
+        nb = total // 256
+        out = [0.0] * total
+        for b in range(nb):
+            off = b * 144
+            d, dmin = struct.unpack_from("<ee", raw, off)
+            sc = raw[off + 4 : off + 16]
+            qs = raw[off + 16 : off + 144]
+            is_idx = 0
+            q_pos = 0
+            out_pos = b * 256
+            for _ in range(4):
+                def _get_sm(j):
+                    if j < 4:
+                        return sc[j] & 63, sc[j + 4] & 63
+                    return ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4),
+                            (sc[j + 4] >> 4)  | ((sc[j] >> 6) << 4))
+                s1, m1 = _get_sm(is_idx)
+                s2, m2 = _get_sm(is_idx + 1)
+                d1, mn1 = d * s1, dmin * m1
+                d2, mn2 = d * s2, dmin * m2
+                for l in range(32):
+                    out[out_pos + l]      = d1 * (qs[q_pos + l] & 0x0F) - mn1
+                    out[out_pos + 32 + l] = d2 * (qs[q_pos + l] >> 4)   - mn2
+                out_pos += 64
+                q_pos += 32
+                is_idx += 2
+        return out
+    if dtype == DTYPE_Q6_K:
+        nb = total // 256
+        out = [0.0] * total
+        for b in range(nb):
+            off = b * 210
+            ql = raw[off : off + 128]
+            qh = raw[off + 128 : off + 192]
+            sc = raw[off + 192 : off + 208]
+            d = struct.unpack_from("<e", raw, off + 208)[0]
+            for n_half in range(2):
+                ql_off = n_half * 64
+                qh_off = n_half * 32
+                sc_off = n_half * 8
+                y_off = b * 256 + n_half * 128
+                for l in range(32):
+                    is_i = l // 16
+                    q1 = ((ql[ql_off + l] & 0xF)      | (((qh[qh_off + l] >> 0) & 3) << 4)) - 32
+                    q2 = ((ql[ql_off + l + 32] & 0xF) | (((qh[qh_off + l] >> 2) & 3) << 4)) - 32
+                    q3 = ((ql[ql_off + l] >> 4)       | (((qh[qh_off + l] >> 4) & 3) << 4)) - 32
+                    q4 = ((ql[ql_off + l + 32] >> 4)  | (((qh[qh_off + l] >> 6) & 3) << 4)) - 32
+                    s0 = sc[sc_off + is_i + 0] - (256 if sc[sc_off + is_i + 0] >= 128 else 0)
+                    s2 = sc[sc_off + is_i + 2] - (256 if sc[sc_off + is_i + 2] >= 128 else 0)
+                    s4 = sc[sc_off + is_i + 4] - (256 if sc[sc_off + is_i + 4] >= 128 else 0)
+                    s6 = sc[sc_off + is_i + 6] - (256 if sc[sc_off + is_i + 6] >= 128 else 0)
+                    out[y_off + l + 0]  = d * s0 * q1
+                    out[y_off + l + 32] = d * s2 * q2
+                    out[y_off + l + 64] = d * s4 * q3
+                    out[y_off + l + 96] = d * s6 * q4
         return out
     if dtype == DTYPE_TQ1_58:
         dec = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0), (1, 1))
@@ -565,6 +635,31 @@ def map_tensor_name_to_role(name):
     }
     if sub in layer_map:
         return layer_map[sub], layer_idx, EXPERT_NONE
+
+    # MoE expert weights (Mixtral / Qwen-MoE / DeepSeek-MoE / GGUF)
+    for eprefix in ("block_sparse_moe.experts.", "mlp.experts.", "experts."):
+        if sub.startswith(eprefix):
+            erest = sub[len(eprefix):]
+            j = 0
+            while j < len(erest) and erest[j].isdigit():
+                j += 1
+            if j > 0 and j < len(erest) and erest[j] == ".":
+                eidx = int(erest[:j])
+                esub = erest[j + 1:]
+                if esub in ("w1.weight", "gate_proj.weight"):
+                    return ROLE_MOE_EXP_GATE, layer_idx, eidx
+                if esub in ("w3.weight", "up_proj.weight"):
+                    return ROLE_MOE_EXP_UP, layer_idx, eidx
+                if esub in ("w2.weight", "down_proj.weight"):
+                    return ROLE_MOE_EXP_DOWN, layer_idx, eidx
+    for gg_ep, role in (("ffn_gate.", ROLE_MOE_EXP_GATE),
+                        ("ffn_up.", ROLE_MOE_EXP_UP),
+                        ("ffn_down.", ROLE_MOE_EXP_DOWN)):
+        if sub.startswith(gg_ep) and sub.endswith(".weight"):
+            mid = sub[len(gg_ep) : -len(".weight")]
+            if mid.isdigit():
+                return role, layer_idx, int(mid)
+
     return ROLE_UNKNOWN, layer_idx, EXPERT_NONE
 
 # ============================================================================
@@ -749,7 +844,11 @@ def build_asmie_v1_bytes(hparams, tensors, vocab=None, tensor_align=64):
     return bytes(hdr) + bytes(body)
 
 def emit_c_header(blob, out_path, symbol="asmie_micro_llm_blob", align=16):
-    guard = os.path.basename(out_path).upper().replace(".", "_").replace("-", "_")
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", symbol):
+        raise ValueError(f"Invalid C identifier for --c-symbol: {symbol!r}")
+    guard = re.sub(r"[^A-Za-z0-9_]", "_", os.path.basename(out_path).upper())
+    if not guard or guard[0].isdigit():
+        guard = "ASMIE_" + guard
     lines = [
         "/* Auto-generated by ASMIE tools/convert_to_asmie.py — XIP Flash Model Blob */",
         f"#ifndef {guard}",
@@ -813,14 +912,20 @@ def _read_tokenizer_file(path, expected_vocab=0):
             "unk_id": 0,
         }
     # Karpathy tokenizer.bin
+    if len(raw) < 4:
+        raise ValueError(f"Truncated tokenizer.bin: {path}")
     pos = 4
     tokens = []
     scores = []
     while pos < len(raw):
         if expected_vocab > 0 and len(tokens) >= expected_vocab:
             break
+        if pos + 8 > len(raw):
+            raise ValueError(f"Truncated tokenizer.bin entry at offset {pos}")
         score, tlen = struct.unpack_from("<fi", raw, pos)
         pos += 8
+        if tlen < 0 or pos + tlen > len(raw):
+            raise ValueError(f"Invalid token length {tlen} in tokenizer.bin at offset {pos}")
         piece = raw[pos : pos + tlen]
         pos += tlen
         tokens.append(piece)
@@ -872,9 +977,16 @@ def _read_config_json(path):
 def load_asmie_input(path):
     with open(path, "rb") as f:
         raw = f.read()
+    if len(raw) < 64:
+        raise ValueError(f"File too small to be a valid .asmie v1 model ({len(raw)} bytes)")
     hdr = struct.unpack_from("<4sHHIIIIIIQIIQQ", raw, 0)
-    assert hdr[0] == b"ASMI", "Invalid .asmie magic"
-    _, _, _, flags, _, n_tensors, hp_off, tt_off, _, v_off, v_sz, _, _, _ = hdr
+    if hdr[0] != b"ASMI":
+        raise ValueError("Invalid .asmie magic")
+    _, version, _, flags, _, n_tensors, hp_off, tt_off, _, v_off, v_sz, _, _, _ = hdr
+    if version != 1:
+        raise ValueError(f"Unsupported .asmie version {version}")
+    if hp_off + 128 > len(raw) or tt_off + n_tensors * 64 > len(raw):
+        raise ValueError("Truncated .asmie header/tensor table")
     hp_vals = struct.unpack_from("<15I5f12I", raw, hp_off)
     hp = {
         "arch": hp_vals[0], "norm_type": hp_vals[1], "act_type": hp_vals[2],
@@ -891,13 +1003,21 @@ def load_asmie_input(path):
     }
     vocab = None
     if (flags & FILE_FLAG_HAS_VOCAB) and v_off > 0 and v_sz >= 32:
+        if v_off + v_sz > len(raw):
+            raise ValueError("Truncated .asmie vocab section")
         vh = struct.unpack_from("<IIiiiiII", raw, v_off)
         ttype, vsize, bos_id, eos_id, pad_id, unk_id, n_merges, sblob_sz = vh
+        if 32 + 10 * vsize + sblob_sz > v_sz:
+            raise ValueError("Corrupt .asmie vocab section bounds")
         offs = struct.unpack_from(f"<{vsize}I", raw, v_off + 32)
         scores = list(struct.unpack_from(f"<{vsize}f", raw, v_off + 32 + 4 * vsize))
         lens = struct.unpack_from(f"<{vsize}H", raw, v_off + 32 + 8 * vsize)
         sbase = v_off + 32 + 10 * vsize
-        tokens = [raw[sbase + offs[i] : sbase + offs[i] + lens[i]] for i in range(vsize)]
+        tokens = []
+        for i in range(vsize):
+            if offs[i] + lens[i] > sblob_sz:
+                raise ValueError(f"Corrupt .asmie vocab token slice at index {i}")
+            tokens.append(raw[sbase + offs[i] : sbase + offs[i] + lens[i]])
         merges = []
         if n_merges > 0 and sbase + sblob_sz < v_off + v_sz:
             mraw = raw[sbase + sblob_sz : v_off + v_sz].rstrip(b"\x00").decode("utf-8", errors="ignore")
@@ -910,6 +1030,8 @@ def load_asmie_input(path):
     for i in range(n_tensors):
         td = struct.unpack_from("<QHHHH6I3Q", raw, tt_off + i * 64)
         _, role, lidx, eidx, dtype, tflags, nd, ne0, ne1, ne2, ne3, doff, dsz, _ = td
+        if nd == 0 or nd > 4 or doff + dsz > len(raw):
+            raise ValueError(f"Corrupt .asmie tensor descriptor {i}")
         ne = [ne0, ne1, ne2, ne3][:nd]
         tensors.append({
             "role": role, "layer_idx": lidx, "expert_idx": eidx,
@@ -921,15 +1043,23 @@ def load_asmie_input(path):
 def load_gguf_input(path):
     with open(path, "rb") as f:
         raw = f.read()
-    assert raw[:4] == b"GGUF", "Not a GGUF file"
+    if len(raw) < 24 or raw[:4] != b"GGUF":
+        raise ValueError("Not a valid GGUF file")
     version, n_tensors, n_kv = struct.unpack_from("<IQQ", raw, 4)
-    assert version in (2, 3), f"Unsupported GGUF version {version}"
+    if version not in (2, 3):
+        raise ValueError(f"Unsupported GGUF version {version}")
+    if n_tensors == 0 or n_tensors > 1_000_000 or n_kv > 1_000_000:
+        raise ValueError(f"Invalid GGUF header counts (n_tensors={n_tensors}, n_kv={n_kv})")
     pos = 24
 
     def rd_str():
         nonlocal pos
+        if pos + 8 > len(raw):
+            raise ValueError("Truncated GGUF string length")
         slen = struct.unpack_from("<Q", raw, pos)[0]
         pos += 8
+        if slen > len(raw) - pos:
+            raise ValueError("Truncated GGUF string payload")
         b = raw[pos : pos + slen]
         pos += slen
         return b
@@ -939,29 +1069,42 @@ def load_gguf_input(path):
         6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d",
     }
 
-    def rd_val(vt):
+    def rd_val(vt, depth=0):
         nonlocal pos
+        if depth > 16:
+            raise ValueError("Excessive GGUF nested array depth")
         if vt in scalar_fmt:
             fmt = scalar_fmt[vt]
+            sz = struct.calcsize(fmt)
+            if pos + sz > len(raw):
+                raise ValueError("Truncated GGUF scalar value")
             v = struct.unpack_from(fmt, raw, pos)[0]
-            pos += struct.calcsize(fmt)
+            pos += sz
             return v
         if vt == 8:
             return rd_str()
         if vt == 9:
+            if pos + 12 > len(raw):
+                raise ValueError("Truncated GGUF array header")
             et, cnt = struct.unpack_from("<IQ", raw, pos)
             pos += 12
-            return [rd_val(et) for _ in range(cnt)]
+            if cnt > len(raw) - pos:
+                raise ValueError(f"GGUF array count {cnt} exceeds remaining file size")
+            return [rd_val(et, depth + 1) for _ in range(cnt)]
         raise ValueError(f"Unknown GGUF value type {vt}")
 
     kv = {}
     for _ in range(n_kv):
         k = rd_str().decode("utf-8")
+        if pos + 4 > len(raw):
+            raise ValueError("Truncated GGUF KV value type")
         vt = struct.unpack_from("<I", raw, pos)[0]
         pos += 4
         kv[k] = rd_val(vt)
 
     alignment = int(kv.get("general.alignment", 32))
+    if alignment <= 0 or (alignment & (alignment - 1)) != 0:
+        raise ValueError(f"Invalid GGUF alignment {alignment}")
     arch_name = kv.get("general.architecture", b"llama").decode("utf-8")
     arch_map = {
         "llama": ARCH_LLAMA, "qwen2": ARCH_QWEN2, "gemma": ARCH_GEMMA,
@@ -1013,15 +1156,21 @@ def load_gguf_input(path):
     ggml_to_asmie = {
         0: (DTYPE_F32, 1, 4), 1: (DTYPE_F16, 1, 2), 2: (DTYPE_Q4_0, 32, 18),
         3: (DTYPE_Q4_1, 32, 20), 8: (DTYPE_Q8_0, 32, 34), 12: (DTYPE_Q4_K, 256, 144),
-        14: (DTYPE_Q6_K, 256, 210), 24: (DTYPE_I8, 1, 1), 30: (DTYPE_BF16, 1, 2),
+        14: (DTYPE_Q6_K, 256, 210), 24: (DTYPE_I8, 1, 1), 25: (DTYPE_I16, 1, 2),
+        26: (DTYPE_I32, 1, 4), 30: (DTYPE_BF16, 1, 2),
         34: (DTYPE_TQ1_0, 256, 54), 35: (DTYPE_TQ2_0, 256, 66),
+        36: (DTYPE_TQ1_58, 128, 34), 158: (DTYPE_TQ1_58, 128, 34),
     }
 
     tinfos = []
     for _ in range(n_tensors):
         tname = rd_str().decode("utf-8")
+        if pos + 4 > len(raw):
+            raise ValueError("Truncated GGUF tensor ndims")
         nd = struct.unpack_from("<I", raw, pos)[0]
         pos += 4
+        if nd == 0 or nd > 4 or pos + 8 * nd + 12 > len(raw):
+            raise ValueError(f"Corrupt GGUF tensor info for {tname!r}")
         ne = list(struct.unpack_from(f"<{nd}Q", raw, pos))
         pos += 8 * nd
         gtype, rel_off = struct.unpack_from("<IQ", raw, pos)
@@ -1037,13 +1186,19 @@ def load_gguf_input(path):
             continue
         if role == ROLE_LM_HEAD:
             has_lm_head = True
+        if gtype not in ggml_to_asmie:
+            raise ValueError(f"Unsupported GGUF dtype id {gtype} for tensor {tname!r}")
         dt, be, bb = ggml_to_asmie[gtype]
+        if any(d <= 0 for d in ne):
+            raise ValueError(f"Invalid zero dimension in GGUF tensor {tname!r}")
         row_b = ((ne[0] + be - 1) // be) * bb
         n_rows = 1
         for d in ne[1:]:
             n_rows *= d
         nbytes = row_b * n_rows
         abs_off = data_start + rel_off
+        if abs_off + nbytes > len(raw):
+            raise ValueError(f"GGUF tensor {tname!r} payload out of file bounds")
         tensors.append({
             "name": tname, "role": role, "layer_idx": lidx, "expert_idx": eidx,
             "dtype": dt, "flags": 0, "ne": [int(x) for x in ne],
@@ -1056,8 +1211,14 @@ def load_gguf_input(path):
 def load_safetensors_input(path, config_path=None, tokenizer_path=None):
     with open(path, "rb") as f:
         raw = f.read()
+    if len(raw) < 10:
+        raise ValueError("File too small to be a valid SafeTensors checkpoint")
     hdr_len = struct.unpack_from("<Q", raw, 0)[0]
+    if hdr_len < 2 or hdr_len > len(raw) - 8 or hdr_len >= (1 << 28):
+        raise ValueError(f"Invalid SafeTensors header length {hdr_len}")
     hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+    if not isinstance(hdr, dict):
+        raise ValueError("SafeTensors header must be a JSON object")
     data_base = 8 + hdr_len
     dmap = {
         "F32": DTYPE_F32, "F16": DTYPE_F16, "BF16": DTYPE_BF16,
@@ -1074,15 +1235,23 @@ def load_safetensors_input(path, config_path=None, tokenizer_path=None):
     for name, info in hdr.items():
         if name == "__metadata__":
             continue
+        if not isinstance(info, dict) or "dtype" not in info or "data_offsets" not in info:
+            raise ValueError(f"Malformed SafeTensors entry {name!r}")
         role, lidx, eidx = map_tensor_name_to_role(name)
         if role == ROLE_UNKNOWN:
             continue
         if role == ROLE_LM_HEAD:
             has_lm_head = True
+        if info["dtype"] not in dmap:
+            raise ValueError(f"Unsupported SafeTensors dtype {info['dtype']!r} for {name!r}")
         dt = dmap[info["dtype"]]
-        shape = info["shape"]
-        ne = list(reversed(shape)) if shape else [1]
+        shape = info.get("shape", [])
+        if any(int(d) <= 0 for d in shape):
+            raise ValueError(f"Invalid SafeTensors shape {shape} for {name!r}")
+        ne = list(reversed([int(d) for d in shape])) if shape else [1]
         s0, s1 = info["data_offsets"]
+        if s0 < 0 or s1 < s0 or data_base + s1 > len(raw):
+            raise ValueError(f"SafeTensors offsets out of bounds for {name!r}")
         tensors.append({
             "name": name, "role": role, "layer_idx": lidx, "expert_idx": eidx,
             "dtype": dt, "flags": 0, "ne": ne,
@@ -1105,24 +1274,35 @@ def load_safetensors_input(path, config_path=None, tokenizer_path=None):
 def _pb_read_varint(buf, pos):
     val = 0
     shift = 0
-    while True:
+    end = len(buf)
+    while pos < end and shift < 64:
         b = buf[pos]
         pos += 1
+        if shift == 63 and b > 1:
+            raise ValueError("Corrupt protobuf varint overflow")
         val |= (b & 0x7F) << shift
         if (b & 0x80) == 0:
             return val, pos
         shift += 7
+    raise ValueError("Truncated or overlong protobuf varint")
 
 def _pb_skip(buf, pos, wt):
+    end = len(buf)
     if wt == 0:
         _, pos = _pb_read_varint(buf, pos)
         return pos
     if wt == 1:
+        if pos + 8 > end:
+            raise ValueError("Truncated protobuf fixed64")
         return pos + 8
     if wt == 2:
         ln, pos = _pb_read_varint(buf, pos)
+        if pos + ln > end:
+            raise ValueError("Truncated protobuf length-delimited field")
         return pos + ln
     if wt == 5:
+        if pos + 4 > end:
+            raise ValueError("Truncated protobuf fixed32")
         return pos + 4
     raise ValueError(f"Bad protobuf wire type {wt}")
 
@@ -1259,19 +1439,32 @@ def load_onnx_input(path, config_path=None, tokenizer_path=None):
 def load_llama2c_input(path, tokenizer_path=None):
     with open(path, "rb") as f:
         raw = f.read()
+    if len(raw) < 28:
+        raise ValueError(f"File too small to be a valid llama2.c checkpoint ({len(raw)} bytes)")
     magic = struct.unpack_from("<I", raw, 0)[0]
     if len(raw) >= 256 and magic == 0x616B3432:
         version, dim, hdim, n_layers, n_heads, n_kv, vocab_size, seq_len = struct.unpack_from("<8i", raw, 4)
+        if version not in (1, 2):
+            raise ValueError(f"Unsupported llama2.c ak42 version {version}")
         shared = raw[36] != 0
         group_size = struct.unpack_from("<i", raw, 37)[0] if version == 2 else 64
         off = 256
     else:
         version = 0
         dim, hdim, n_layers, n_heads, n_kv, vraw, seq_len = struct.unpack_from("<7i", raw, 0)
+        if vraw == 0:
+            raise ValueError("Invalid llama2.c vocab_size 0")
         shared = vraw > 0
         vocab_size = abs(vraw)
         group_size = 64
         off = 28
+
+    if (dim <= 0 or hdim <= 0 or n_layers <= 0 or n_heads <= 0 or n_kv <= 0 or
+            vocab_size <= 0 or seq_len <= 0 or (dim % n_heads) != 0 or
+            n_kv > n_heads or (n_heads % n_kv) != 0):
+        raise ValueError("Invalid llama2.c header hyperparameters")
+    if version == 2 and (group_size <= 0 or (dim % 32) != 0 or (hdim % 32) != 0):
+        raise ValueError(f"Invalid llama2.c v2 group_size/dims (group_size={group_size})")
 
     head_dim = dim // n_heads
     kv_dim = head_dim * n_kv
@@ -1292,6 +1485,8 @@ def load_llama2c_input(path, tokenizer_path=None):
             for d in ne:
                 n *= d
             nb = n * 4
+            if off + nb > len(raw):
+                raise ValueError(f"Truncated llama2.c payload at offset {off} (need {nb}B)")
             tensors.append({"role": role, "layer_idx": lidx, "expert_idx": EXPERT_NONE,
                             "dtype": DTYPE_F32, "flags": 0, "ne": ne, "data": raw[off : off + nb]})
             off += nb
@@ -1318,6 +1513,8 @@ def load_llama2c_input(path, tokenizer_path=None):
         def take_f32(role, lidx, ne):
             nonlocal off
             nb = ne[0] * 4
+            if off + nb > len(raw):
+                raise ValueError(f"Truncated llama2.c v2 norm payload at offset {off}")
             tensors.append({"role": role, "layer_idx": lidx, "expert_idx": EXPERT_NONE,
                             "dtype": DTYPE_F32, "flags": 0, "ne": ne, "data": raw[off : off + nb]})
             off += nb
@@ -1325,7 +1522,11 @@ def load_llama2c_input(path, tokenizer_path=None):
         def take_v2_q8(role, lidx, cols, rows):
             nonlocal off
             n = rows * cols
+            if (n % group_size) != 0:
+                raise ValueError(f"llama2.c v2 tensor size {n} not divisible by group_size {group_size}")
             ng = n // group_size
+            if off + n + ng * 4 > len(raw):
+                raise ValueError(f"Truncated llama2.c v2 Q8_0 payload at offset {off}")
             q_bytes = raw[off : off + n]
             off += n
             scales = struct.unpack_from(f"<{ng}f", raw, off)
@@ -1450,6 +1651,70 @@ def convert_tensors(tensors, target_dtype, emb_dtype=None, tile_tq1_58=True):
         out.append(nt)
     return out
 
+def infer_missing_hparams(hp, tensors, vocab=None):
+    """Fill missing structural hyperparameters from tensor shapes (e.g. standalone SafeTensors/ONNX)."""
+    max_layer = -1
+    max_expert = -1
+    wk_ne1 = 0
+    for t in tensors:
+        lidx = t["layer_idx"]
+        eidx = t["expert_idx"]
+        role = t["role"]
+        ne = t["ne"]
+        if lidx != LAYER_NONE and lidx > max_layer:
+            max_layer = lidx
+        if eidx != EXPERT_NONE and eidx > max_expert:
+            max_expert = eidx
+        if role == ROLE_TOK_EMB and len(ne) >= 2:
+            if hp.get("hidden_size", 0) == 0:
+                hp["hidden_size"] = ne[0]
+            if hp.get("vocab_size", 0) == 0:
+                hp["vocab_size"] = ne[1]
+        elif role in (ROLE_OUT_NORM_W, ROLE_ATTN_NORM_W) and len(ne) >= 1:
+            if hp.get("hidden_size", 0) == 0:
+                hp["hidden_size"] = ne[0]
+        elif role in (ROLE_FFN_W_GATE, ROLE_FFN_W_UP) and len(ne) >= 2:
+            if hp.get("intermediate_size", 0) == 0:
+                hp["intermediate_size"] = ne[1]
+        elif role == ROLE_FFN_W_DOWN and len(ne) >= 1:
+            if hp.get("intermediate_size", 0) == 0:
+                hp["intermediate_size"] = ne[0]
+        elif role == ROLE_ATTN_WK and len(ne) >= 2 and wk_ne1 == 0:
+            wk_ne1 = ne[1]
+
+    if hp.get("n_layers", 0) == 0 and max_layer >= 0:
+        hp["n_layers"] = max_layer + 1
+    if hp.get("n_experts", 0) == 0 and max_expert >= 0:
+        hp["n_experts"] = max_expert + 1
+    if hp.get("vocab_size", 0) == 0 and vocab and vocab.get("tokens"):
+        hp["vocab_size"] = len(vocab["tokens"])
+
+    dim = hp.get("hidden_size", 0)
+    if hp.get("n_heads", 0) == 0 and dim > 0:
+        if hp.get("head_dim", 0) > 0 and (dim % hp["head_dim"]) == 0:
+            hp["n_heads"] = dim // hp["head_dim"]
+        else:
+            for cand_hd in (128, 64, 32, 16, 8, dim):
+                if cand_hd > 0 and (dim % cand_hd) == 0:
+                    hp["head_dim"] = cand_hd
+                    hp["n_heads"] = dim // cand_hd
+                    break
+    if hp.get("head_dim", 0) == 0 and hp.get("n_heads", 0) > 0 and dim > 0:
+        hp["head_dim"] = dim // hp["n_heads"]
+    if hp.get("n_kv_heads", 0) == 0:
+        hd = hp.get("head_dim", 0)
+        if wk_ne1 > 0 and hd > 0 and (wk_ne1 % hd) == 0:
+            hp["n_kv_heads"] = wk_ne1 // hd
+        else:
+            hp["n_kv_heads"] = hp.get("n_heads", 0)
+    if hp.get("rope_dim", 0) == 0:
+        hp["rope_dim"] = hp.get("head_dim", 0)
+    if hp.get("v_head_dim", 0) == 0:
+        hp["v_head_dim"] = hp.get("head_dim", 0)
+    if hp.get("max_seq_len", 0) == 0:
+        hp["max_seq_len"] = 2048
+    return hp
+
 def main():
     ap = argparse.ArgumentParser(description="ASMIE Zero-Dependency Universal Model Converter -> .asmie v1")
     ap.add_argument("input", help="Input model file (.gguf, .safetensors, .onnx, .bin, .asmie)")
@@ -1471,38 +1736,51 @@ def main():
                     help="C array symbol name for --emit-c-header")
     args = ap.parse_args()
 
-    fmt = detect_format(args.input) if args.input_format == "auto" else args.input_format
-    if fmt == "asmie":
-        hp, tensors, vocab = load_asmie_input(args.input)
-    elif fmt == "gguf":
-        hp, tensors, vocab = load_gguf_input(args.input)
-    elif fmt == "safetensors":
-        hp, tensors, vocab = load_safetensors_input(args.input, args.config, args.tokenizer)
-    elif fmt == "onnx":
-        hp, tensors, vocab = load_onnx_input(args.input, args.config, args.tokenizer)
-    elif fmt == "llama2c":
-        hp, tensors, vocab = load_llama2c_input(args.input, args.tokenizer)
-    else:
-        raise ValueError(f"Unsupported input format: {fmt}")
+    try:
+        if args.align < 4 or (args.align & (args.align - 1)) != 0 or args.align > 65536:
+            raise ValueError(f"--align must be a power of 2 in [4, 65536], got {args.align}")
+        if not os.path.isfile(args.input):
+            raise FileNotFoundError(f"Input model file not found: {args.input}")
 
-    conv_tensors = convert_tensors(tensors, args.dtype, args.emb_dtype, tile_tq1_58=not args.no_tile)
-    dt_ids = {
-        "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,
-        "q4_0": DTYPE_Q4_0, "tq1_58": DTYPE_TQ1_58 if args.no_tile else DTYPE_TQ1_58_TILE,
-    }
-    hp["weight_dtype"] = dt_ids[args.dtype]
+        fmt = detect_format(args.input) if args.input_format == "auto" else args.input_format
+        if fmt == "asmie":
+            hp, tensors, vocab = load_asmie_input(args.input)
+        elif fmt == "gguf":
+            hp, tensors, vocab = load_gguf_input(args.input)
+        elif fmt == "safetensors":
+            hp, tensors, vocab = load_safetensors_input(args.input, args.config, args.tokenizer)
+        elif fmt == "onnx":
+            hp, tensors, vocab = load_onnx_input(args.input, args.config, args.tokenizer)
+        elif fmt == "llama2c":
+            hp, tensors, vocab = load_llama2c_input(args.input, args.tokenizer)
+        else:
+            raise ValueError(f"Unsupported input format: {fmt}")
 
-    blob = build_asmie_v1_bytes(hp, conv_tensors, vocab=vocab, tensor_align=args.align)
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    with open(args.output, "wb") as f:
-        f.write(blob)
+        if not tensors:
+            raise ValueError(f"No recognized model tensors found in {args.input}")
 
-    if args.emit_c_header:
-        os.makedirs(os.path.dirname(os.path.abspath(args.emit_c_header)), exist_ok=True)
-        emit_c_header(blob, args.emit_c_header, symbol=args.c_symbol, align=min(args.align, 64))
+        infer_missing_hparams(hp, tensors, vocab)
+        conv_tensors = convert_tensors(tensors, args.dtype, args.emb_dtype, tile_tq1_58=not args.no_tile)
+        dt_ids = {
+            "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,
+            "q4_0": DTYPE_Q4_0, "tq1_58": DTYPE_TQ1_58 if args.no_tile else DTYPE_TQ1_58_TILE,
+        }
+        hp["weight_dtype"] = dt_ids[args.dtype]
 
-    print(f"[asmie-convert] {args.input} ({fmt}) -> {args.output} "
-          f"({len(blob)} bytes, {len(conv_tensors)} tensors, dtype={args.dtype}, align={args.align}B)")
+        blob = build_asmie_v1_bytes(hp, conv_tensors, vocab=vocab, tensor_align=args.align)
+        os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+        with open(args.output, "wb") as f:
+            f.write(blob)
+
+        if args.emit_c_header:
+            os.makedirs(os.path.dirname(os.path.abspath(args.emit_c_header)), exist_ok=True)
+            emit_c_header(blob, args.emit_c_header, symbol=args.c_symbol, align=min(args.align, 64))
+
+        print(f"[asmie-convert] {args.input} ({fmt}) -> {args.output} "
+              f"({len(blob)} bytes, {len(conv_tensors)} tensors, dtype={args.dtype}, align={args.align}B)")
+    except (OSError, ValueError, KeyError, struct.error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        print(f"[asmie-convert] error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

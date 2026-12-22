@@ -74,60 +74,140 @@ uint64_t fmt_fnv1a_64(const char *data, size_t len) {
  * ============================================================================ */
 
 static void fmt_dtype_block_params(asmie_dtype_t dtype,
-                                   uint32_t *block_elems_out,
+                                   uint32_t *block_shift_out,
                                    uint32_t *block_bytes_out) {
-    switch (dtype) {
-        case ASMIE_DTYPE_F32:         *block_elems_out = 1U;   *block_bytes_out = 4U;   break;
-        case ASMIE_DTYPE_F16:         *block_elems_out = 1U;   *block_bytes_out = 2U;   break;
-        case ASMIE_DTYPE_BF16:        *block_elems_out = 1U;   *block_bytes_out = 2U;   break;
-        case ASMIE_DTYPE_Q8_0:        *block_elems_out = 32U;  *block_bytes_out = 34U;  break;
-        case ASMIE_DTYPE_Q4_0:        *block_elems_out = 32U;  *block_bytes_out = 18U;  break;
-        case ASMIE_DTYPE_Q4_1:        *block_elems_out = 32U;  *block_bytes_out = 20U;  break;
-        case ASMIE_DTYPE_Q4_K:        *block_elems_out = 256U; *block_bytes_out = 144U; break;
-        case ASMIE_DTYPE_Q6_K:        *block_elems_out = 256U; *block_bytes_out = 210U; break;
-        case ASMIE_DTYPE_Q8_K:        *block_elems_out = 256U; *block_bytes_out = 292U; break;
-        case ASMIE_DTYPE_TQ1_58:      *block_elems_out = 128U; *block_bytes_out = 34U;  break;
-        case ASMIE_DTYPE_TQ1_58_TILE: *block_elems_out = 128U; *block_bytes_out = 34U;  break;
-        case ASMIE_DTYPE_TQ1_0:       *block_elems_out = 256U; *block_bytes_out = 54U;  break;
-        case ASMIE_DTYPE_TQ2_0:       *block_elems_out = 256U; *block_bytes_out = 66U;  break;
-        case ASMIE_DTYPE_I8:          *block_elems_out = 1U;   *block_bytes_out = 1U;   break;
-        case ASMIE_DTYPE_I16:         *block_elems_out = 1U;   *block_bytes_out = 2U;   break;
-        case ASMIE_DTYPE_I32:         *block_elems_out = 1U;   *block_bytes_out = 4U;   break;
-        case ASMIE_DTYPE_U8:          *block_elems_out = 1U;   *block_bytes_out = 1U;   break;
-        default:                      *block_elems_out = 1U;   *block_bytes_out = 0U;   break;
+    static const uint8_t shifts[ASMIE_DTYPE_COUNT] = {
+        0U, 0U, 0U, 5U, 5U, 5U, 8U, 8U, 8U, 7U, 7U, 8U, 8U, 0U, 0U, 0U, 0U
+    };
+    static const uint16_t bytes[ASMIE_DTYPE_COUNT] = {
+        4U, 2U, 2U, 34U, 18U, 20U, 144U, 210U, 292U, 34U, 34U, 54U, 66U, 1U, 2U, 4U, 1U
+    };
+    if ((unsigned)dtype < (unsigned)ASMIE_DTYPE_COUNT) {
+        *block_shift_out = (uint32_t)shifts[dtype];
+        *block_bytes_out = (uint32_t)bytes[dtype];
+    } else {
+        *block_shift_out = 0U;
+        *block_bytes_out = 0U;
     }
 }
 
 size_t fmt_dtype_row_bytes(asmie_dtype_t dtype, uint32_t ne0) {
-    uint32_t be = 1U, bb = 0U;
+    uint32_t sh = 0U, bb = 0U;
     uint32_t nblocks;
     if (ne0 == 0U) {
         return 0U;
     }
-    fmt_dtype_block_params(dtype, &be, &bb);
-    nblocks = (ne0 + be - 1U) / be;
-    return (size_t)nblocks * (size_t)bb;
+    fmt_dtype_block_params(dtype, &sh, &bb);
+    if (bb == 0U) {
+        return 0U;
+    }
+    nblocks = ((ne0 - 1U) >> sh) + 1U;
+#if ASMIE_ARCH_ARM_CORTEX_M
+    {
+        uint32_t prod = 0U;
+        if (!fmt_u32_mul_checked(nblocks, bb, &prod)) {
+            return 0U;
+        }
+        return (size_t)prod;
+    }
+#else
+    {
+        uint64_t prod = (uint64_t)nblocks * (uint64_t)bb;
+        if (prod > (uint64_t)SIZE_MAX) {
+            return 0U;
+        }
+        return (size_t)prod;
+    }
+#endif
+}
+
+int fmt_tensor_nbytes_checked(asmie_dtype_t dtype, uint32_t n_dims,
+                              const uint32_t ne[4], uint64_t *bytes_out) {
+    uint32_t sh = 0U, bb = 0U;
+    uint32_t d;
+
+    if (!bytes_out || n_dims == 0U || n_dims > 4U) {
+        return 0;
+    }
+    for (d = 0U; d < n_dims; ++d) {
+        if (ne[d] == 0U) {
+            return 0;
+        }
+    }
+    fmt_dtype_block_params(dtype, &sh, &bb);
+    if (bb == 0U) {
+        return 0;
+    }
+
+#if ASMIE_ARCH_ARM_CORTEX_M
+    {
+        uint32_t acc = 1U;
+        uint32_t factors[5];
+        uint32_t nf = 0U;
+        if (dtype == ASMIE_DTYPE_TQ1_58_TILE) {
+            uint32_t n1 = (n_dims >= 2U) ? ne[1] : 1U;
+            factors[nf++] = ((ne[0] - 1U) >> 7U) + 1U;
+            factors[nf++] = ((n1 - 1U) >> 4U) + 1U;
+            factors[nf++] = (uint32_t)sizeof(asmie_tile_tq1_58_t);
+            d = 2U;
+        } else {
+            factors[nf++] = ((ne[0] - 1U) >> sh) + 1U;
+            factors[nf++] = bb;
+            d = 1U;
+        }
+        for (; d < n_dims; ++d) {
+            factors[nf++] = ne[d];
+        }
+        for (d = 0U; d < nf; ++d) {
+            uint64_t p = (uint64_t)acc * (uint64_t)factors[d];
+            if (p > (uint64_t)UINT32_MAX) {
+                return 0;
+            }
+            acc = (uint32_t)p;
+        }
+        *bytes_out = (uint64_t)acc;
+        return 1;
+    }
+#else
+    {
+        uint64_t acc;
+        uint64_t n1 = (n_dims >= 2U) ? (uint64_t)ne[1] : 1U;
+        uint64_t n2 = (n_dims >= 3U) ? (uint64_t)ne[2] : 1U;
+        uint64_t n3 = (n_dims >= 4U) ? (uint64_t)ne[3] : 1U;
+
+        if (dtype == ASMIE_DTYPE_TQ1_58_TILE) {
+            uint64_t kb = (uint64_t)(((ne[0] - 1U) >> 7U) + 1U);
+            uint64_t mt = (uint64_t)((((n_dims >= 2U ? ne[1] : 1U) - 1U) >> 4U) + 1U);
+            if (!fmt_u64_mul_checked(mt, kb, &acc) ||
+                !fmt_u64_mul_checked(acc, (uint64_t)sizeof(asmie_tile_tq1_58_t), &acc) ||
+                !fmt_u64_mul_checked(acc, n2, &acc) ||
+                !fmt_u64_mul_checked(acc, n3, &acc)) {
+                return 0;
+            }
+            *bytes_out = acc;
+            return 1;
+        }
+        {
+            uint64_t nb = (uint64_t)(((ne[0] - 1U) >> sh) + 1U);
+            if (!fmt_u64_mul_checked(nb, (uint64_t)bb, &acc) ||
+                !fmt_u64_mul_checked(acc, n1, &acc) ||
+                !fmt_u64_mul_checked(acc, n2, &acc) ||
+                !fmt_u64_mul_checked(acc, n3, &acc)) {
+                return 0;
+            }
+            *bytes_out = acc;
+            return 1;
+        }
+    }
+#endif
 }
 
 uint64_t fmt_tensor_nbytes(asmie_dtype_t dtype, uint32_t n_dims, const uint32_t ne[4]) {
-    uint64_t ne0, ne1, ne2, ne3;
-    if (n_dims == 0U || n_dims > 4U) {
+    uint64_t bytes = 0U;
+    if (!fmt_tensor_nbytes_checked(dtype, n_dims, ne, &bytes)) {
         return 0U;
     }
-    ne0 = ne[0];
-    ne1 = (n_dims >= 2U) ? ne[1] : 1U;
-    ne2 = (n_dims >= 3U) ? ne[2] : 1U;
-    ne3 = (n_dims >= 4U) ? ne[3] : 1U;
-
-    if (dtype == ASMIE_DTYPE_TQ1_58_TILE) {
-        uint64_t k_blocks = (ne0 + ASMIE_QK_TQ1_58 - 1U) / ASMIE_QK_TQ1_58;
-        uint64_t m_tiles = (ne1 + ASMIE_TILE_M_TQ1_58 - 1U) / ASMIE_TILE_M_TQ1_58;
-        return m_tiles * k_blocks * (uint64_t)sizeof(asmie_tile_tq1_58_t) * ne2 * ne3;
-    }
-    {
-        uint64_t row_b = (uint64_t)fmt_dtype_row_bytes(dtype, (uint32_t)ne0);
-        return row_b * ne1 * ne2 * ne3;
-    }
+    return bytes;
 }
 
 void fmt_tensor_setup(asmie_tensor_t *t, asmie_dtype_t dtype,
@@ -174,6 +254,9 @@ static int fmt_probe_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_
     unsigned shift = 0U;
     while (*pos < len && shift < 64U) {
         uint8_t b = buf[(*pos)++];
+        if (shift == 63U && b > 1U) {
+            return 0;
+        }
         result |= (uint64_t)(b & 0x7FU) << shift;
         if ((b & 0x80U) == 0U) {
             *val = result;
@@ -351,6 +434,22 @@ static int fmt_probe_llama2c_v0(const asmie_io_t *io, const uint8_t *hdr, size_t
 #endif /* !ASMIE_FREESTANDING */
 
 asmie_format_t asmie_format_probe(const asmie_io_t *io) {
+#if ASMIE_ARCH_ARM_CORTEX_M
+    uint8_t hdr[4];
+    if (!io || io->size < 64U) {
+        return ASMIE_FMT_AUTO;
+    }
+    if (fmt_io_read_exact(io, 0U, hdr, 4U) != ASMIE_OK) {
+        return ASMIE_FMT_AUTO;
+    }
+    if (hdr[0] == ASMIE_NATIVE_MAGIC_0 &&
+        hdr[1] == ASMIE_NATIVE_MAGIC_1 &&
+        hdr[2] == ASMIE_NATIVE_MAGIC_2 &&
+        hdr[3] == ASMIE_NATIVE_MAGIC_3) {
+        return ASMIE_FMT_ASMIE;
+    }
+    return ASMIE_FMT_AUTO;
+#else
     uint8_t hdr[64];
     size_t n;
 
@@ -371,7 +470,6 @@ asmie_format_t asmie_format_probe(const asmie_io_t *io) {
         return ASMIE_FMT_ASMIE;
     }
 
-#if !ASMIE_ARCH_ARM_CORTEX_M
     /* 2. GGUF v2 / v3 ("GGUF") */
     if (n >= 24U &&
         hdr[0] == 'G' && hdr[1] == 'G' && hdr[2] == 'U' && hdr[3] == 'F') {
@@ -409,9 +507,9 @@ asmie_format_t asmie_format_probe(const asmie_io_t *io) {
         return ASMIE_FMT_ONNX;
     }
 #endif
-#endif /* !ASMIE_ARCH_ARM_CORTEX_M */
 
     return ASMIE_FMT_AUTO;
+#endif /* ASMIE_ARCH_ARM_CORTEX_M */
 }
 
 /* ============================================================================
@@ -433,6 +531,12 @@ asmie_status_t asmie_model_load_io(asmie_model_t *model_out,
         fmt = asmie_format_probe(io);
     }
 
+#if ASMIE_ARCH_ARM_CORTEX_M
+    if (fmt == ASMIE_FMT_ASMIE) {
+        return asmie_load_native(model_out, io, &local_opts);
+    }
+    return (fmt == ASMIE_FMT_AUTO) ? ASMIE_ERR_FORMAT : ASMIE_ERR_UNSUPPORTED;
+#else
     switch (fmt) {
         case ASMIE_FMT_ASMIE:
             return asmie_load_native(model_out, io, &local_opts);
@@ -447,6 +551,7 @@ asmie_status_t asmie_model_load_io(asmie_model_t *model_out,
         default:
             return ASMIE_ERR_FORMAT;
     }
+#endif
 }
 
 #if !ASMIE_FREESTANDING
@@ -1225,9 +1330,9 @@ void fmt_finalize_model_config(asmie_model_t *model) {
     if (c->head_dim == 0U && c->n_heads > 0U) c->head_dim = c->hidden_size / c->n_heads;
     if (c->v_head_dim == 0U) c->v_head_dim = c->head_dim;
     if (c->rope_dim == 0U) c->rope_dim = c->head_dim;
-    if (c->rope_freq_base <= 0.0f) c->rope_freq_base = 10000.0f;
-    if (c->rope_freq_scale <= 0.0f) c->rope_freq_scale = 1.0f;
-    if (c->norm_eps <= 0.0f) c->norm_eps = 1e-5f;
+    if (!fmt_f32_is_pos_finite(c->rope_freq_base))  c->rope_freq_base  = 10000.0f;
+    if (!fmt_f32_is_pos_finite(c->rope_freq_scale)) c->rope_freq_scale = 1.0f;
+    if (!fmt_f32_is_pos_finite(c->norm_eps))        c->norm_eps        = 1e-5f;
     if (!asmie_tensor_is_valid(&model->lm_head) && asmie_tensor_is_valid(&model->tok_emb)) {
         model->lm_head = model->tok_emb;
         model->lm_head.flags |= ASMIE_TENSOR_FLAG_VIEW;
@@ -1285,9 +1390,11 @@ void fmt_finalize_model_config(asmie_model_t *model) {
     if (c->head_dim == 0U && c->n_heads > 0U) c->head_dim = c->hidden_size / c->n_heads;
     if (c->v_head_dim == 0U) c->v_head_dim = c->head_dim;
     if (c->rope_dim == 0U) c->rope_dim = c->head_dim;
-    if (c->rope_freq_base <= 0.0f) c->rope_freq_base = 10000.0f;
-    if (c->rope_freq_scale <= 0.0f) c->rope_freq_scale = 1.0f;
-    if (c->norm_eps <= 0.0f) c->norm_eps = 1e-5f;
+    if (!(c->rope_freq_base > 0.0f) || !fmt_f32_is_finite(c->rope_freq_base)) c->rope_freq_base = 10000.0f;
+    if (!(c->rope_freq_scale > 0.0f) || !fmt_f32_is_finite(c->rope_freq_scale)) c->rope_freq_scale = 1.0f;
+    if (!(c->norm_eps > 0.0f) || !fmt_f32_is_finite(c->norm_eps)) c->norm_eps = 1e-5f;
+    if (!(c->attn_logit_softcap >= 0.0f) || !fmt_f32_is_finite(c->attn_logit_softcap)) c->attn_logit_softcap = 0.0f;
+    if (!(c->final_logit_softcap >= 0.0f) || !fmt_f32_is_finite(c->final_logit_softcap)) c->final_logit_softcap = 0.0f;
     if (c->max_seq_len == 0U) c->max_seq_len = 2048U;
     if (c->n_experts > 0U && c->n_experts_used == 0U) c->n_experts_used = 2U;
     if (c->n_experts > 0U && c->moe_layer_freq == 0U) c->moe_layer_freq = 1U;
@@ -1324,26 +1431,114 @@ void fmt_finalize_model_config(asmie_model_t *model) {
 #endif
 }
 
+asmie_status_t fmt_validate_model_config(const asmie_model_t *model) {
+    const asmie_model_config_t *c;
+    if (!model) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    c = &model->cfg;
+    if (c->n_layers == 0U || c->n_layers > FMT_MAX_LAYERS ||
+        c->hidden_size == 0U || c->hidden_size > FMT_MAX_HIDDEN_SIZE ||
+        c->vocab_size == 0U || c->vocab_size > FMT_MAX_VOCAB_SIZE ||
+        c->n_heads == 0U || c->n_heads > FMT_MAX_HEADS ||
+        c->n_kv_heads == 0U || c->n_kv_heads > c->n_heads ||
+        (c->n_heads % c->n_kv_heads) != 0U ||
+        c->head_dim == 0U ||
+        c->max_seq_len == 0U || c->max_seq_len > FMT_MAX_SEQ_LEN ||
+        c->intermediate_size > FMT_MAX_INTERMEDIATE ||
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        c->n_experts > FMT_MAX_EXPERTS ||
+        c->n_shared_experts > FMT_MAX_SHARED_EXPERTS ||
+#endif
+        !asmie_tensor_is_valid(&model->tok_emb) || !model->layers) {
+        return ASMIE_ERR_FORMAT;
+    }
+    return ASMIE_OK;
+}
+
 /* ============================================================================
  * 9. Hosted-Only Shared Utilities (JSON Parser, config.json, External Tokenizers)
  * ============================================================================ */
 
 #if !ASMIE_FREESTANDING
 
-size_t fmt_calc_layers_arena_bytes(const asmie_model_config_t *cfg) {
+int fmt_is_safe_rel_path(const char *rel_path) {
+    size_t i = 0U;
+    size_t seg_start = 0U;
+    if (!rel_path || rel_path[0] == '\0') {
+        return 0;
+    }
+    /* Reject absolute Unix/Windows paths and drive prefixes (e.g. "/etc/...", "C:...") */
+    if (rel_path[0] == '/' || rel_path[0] == '\\') {
+        return 0;
+    }
+    while (1) {
+        char ch = rel_path[i];
+        if (ch == '\0' || ch == '/' || ch == '\\') {
+            size_t seg_len = i - seg_start;
+            /* Reject empty segments ("a//b"), "." traversal, and ".." parent traversal */
+            if (seg_len == 0U || (seg_len == 2U && rel_path[seg_start] == '.' && rel_path[seg_start + 1U] == '.')) {
+                return 0;
+            }
+            if (ch == '\0') {
+                break;
+            }
+            seg_start = i + 1U;
+        } else {
+            /* Reject drive colons and ASCII control characters */
+            if (ch == ':' || (unsigned char)ch < 0x20U) {
+                return 0;
+            }
+        }
+        ++i;
+    }
+    return 1;
+}
+
+int fmt_calc_layers_arena_bytes_checked(const asmie_model_config_t *cfg, size_t *out) {
     size_t total = 0U;
+    if (!cfg || !out) {
+        return 0;
+    }
+    if (cfg->n_layers > FMT_MAX_LAYERS ||
+        cfg->n_experts > FMT_MAX_EXPERTS ||
+        cfg->n_shared_experts > FMT_MAX_SHARED_EXPERTS) {
+        return 0;
+    }
     if (cfg->n_layers > 0U) {
-        total += asmie_align_up((size_t)cfg->n_layers * sizeof(asmie_layer_weights_t), 16U) + 16U;
+        size_t lbytes = 0U;
+        if (!fmt_size_mul_checked((size_t)cfg->n_layers, sizeof(asmie_layer_weights_t), &lbytes) ||
+            lbytes > SIZE_MAX - 32U) {
+            return 0;
+        }
+        total = asmie_align_up(lbytes, 16U) + 16U;
         if (cfg->n_experts > 0U) {
-            total += (size_t)cfg->n_layers *
-                     (asmie_align_up((size_t)cfg->n_experts * sizeof(asmie_moe_expert_t), 16U) + 16U);
+            size_t per_l = 0U, exp_tot = 0U;
+            if (!fmt_size_mul_checked((size_t)cfg->n_experts, sizeof(asmie_moe_expert_t), &per_l) ||
+                per_l > SIZE_MAX - 32U) {
+                return 0;
+            }
+            per_l = asmie_align_up(per_l, 16U) + 16U;
+            if (!fmt_size_mul_checked((size_t)cfg->n_layers, per_l, &exp_tot) ||
+                !fmt_size_add_checked(total, exp_tot, &total)) {
+                return 0;
+            }
         }
         if (cfg->n_shared_experts > 0U) {
-            total += (size_t)cfg->n_layers *
-                     (asmie_align_up((size_t)cfg->n_shared_experts * sizeof(asmie_moe_expert_t), 16U) + 16U);
+            size_t per_l = 0U, sh_tot = 0U;
+            if (!fmt_size_mul_checked((size_t)cfg->n_shared_experts, sizeof(asmie_moe_expert_t), &per_l) ||
+                per_l > SIZE_MAX - 32U) {
+                return 0;
+            }
+            per_l = asmie_align_up(per_l, 16U) + 16U;
+            if (!fmt_size_mul_checked((size_t)cfg->n_layers, per_l, &sh_tot) ||
+                !fmt_size_add_checked(total, sh_tot, &total)) {
+                return 0;
+            }
         }
     }
-    return total;
+    *out = total;
+    return 1;
 }
 
 asmie_status_t fmt_alloc_model_layers(asmie_model_t *model) {
@@ -1403,9 +1598,10 @@ asmie_status_t fmt_read_entire_file(const char *path, uint8_t **data_out, size_t
         return ASMIE_ERR_IO;
     }
     fsz = ftell(fp);
-    if (fsz < 0L) {
+    if (fsz < 0L || (uint64_t)fsz > FMT_MAX_COMPANION_FILE ||
+        (uint64_t)fsz >= (uint64_t)SIZE_MAX) {
         fclose(fp);
-        return ASMIE_ERR_IO;
+        return ASMIE_ERR_BOUNDS;
     }
     if (fseek(fp, 0L, SEEK_SET) != 0) {
         fclose(fp);
@@ -1563,11 +1759,86 @@ int fmt_json_read_string(fmt_json_cursor_t *c, char *out, size_t out_cap, size_t
 int fmt_json_read_i64(fmt_json_cursor_t *c, int64_t *out) {
     char tmp[64];
     size_t n = 0U;
+    const char *start_p;
+    char *endp = NULL;
+    int has_float_chars = 0;
+
+    fmt_json_skip_ws(c);
+    if (c->p >= c->end) return 0;
+    start_p = c->p;
+    while (c->p < c->end && n + 1U < sizeof(tmp)) {
+        char ch = *c->p;
+        if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+') {
+            tmp[n++] = ch;
+            ++c->p;
+        } else if (ch == '.' || ch == 'e' || ch == 'E') {
+            has_float_chars = 1;
+            tmp[n++] = ch;
+            ++c->p;
+        } else {
+            break;
+        }
+    }
+    if (n == 0U || (n + 1U == sizeof(tmp) && c->p < c->end &&
+                    ((*c->p >= '0' && *c->p <= '9') || *c->p == '.' || *c->p == 'e' || *c->p == 'E'))) {
+        c->p = start_p;
+        return 0;
+    }
+    tmp[n] = '\0';
+    if (!has_float_chars) {
+        /* Exact integer parse (avoids UB from huge double -> int64_t casts) */
+        int neg = 0;
+        size_t i = 0U;
+        uint64_t acc = 0U;
+        uint64_t limit;
+        if (tmp[i] == '-') { neg = 1; ++i; }
+        else if (tmp[i] == '+') { ++i; }
+        if (i >= n || tmp[i] < '0' || tmp[i] > '9') {
+            c->p = start_p;
+            return 0;
+        }
+        limit = neg ? (UINT64_C(9223372036854775808)) : (UINT64_C(9223372036854775807));
+        for (; i < n; ++i) {
+            uint64_t digit;
+            if (tmp[i] < '0' || tmp[i] > '9') {
+                c->p = start_p;
+                return 0;
+            }
+            digit = (uint64_t)(tmp[i] - '0');
+            if (acc > (limit - digit) / 10U) {
+                c->p = start_p;
+                return 0;
+            }
+            acc = acc * 10U + digit;
+        }
+        if (neg) {
+            *out = (acc == UINT64_C(9223372036854775808)) ? INT64_MIN : -(int64_t)acc;
+        } else {
+            *out = (int64_t)acc;
+        }
+        return 1;
+    }
+    {
+        double dv = strtod(tmp, &endp);
+        if (endp != tmp + n || !(dv >= -9.0e18 && dv <= 9.0e18)) {
+            c->p = start_p;
+            return 0;
+        }
+        *out = (int64_t)dv;
+        return 1;
+    }
+}
+
+int fmt_json_read_f64(fmt_json_cursor_t *c, double *out) {
+    char tmp[64];
+    size_t n = 0U;
+    const char *start_p;
     char *endp = NULL;
     double dv;
 
     fmt_json_skip_ws(c);
     if (c->p >= c->end) return 0;
+    start_p = c->p;
     while (c->p < c->end && n + 1U < sizeof(tmp)) {
         char ch = *c->p;
         if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' ||
@@ -1581,32 +1852,12 @@ int fmt_json_read_i64(fmt_json_cursor_t *c, int64_t *out) {
     if (n == 0U) return 0;
     tmp[n] = '\0';
     dv = strtod(tmp, &endp);
-    if (endp == tmp) return 0;
-    *out = (int64_t)dv;
-    return 1;
-}
-
-int fmt_json_read_f64(fmt_json_cursor_t *c, double *out) {
-    char tmp[64];
-    size_t n = 0U;
-    char *endp = NULL;
-
-    fmt_json_skip_ws(c);
-    if (c->p >= c->end) return 0;
-    while (c->p < c->end && n + 1U < sizeof(tmp)) {
-        char ch = *c->p;
-        if ((ch >= '0' && ch <= '9') || ch == '-' || ch == '+' ||
-            ch == '.' || ch == 'e' || ch == 'E') {
-            tmp[n++] = ch;
-            ++c->p;
-        } else {
-            break;
-        }
+    if (endp != tmp + n || !(dv == dv)) {
+        c->p = start_p;
+        return 0;
     }
-    if (n == 0U) return 0;
-    tmp[n] = '\0';
-    *out = strtod(tmp, &endp);
-    return (endp != tmp);
+    *out = dv;
+    return 1;
 }
 
 int fmt_json_read_bool(fmt_json_cursor_t *c, int *out) {
@@ -1736,71 +1987,102 @@ asmie_status_t fmt_load_config_json_file(const char *path,
             return ASMIE_ERR_FORMAT;
         }
         fmt_json_skip_ws(&c);
+        if (c.p >= c.end) {
+            free(data);
+            return ASMIE_ERR_FORMAT;
+        }
 
         if (fmt_strcmp(key, "model_type") == 0 && *c.p == '"') {
             if (fmt_json_read_string(&c, sval, sizeof(sval), NULL)) {
                 fmt_apply_arch_defaults(cfg, fmt_arch_from_name(sval));
             }
-        } else if ((fmt_strcmp(key, "hidden_size") == 0 || fmt_strcmp(key, "n_embd") == 0) &&
-                   fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->hidden_size = (uint32_t)iv;
-        } else if ((fmt_strcmp(key, "intermediate_size") == 0 || fmt_strcmp(key, "n_inner") == 0) &&
-                   fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->intermediate_size = (uint32_t)iv;
-        } else if ((fmt_strcmp(key, "num_hidden_layers") == 0 || fmt_strcmp(key, "n_layer") == 0) &&
-                   fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->n_layers = (uint32_t)iv;
-        } else if ((fmt_strcmp(key, "num_attention_heads") == 0 || fmt_strcmp(key, "n_head") == 0) &&
-                   fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->n_heads = (uint32_t)iv;
-        } else if (fmt_strcmp(key, "num_key_value_heads") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->n_kv_heads = (uint32_t)iv;
-        } else if (fmt_strcmp(key, "head_dim") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->head_dim = (uint32_t)iv;
-        } else if (fmt_strcmp(key, "vocab_size") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->vocab_size = (uint32_t)iv;
-        } else if ((fmt_strcmp(key, "max_position_embeddings") == 0 || fmt_strcmp(key, "n_positions") == 0) &&
-                   fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->max_seq_len = (uint32_t)iv;
+        } else if (fmt_strcmp(key, "hidden_size") == 0 || fmt_strcmp(key, "n_embd") == 0) {
+            if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_HIDDEN_SIZE) {
+                free(data); return ASMIE_ERR_FORMAT;
+            }
+            cfg->hidden_size = (uint32_t)iv;
+        } else if (fmt_strcmp(key, "intermediate_size") == 0 || fmt_strcmp(key, "n_inner") == 0) {
+            if (*c.p == 'n') {
+                if (!fmt_json_skip_value(&c)) { free(data); return ASMIE_ERR_FORMAT; }
+            } else {
+                if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_INTERMEDIATE) {
+                    free(data); return ASMIE_ERR_FORMAT;
+                }
+                cfg->intermediate_size = (uint32_t)iv;
+            }
+        } else if (fmt_strcmp(key, "num_hidden_layers") == 0 || fmt_strcmp(key, "n_layer") == 0) {
+            if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_LAYERS) {
+                free(data); return ASMIE_ERR_FORMAT;
+            }
+            cfg->n_layers = (uint32_t)iv;
+        } else if (fmt_strcmp(key, "num_attention_heads") == 0 || fmt_strcmp(key, "n_head") == 0) {
+            if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_HEADS) {
+                free(data); return ASMIE_ERR_FORMAT;
+            }
+            cfg->n_heads = (uint32_t)iv;
+        } else if (fmt_strcmp(key, "num_key_value_heads") == 0) {
+            if (*c.p == 'n') {
+                if (!fmt_json_skip_value(&c)) { free(data); return ASMIE_ERR_FORMAT; }
+            } else {
+                if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_HEADS) {
+                    free(data); return ASMIE_ERR_FORMAT;
+                }
+                cfg->n_kv_heads = (uint32_t)iv;
+            }
+        } else if (fmt_strcmp(key, "head_dim") == 0 && *c.p != 'n') {
+            if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_HIDDEN_SIZE) {
+                free(data); return ASMIE_ERR_FORMAT;
+            }
+            cfg->head_dim = (uint32_t)iv;
+        } else if (fmt_strcmp(key, "vocab_size") == 0) {
+            if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_VOCAB_SIZE) {
+                free(data); return ASMIE_ERR_FORMAT;
+            }
+            cfg->vocab_size = (uint32_t)iv;
+        } else if (fmt_strcmp(key, "max_position_embeddings") == 0 || fmt_strcmp(key, "n_positions") == 0) {
+            if (!fmt_json_read_i64(&c, &iv) || iv <= 0 || iv > (int64_t)FMT_MAX_SEQ_LEN) {
+                free(data); return ASMIE_ERR_FORMAT;
+            }
+            cfg->max_seq_len = (uint32_t)iv;
         } else if ((fmt_strcmp(key, "rms_norm_eps") == 0 || fmt_strcmp(key, "layer_norm_epsilon") == 0) &&
                    fmt_json_read_f64(&c, &dv)) {
-            if (dv > 0.0) cfg->norm_eps = (float)dv;
+            if (dv > 0.0 && dv < 1.0) cfg->norm_eps = (float)dv;
         } else if (fmt_strcmp(key, "rope_theta") == 0 && fmt_json_read_f64(&c, &dv)) {
-            if (dv > 0.0) cfg->rope_freq_base = (float)dv;
+            if (dv > 0.0 && dv < 1.0e12) cfg->rope_freq_base = (float)dv;
         } else if (fmt_strcmp(key, "tie_word_embeddings") == 0 && fmt_json_read_bool(&c, &bv)) {
             if (bv) cfg->flags |= ASMIE_MODEL_FLAG_TIE_EMBEDDINGS;
             else    cfg->flags &= ~ASMIE_MODEL_FLAG_TIE_EMBEDDINGS;
         } else if ((fmt_strcmp(key, "num_local_experts") == 0 || fmt_strcmp(key, "n_routed_experts") == 0) &&
                    fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->n_experts = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_EXPERTS) cfg->n_experts = (uint32_t)iv;
         } else if (fmt_strcmp(key, "num_experts_per_tok") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->n_experts_used = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_EXPERTS) cfg->n_experts_used = (uint32_t)iv;
         } else if (fmt_strcmp(key, "moe_intermediate_size") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->expert_ffn_dim = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_INTERMEDIATE) cfg->expert_ffn_dim = (uint32_t)iv;
         } else if (fmt_strcmp(key, "n_shared_experts") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->n_shared_experts = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_SHARED_EXPERTS) cfg->n_shared_experts = (uint32_t)iv;
         } else if (fmt_strcmp(key, "kv_lora_rank") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->kv_lora_rank = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_HIDDEN_SIZE) cfg->kv_lora_rank = (uint32_t)iv;
         } else if (fmt_strcmp(key, "q_lora_rank") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->q_lora_rank = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_HIDDEN_SIZE) cfg->q_lora_rank = (uint32_t)iv;
         } else if (fmt_strcmp(key, "qk_nope_head_dim") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->qk_nope_head_dim = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_HIDDEN_SIZE) cfg->qk_nope_head_dim = (uint32_t)iv;
         } else if (fmt_strcmp(key, "qk_rope_head_dim") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->qk_rope_head_dim = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_HIDDEN_SIZE) cfg->qk_rope_head_dim = (uint32_t)iv;
         } else if (fmt_strcmp(key, "v_head_dim") == 0 && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->v_head_dim = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_HIDDEN_SIZE) cfg->v_head_dim = (uint32_t)iv;
         } else if (fmt_strcmp(key, "sliding_window") == 0 && *c.p != 'n' && fmt_json_read_i64(&c, &iv)) {
-            if (iv > 0) cfg->sliding_window = (uint32_t)iv;
+            if (iv > 0 && iv <= (int64_t)FMT_MAX_SEQ_LEN) cfg->sliding_window = (uint32_t)iv;
         } else if (fmt_strcmp(key, "attn_logit_softcapping") == 0 && *c.p != 'n' && fmt_json_read_f64(&c, &dv)) {
-            cfg->attn_logit_softcap = (float)dv;
+            if (dv >= 0.0 && dv < 1.0e9) cfg->attn_logit_softcap = (float)dv;
         } else if (fmt_strcmp(key, "final_logit_softcapping") == 0 && *c.p != 'n' && fmt_json_read_f64(&c, &dv)) {
-            cfg->final_logit_softcap = (float)dv;
+            if (dv >= 0.0 && dv < 1.0e9) cfg->final_logit_softcap = (float)dv;
         } else if (fmt_strcmp(key, "bos_token_id") == 0 && *c.p != 'n' && fmt_json_read_i64(&c, &iv)) {
-            if (bos_out) *bos_out = (int32_t)iv;
+            if (bos_out && iv >= -1 && iv <= (int64_t)FMT_MAX_VOCAB_SIZE) *bos_out = (int32_t)iv;
         } else if (fmt_strcmp(key, "eos_token_id") == 0 && *c.p != 'n' && *c.p != '[' && fmt_json_read_i64(&c, &iv)) {
-            if (eos_out) *eos_out = (int32_t)iv;
+            if (eos_out && iv >= -1 && iv <= (int64_t)FMT_MAX_VOCAB_SIZE) *eos_out = (int32_t)iv;
         } else if (fmt_strcmp(key, "pad_token_id") == 0 && *c.p != 'n' && fmt_json_read_i64(&c, &iv)) {
-            if (pad_out) *pad_out = (int32_t)iv;
+            if (pad_out && iv >= -1 && iv <= (int64_t)FMT_MAX_VOCAB_SIZE) *pad_out = (int32_t)iv;
         } else if (fmt_strcmp(key, "hidden_act") == 0 && *c.p == '"') {
             if (fmt_json_read_string(&c, sval, sizeof(sval), NULL)) {
                 if (fmt_strcasecmp(sval, "silu") == 0) cfg->act_type = ASMIE_ACT_SWIGLU;
@@ -1830,14 +2112,16 @@ asmie_status_t fmt_load_config_json_file(const char *path,
             continue;
         }
         if (c.p < c.end && *c.p == '}') {
-            break;
+            ++c.p;
+            free(data);
+            return ASMIE_OK;
         }
         free(data);
         return ASMIE_ERR_FORMAT;
     }
 
     free(data);
-    return ASMIE_OK;
+    return ASMIE_ERR_FORMAT;
 }
 
 /* ---- External Tokenizer Loader (Karpathy tokenizer.bin & HuggingFace tokenizer.json) ---- */
@@ -1950,6 +2234,10 @@ static asmie_status_t fmt_parse_tokenizer_bin(const uint8_t *buf, size_t len,
         if (tlen < 0 || (size_t)tlen > len - pos || tlen > 65535) {
             return ASMIE_ERR_FORMAT;
         }
+        if (count >= FMT_MAX_VOCAB_SIZE ||
+            total_str > (size_t)UINT32_MAX - (size_t)tlen - 2U) {
+            return ASMIE_ERR_OVERFLOW;
+        }
         pos += (size_t)tlen;
         total_str += (size_t)tlen + 1U;
         ++count;
@@ -2058,7 +2346,7 @@ static asmie_status_t fmt_parse_tokenizer_json(const uint8_t *buf, size_t len,
                                 !fmt_json_read_i64(&c, &id_val)) {
                                 goto fail;
                             }
-                            if (id_val >= 0 && id_val < 2000000) {
+                            if (id_val >= 0 && id_val < 524288 && pairs_len < 524288U) {
                                 size_t clen = (plen < sizeof(piece)) ? plen : (sizeof(piece) - 1U);
                                 if (pairs_len == pairs_cap) {
                                     size_t ncap = (pairs_cap == 0U) ? 256U : (pairs_cap * 2U);
@@ -2103,7 +2391,7 @@ static asmie_status_t fmt_parse_tokenizer_json(const uint8_t *buf, size_t len,
                                 !fmt_json_expect_char(&c, ']')) {
                                 goto fail;
                             }
-                            if (al + 1U + bl < sizeof(mline)) {
+                            if (al < sizeof(a) && bl < sizeof(b) && al + 1U + bl < sizeof(mline)) {
                                 fmt_memcpy(mline, a, al);
                                 mline[al] = ' ';
                                 fmt_memcpy(mline + al + 1U, b, bl);
@@ -2113,7 +2401,7 @@ static asmie_status_t fmt_parse_tokenizer_json(const uint8_t *buf, size_t len,
                         } else {
                             goto fail;
                         }
-                        if (mlen > 0U && mlen < sizeof(mline)) {
+                        if (mlen > 0U && mlen < sizeof(mline) && merges_len < (size_t)64U * 1024U * 1024U) {
                             if (merges_len + mlen + 2U > merges_cap) {
                                 size_t ncap = (merges_cap == 0U) ? 1024U : (merges_cap * 2U);
                                 while (ncap < merges_len + mlen + 2U) ncap *= 2U;
@@ -2193,6 +2481,9 @@ static asmie_status_t fmt_parse_tokenizer_json(const uint8_t *buf, size_t len,
         fmt_json_skip_ws(&c);
         if (c.p < c.end && *c.p == ',') ++c.p;
         fmt_json_skip_ws(&c);
+    }
+    if (!fmt_json_expect_char(&c, '}')) {
+        goto fail;
     }
 
     if (max_id == 0U) {

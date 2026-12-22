@@ -18,15 +18,38 @@ ASMIE_EXTERN_C_BEGIN
  * 1. Alignment Utilities
  * ============================================================================ */
 
+ASMIE_INLINE int asmie_is_pow2(size_t value) {
+    return (value != 0U) && ((value & (value - 1U)) == 0U);
+}
+
+/*
+ * Overflow-safe upward alignment.
+ * Saturates to ~(size_t)0U instead of wrapping around if value + align - 1
+ * would exceed SIZE_MAX. Handles both power-of-2 (fast bitmask) and arbitrary
+ * positive alignments safely.
+ */
 ASMIE_INLINE size_t asmie_align_up(size_t value, size_t align) {
+    size_t mask;
+    size_t rem;
     if (align <= 1U) {
         return value;
     }
-    return (value + (align - 1U)) & ~(align - 1U);
-}
-
-ASMIE_INLINE int asmie_is_pow2(size_t value) {
-    return (value != 0U) && ((value & (value - 1U)) == 0U);
+    if ((align & (align - 1U)) == 0U) {
+        mask = align - 1U;
+        if (value > (~(size_t)0U) - mask) {
+            return ~(size_t)0U;
+        }
+        return (value + mask) & ~mask;
+    }
+    rem = value % align;
+    if (rem == 0U) {
+        return value;
+    }
+    mask = align - rem;
+    if (value > (~(size_t)0U) - mask) {
+        return ~(size_t)0U;
+    }
+    return value + mask;
 }
 
 /* ============================================================================

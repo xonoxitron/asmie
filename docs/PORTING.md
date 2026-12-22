@@ -78,8 +78,12 @@ void asmie_kernels_register_loongarch(asmie_kops_t *kops, uint64_t isa_flags) {
 ### Step 6 — Validate Against the Numerical Oracle & Benchmark
 
 ```bash
+make check-headers                  # 9-target strict ABI check (C99/C11/C++17/freestanding/aarch64/armv7/m4/m4f/m0+)
 make PROFILE=native test
-make PROFILE=sanitize test
+make PROFILE=sanitize test          # ASan + UBSan + LSan
+make PROFILE=tsan test              # ThreadSanitizer
+make PROFILE=aarch64 QEMU="qemu-aarch64-static -cpu max" test
+make PROFILE=armv7   QEMU=qemu-arm-static test
 make bench
 ```
 

@@ -12,11 +12,16 @@
  * 1. Quantization (F32 -> Q8_0, Q8_K, I8)
  * ============================================================================ */
 
+static int asmie_f32_is_pos_finite(float x) {
+    return (x > 0.0f) &&
+           ((asmie_f32_to_bits(x) & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000));
+}
+
 void asmie_portable_quantize_row_q8_0(void *dst_q8, const float *src, size_t n) {
     asmie_block_q8_0_t *dst = (asmie_block_q8_0_t *)dst_q8;
     size_t nb, b;
 
-    if (n == 0U) {
+    if (dst_q8 == NULL || src == NULL || n == 0U) {
         return;
     }
     nb = (n + ASMIE_QK_Q8_0 - 1U) / ASMIE_QK_Q8_0;
@@ -36,7 +41,7 @@ void asmie_portable_quantize_row_q8_0(void *dst_q8, const float *src, size_t n) 
         }
 
         d  = amax * (1.0f / 127.0f);
-        id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        id = asmie_f32_is_pos_finite(amax) ? (127.0f / amax) : 0.0f;
         dst[b].d = asmie_f32_to_f16(d);
 
         for (j = 0U; j < ASMIE_QK_Q8_0; ++j) {
@@ -58,7 +63,7 @@ void asmie_portable_quantize_row_q8_k(void *dst_q8k, const float *src, size_t n)
     asmie_block_q8_k_t *dst = (asmie_block_q8_k_t *)dst_q8k;
     size_t nb, b;
 
-    if (n == 0U) {
+    if (dst_q8k == NULL || src == NULL || n == 0U) {
         return;
     }
     nb = (n + ASMIE_QK_Q8_K - 1U) / ASMIE_QK_Q8_K;
@@ -78,7 +83,7 @@ void asmie_portable_quantize_row_q8_k(void *dst_q8k, const float *src, size_t n)
         }
 
         d  = amax * (1.0f / 127.0f);
-        id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        id = asmie_f32_is_pos_finite(amax) ? (127.0f / amax) : 0.0f;
         dst[b].d = d;
 
         for (sb = 0U; sb < 16U; ++sb) {
@@ -107,6 +112,12 @@ void asmie_portable_quantize_row_i8(int8_t *dst, float *scale_out, const float *
     float scale, id;
     size_t i;
 
+    if (n == 0U || dst == NULL || src == NULL) {
+        if (scale_out != NULL) {
+            *scale_out = 0.0f;
+        }
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         float av = asmie_portable_fabsf(src[i]);
         if (av > amax) {
@@ -114,7 +125,7 @@ void asmie_portable_quantize_row_i8(int8_t *dst, float *scale_out, const float *
         }
     }
     scale = amax * (1.0f / 127.0f);
-    id    = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    id    = asmie_f32_is_pos_finite(amax) ? (127.0f / amax) : 0.0f;
     if (scale_out != NULL) {
         *scale_out = scale;
     }
@@ -135,6 +146,9 @@ void asmie_portable_quantize_row_i8(int8_t *dst, float *scale_out, const float *
 
 void asmie_portable_dequantize_row_f16(float *dst, const asmie_f16_t *src, size_t n) {
     size_t i;
+    if (dst == NULL || src == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         dst[i] = asmie_f16_to_f32(src[i]);
     }
@@ -142,6 +156,9 @@ void asmie_portable_dequantize_row_f16(float *dst, const asmie_f16_t *src, size_
 
 void asmie_portable_dequantize_row_bf16(float *dst, const asmie_bf16_t *src, size_t n) {
     size_t i;
+    if (dst == NULL || src == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         dst[i] = asmie_bf16_to_f32(src[i]);
     }
@@ -149,8 +166,12 @@ void asmie_portable_dequantize_row_bf16(float *dst, const asmie_bf16_t *src, siz
 
 void asmie_portable_dequantize_row_q8_0(float *dst, const void *src_q8, size_t n) {
     const asmie_block_q8_0_t *blocks = (const asmie_block_q8_0_t *)src_q8;
-    size_t nb = (n + ASMIE_QK_Q8_0 - 1U) / ASMIE_QK_Q8_0;
-    size_t b, j;
+    size_t nb, b, j;
+
+    if (dst == NULL || src_q8 == NULL || n == 0U) {
+        return;
+    }
+    nb = (n + ASMIE_QK_Q8_0 - 1U) / ASMIE_QK_Q8_0;
 
     for (b = 0U; b < nb; ++b) {
         size_t base = b * ASMIE_QK_Q8_0;
@@ -165,8 +186,12 @@ void asmie_portable_dequantize_row_q8_0(float *dst, const void *src_q8, size_t n
 
 void asmie_portable_dequantize_row_q4_0(float *dst, const void *src_q4, size_t n) {
     const asmie_block_q4_0_t *blocks = (const asmie_block_q4_0_t *)src_q4;
-    size_t nb = (n + ASMIE_QK_Q4_0 - 1U) / ASMIE_QK_Q4_0;
-    size_t b, j;
+    size_t nb, b, j;
+
+    if (dst == NULL || src_q4 == NULL || n == 0U) {
+        return;
+    }
+    nb = (n + ASMIE_QK_Q4_0 - 1U) / ASMIE_QK_Q4_0;
 
     for (b = 0U; b < nb; ++b) {
         size_t base = b * ASMIE_QK_Q4_0;
@@ -188,8 +213,12 @@ void asmie_portable_dequantize_row_q4_0(float *dst, const void *src_q4, size_t n
 
 void asmie_portable_dequantize_row_q4_1(float *dst, const void *src_q4_1, size_t n) {
     const asmie_block_q4_1_t *blocks = (const asmie_block_q4_1_t *)src_q4_1;
-    size_t nb = (n + ASMIE_QK_Q4_1 - 1U) / ASMIE_QK_Q4_1;
-    size_t b, j;
+    size_t nb, b, j;
+
+    if (dst == NULL || src_q4_1 == NULL || n == 0U) {
+        return;
+    }
+    nb = (n + ASMIE_QK_Q4_1 - 1U) / ASMIE_QK_Q4_1;
 
     for (b = 0U; b < nb; ++b) {
         size_t base = b * ASMIE_QK_Q4_1;
@@ -221,8 +250,12 @@ static void asmie_get_scale_min_k4(uint32_t j, const uint8_t *q,
 
 void asmie_portable_dequantize_row_q4_k(float *dst, const void *src_q4k, size_t n) {
     const asmie_block_q4_k_t *blocks = (const asmie_block_q4_k_t *)src_q4k;
-    size_t nb = n / ASMIE_QK_Q4_K;
-    size_t b;
+    size_t nb, b;
+
+    if (dst == NULL || src_q4k == NULL) {
+        return;
+    }
+    nb = n / ASMIE_QK_Q4_K;
 
     for (b = 0U; b < nb; ++b) {
         float d    = asmie_f16_to_f32(blocks[b].d);
@@ -255,8 +288,12 @@ void asmie_portable_dequantize_row_q4_k(float *dst, const void *src_q4k, size_t 
 
 void asmie_portable_dequantize_row_q6_k(float *dst, const void *src_q6k, size_t n) {
     const asmie_block_q6_k_t *blocks = (const asmie_block_q6_k_t *)src_q6k;
-    size_t nb = n / ASMIE_QK_Q6_K;
-    size_t b;
+    size_t nb, b;
+
+    if (dst == NULL || src_q6k == NULL) {
+        return;
+    }
+    nb = n / ASMIE_QK_Q6_K;
 
     for (b = 0U; b < nb; ++b) {
         float d = asmie_f16_to_f32(blocks[b].d);
@@ -298,8 +335,12 @@ static const int8_t g_tq1_58_dec[16][2] = {
 
 void asmie_portable_dequantize_row_tq1_58(float *dst, const void *src_tq, size_t n) {
     const asmie_block_tq1_58_t *blocks = (const asmie_block_tq1_58_t *)src_tq;
-    size_t nb = n / ASMIE_QK_TQ1_58;
-    size_t b, j;
+    size_t nb, b, j;
+
+    if (dst == NULL || src_tq == NULL) {
+        return;
+    }
+    nb = n / ASMIE_QK_TQ1_58;
 
     for (b = 0U; b < nb; ++b) {
         float d = asmie_f16_to_f32(blocks[b].d);
@@ -322,9 +363,12 @@ void asmie_portable_dequantize_row_tq1_58(float *dst, const void *src_tq, size_t
 
 void asmie_portable_lut_build_tq1_58(void *lut_out, const float *x, size_t k) {
     asmie_lut_block_tq1_58_t *luts = (asmie_lut_block_tq1_58_t *)lut_out;
-    size_t nb = k / ASMIE_QK_TQ1_58;
-    size_t b;
+    size_t nb, b;
 
+    if (lut_out == NULL || x == NULL) {
+        return;
+    }
+    nb = k / ASMIE_QK_TQ1_58;
     for (b = 0U; b < nb; ++b) {
         const float *xb = x + b * ASMIE_QK_TQ1_58;
         asmie_lut_block_tq1_58_t *lb = &luts[b];
@@ -344,7 +388,7 @@ void asmie_portable_lut_build_tq1_58(void *lut_out, const float *x, size_t k) {
 
         /* 7-bit signed quant q in [-63, +63] guarantees |a +/- b| <= 126 < 127 */
         d  = amax * (1.0f / 63.0f);
-        id = (amax > 0.0f) ? (63.0f / amax) : 0.0f;
+        id = asmie_f32_is_pos_finite(amax) ? (63.0f / amax) : 0.0f;
         lb->d     = d;
         lb->sum_x = sum_x;
         for (i = 0U; i < 24U; ++i) {
@@ -397,8 +441,12 @@ static uint8_t asmie_tq1_58_row_pair_nibble(const asmie_block_tq1_58_t *blk, uin
 void asmie_portable_pack_tile_tq1_58(void *tile_out, const void *blocks_16rows, size_t k) {
     asmie_tile_tq1_58_t *tiles = (asmie_tile_tq1_58_t *)tile_out;
     const asmie_block_tq1_58_t *rows = (const asmie_block_tq1_58_t *)blocks_16rows;
-    size_t nb = k / ASMIE_QK_TQ1_58;
-    size_t kb;
+    size_t nb, kb;
+
+    if (tile_out == NULL || blocks_16rows == NULL) {
+        return;
+    }
+    nb = k / ASMIE_QK_TQ1_58;
 
     for (kb = 0U; kb < nb; ++kb) {
         asmie_tile_tq1_58_t *tile = &tiles[kb];

@@ -2,22 +2,39 @@
  * ASMIE - Assembly Inference Engine
  * File: src/kernels/arm_mcu/arm_m4_dsp.S
  *
- * Bare-metal ARM Cortex-M4 / M7 / M33 (ARMv7E-M Thumb-2 + DSP SIMD) kernels:
+ * ARM Cortex-M4 / M4F / M7 / M33 (ARMv7E-M) & ARMv7-A (Linux armhf) Thumb-2
+ * + DSP SIMD microkernels:
  *   - vec_dot_q8_0_q8_0 & gemv_q8_0_q8_0 (sxtb16 + smlad, 2 MACs/cycle!)
  *   - vec_dot_q4_0_q8_0 & gemv_q4_0_q8_0 (uxtb16 + sxtb16 + smlad + sadd16!)
  *   - vec_dot_tq1_58_lut & gemv_tq1_58_lut (zero-multiply Thumb-2 LUT!)
  *   - vec_dot_f32, gemv_f32, vec_add_f32, rmsnorm_f32
- *     (supports BOTH soft-float -mcpu=cortex-m4 AND hardfp -mfpu=fpv4-sp-d16!)
- *   - spin_barrier_wait (2-byte single-core NOP)
+ *     (supports soft-float, softfp, hardfp FPv4-SP vfma.f32, AND ARMv7-A VFPv3
+ *      vmla.f32; 100% safe on arbitrary unaligned pointers & eps=0!)
+ *   - spin_barrier_wait: 2-byte NOP on single-core MCU; real ldrex/strex +
+ *     dmb ish + wfe/sev multi-core barrier on hosted ARMv7-A Linux!
  *
- * Optimized for ultra-tiny Flash footprint & zero dynamic allocation.
+ * Optimized for ultra-tiny Flash footprint, PIC shared-lib safety, and zero
+ * dynamic allocation.
  * ============================================================================ */
-
-#if defined(__ARM_FEATURE_DSP)
 
 #include "../common/asm_macros.inc"
 
+#if defined(__ARM_FEATURE_DSP)
+
 ASMIE_FILE_HEADER
+
+/* Portable VFPv4 (vfma.f32) vs VFPv3 (vmla.f32) multiply-accumulate macro */
+#if ASMIE_HAVE_ARM_FPU
+#  if defined(__ARM_FEATURE_FMA)
+.macro M4_FMA_F32 sd, sn, sm
+    vfma.f32 \sd, \sn, \sm
+.endm
+#  else
+.macro M4_FMA_F32 sd, sn, sm
+    vmla.f32 \sd, \sn, \sm
+.endm
+#  endif
+#endif
 
 /* ============================================================================
  * Shared Compact Internal Helpers (saves Flash across all quantized kernels)
@@ -90,6 +107,7 @@ ASMIE_FUNC_END m4_accum_scaled_i32
  *                                    const void *x_q8, size_t n)
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_m4
+ASMIE_L(m4_q8_entry):
     ASMIE_THUMB2_PROLOGUE 1, 1, 0
     mov     r4, r0                          @ out
     mov     r5, r1                          @ w
@@ -118,7 +136,7 @@ ASMIE_L(m4_q8_blk):
     movs    r11, #8                         @ 8 x 4 bytes = 32 weights
 ASMIE_ALIGN_LOOP
 ASMIE_L(m4_q8_inner):
-    ldr     r0, [r5], #4                    @ 4 x int8 weights (unaligned OK on M4)
+    ldr     r0, [r5], #4                    @ 4 x int8 weights (unaligned OK on M4/v7)
     ldr     r1, [r6], #4                    @ 4 x int8 activations
     sxtb16  r2, r0                          @ [w2, w0] dual s16
     sxtb16  r3, r1                          @ [x2, x0] dual s16
@@ -135,7 +153,7 @@ ASMIE_L(m4_q8_inner):
     vmov    s2, r10
     vmul.f32 s0, s0, s1
     vcvt.f32.s32 s2, s2
-    vfma.f32 s16, s2, s0
+    M4_FMA_F32 s16, s2, s0
 #else
     mov     r0, r8
     mov     r1, r10
@@ -150,7 +168,8 @@ ASMIE_L(m4_q8_inner):
 
 ASMIE_L(m4_q8_done):
 #if ASMIE_HAVE_ARM_FPU
-    vstr.32 s16, [r4]
+    vmov    r0, s16
+    str     r0, [r4]                        @ unaligned-safe 32-bit store
 #else
     str     r8, [r4]
 #endif
@@ -255,8 +274,8 @@ ASMIE_L(m4_gq8_r2_in):
     vcvt.f32.s32 s1, s1
     vmul.f32 s3, s19, s18                   @ d_w0 * d_x
     vmul.f32 s4, s2,  s18                   @ d_w1 * d_x
-    vfma.f32 s16, s0, s3
-    vfma.f32 s17, s1, s4
+    M4_FMA_F32 s16, s0, s3
+    M4_FMA_F32 s17, s1, s4
 #else
     mov     r12, r1                         @ save dot1
     mov     r1, r0                          @ dot0
@@ -282,11 +301,15 @@ ASMIE_L(m4_gq8_r2_in):
 
 ASMIE_L(m4_gq8_r2_st):
 #if ASMIE_HAVE_ARM_FPU
-    vstmia  r4!, {s16, s17}
+    vmov    r0, s16
+    vmov    r1, s17
+    str     r0, [r4], #4                    @ unaligned-safe store
+    str     r1, [r4], #4
 #else
     ldr     r0, [sp, #8]
     ldr     r1, [sp, #12]
-    stmia   r4!, {r0, r1}
+    str     r0, [r4], #4
+    str     r1, [r4], #4
 #endif
     ldr     r5, [sp, #0]
     ldr     r7, [sp, #4]
@@ -300,7 +323,7 @@ ASMIE_L(m4_gq8_tail):
     mov     r1, r5
     mov     r2, r6
     lsl     r3, r8, #5                      @ k = nb * 32
-    bl      asmie_vec_dot_q8_0_q8_0_m4
+    bl      ASMIE_L(m4_q8_entry)
 
 ASMIE_L(m4_gq8_exit):
     ASMIE_THUMB2_EPILOGUE 1, 2, 16
@@ -312,6 +335,7 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_m4
  *                                    const void *x_q8, size_t n)
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_m4
+ASMIE_L(m4_q4_entry):
     ASMIE_THUMB2_PROLOGUE 1, 1, 0
     mov     r4, r0                          @ out
     mov     r5, r1                          @ w_q4
@@ -386,7 +410,7 @@ ASMIE_L(m4_q4_inner):
     vmov    s2, r10
     vmul.f32 s0, s0, s1
     vcvt.f32.s32 s2, s2
-    vfma.f32 s16, s2, s0
+    M4_FMA_F32 s16, s2, s0
 #else
     mov     r0, r8
     mov     r1, r10
@@ -400,7 +424,8 @@ ASMIE_L(m4_q4_inner):
 
 ASMIE_L(m4_q4_done):
 #if ASMIE_HAVE_ARM_FPU
-    vstr.32 s16, [r4]
+    vmov    r0, s16
+    str     r0, [r4]
 #else
     str     r8, [r4]
 #endif
@@ -429,7 +454,7 @@ ASMIE_L(m4_gq4_row):
     mov     r1, r5
     mov     r2, r6
     mov     r3, r8
-    bl      asmie_vec_dot_q4_0_q8_0_m4
+    bl      ASMIE_L(m4_q4_entry)
     adds    r4, r4, #4
     add     r5, r5, r9
     subs    r7, r7, #1
@@ -491,7 +516,7 @@ ASMIE_L(m4_vdtq_in):
     vmov    s2, r10
     vmul.f32 s0, s0, s1
     vcvt.f32.s32 s2, s2
-    vfma.f32 s16, s2, s0
+    M4_FMA_F32 s16, s2, s0
 #else
     mov     r0, r8
     mov     r1, r10
@@ -506,7 +531,8 @@ ASMIE_L(m4_vdtq_in):
 
 ASMIE_L(m4_vdtq_done):
 #if ASMIE_HAVE_ARM_FPU
-    vstr.32 s16, [r4]
+    vmov    r0, s16
+    str     r0, [r4]
 #else
     str     r8, [r4]
 #endif
@@ -609,7 +635,7 @@ ASMIE_L(m4_gtq_g16):
     vmov    s2, r10
     vmul.f32 s0, s0, s1
     vcvt.f32.s32 s2, s2
-    vfma.f32 s16, s2, s0
+    M4_FMA_F32 s16, s2, s0
 #else
     push    {r4, r12}                       @ preserve lut_b (r12) across EABI call (8B aligned)
     mov     r0, r9
@@ -624,11 +650,11 @@ ASMIE_L(m4_gtq_g16):
 
 ASMIE_L(m4_gtq_row_st):
 #if ASMIE_HAVE_ARM_FPU
-    vstr.32 s16, [r4]
+    vmov    r0, s16
+    str     r0, [r4], #4
 #else
-    str     r9, [r4]
+    str     r9, [r4], #4
 #endif
-    adds    r4, r4, #4
     ldr     r7,  [sp, #4]
     ldr     r9,  [sp, #8]
     ldr     r10, [sp, #12]
@@ -646,22 +672,28 @@ ASMIE_L(m4_gtq_exit):
 ASMIE_FUNC_END asmie_gemv_tq1_58_lut_m4
 
 /* ============================================================================
- * 7. vec_dot_f32 (FPv4-SP 4x unrolled vfma.f32 OR soft-float Thumb-2)
+ * 7. vec_dot_f32 (VFP 4x unrolled + unaligned-safe fallback OR soft-float)
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_vec_dot_f32_m4
+ASMIE_L(m4_vdf_entry):
 #if ASMIE_HAVE_ARM_FPU
     movs    r12, #0
     vmov    s0, r12                         @ acc = 0.0f
+    cbz     r3, ASMIE_L(m4_vdf_st)
+    orr     r12, r1, r2
+    tst     r12, #3
+    bne     ASMIE_L(m4_vdf_unaligned)
+
     cmp     r3, #4
     blo     ASMIE_L(m4_vdf_1)
 ASMIE_ALIGN_LOOP
 ASMIE_L(m4_vdf_4):
     vldmia  r1!, {s4-s7}
     vldmia  r2!, {s8-s11}
-    vfma.f32 s0, s4, s8
-    vfma.f32 s0, s5, s9
-    vfma.f32 s0, s6, s10
-    vfma.f32 s0, s7, s11
+    M4_FMA_F32 s0, s4, s8
+    M4_FMA_F32 s0, s5, s9
+    M4_FMA_F32 s0, s6, s10
+    M4_FMA_F32 s0, s7, s11
     subs    r3, r3, #4
     cmp     r3, #4
     bhs     ASMIE_L(m4_vdf_4)
@@ -670,11 +702,26 @@ ASMIE_L(m4_vdf_1):
 ASMIE_L(m4_vdf_1_loop):
     vldmia  r1!, {s4}
     vldmia  r2!, {s8}
-    vfma.f32 s0, s4, s8
+    M4_FMA_F32 s0, s4, s8
     subs    r3, r3, #1
     bne     ASMIE_L(m4_vdf_1_loop)
+    b       ASMIE_L(m4_vdf_st)
+
+ASMIE_L(m4_vdf_unaligned):
+    push    {r4, lr}
+ASMIE_L(m4_vdf_ua_loop):
+    ldr     r12, [r1], #4
+    ldr     r4,  [r2], #4
+    vmov    s4, r12
+    vmov    s8, r4
+    M4_FMA_F32 s0, s4, s8
+    subs    r3, r3, #1
+    bne     ASMIE_L(m4_vdf_ua_loop)
+    pop     {r4, lr}
+
 ASMIE_L(m4_vdf_st):
-    vstr.32 s0, [r0]
+    vmov    r12, s0
+    str     r12, [r0]                       @ unaligned-safe store
     bx      lr
 #else
     ASMIE_THUMB2_PROLOGUE 1, 0, 0
@@ -701,7 +748,7 @@ ASMIE_L(m4_vdf_sf_st):
 ASMIE_FUNC_END asmie_vec_dot_f32_m4
 
 /* ============================================================================
- * 8. gemv_f32 (2-row unrolled FPv4-SP reusing x loads OR compact soft-float)
+ * 8. gemv_f32 (2-row unrolled VFP + unaligned-safe fallback OR soft-float)
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_gemv_f32_m4
 #if ASMIE_HAVE_ARM_FPU
@@ -712,6 +759,9 @@ ASMIE_FUNC_BEGIN asmie_gemv_f32_m4
     mov     r6, r2                          @ x
     mov     r7, r3                          @ m
     lsls    r9, r8, #2                      @ row_bytes = k * 4
+    orr     r0, r5, r6
+    tst     r0, #3
+    bne     ASMIE_L(m4_gf_ua_row)
 
     cmp     r7, #2
     blo     ASMIE_L(m4_gf_tail)
@@ -732,15 +782,15 @@ ASMIE_ALIGN_LOOP
 ASMIE_L(m4_gf_r2_4):
     vldmia  r12!, {s4-s7}                   @ x[0..3] loaded ONCE!
     vldmia  r10!, {s8-s11}
-    vfma.f32 s0, s4, s8
-    vfma.f32 s0, s5, s9
-    vfma.f32 s0, s6, s10
-    vfma.f32 s0, s7, s11
+    M4_FMA_F32 s0, s4, s8
+    M4_FMA_F32 s0, s5, s9
+    M4_FMA_F32 s0, s6, s10
+    M4_FMA_F32 s0, s7, s11
     vldmia  r11!, {s8-s11}
-    vfma.f32 s1, s4, s8
-    vfma.f32 s1, s5, s9
-    vfma.f32 s1, s6, s10
-    vfma.f32 s1, s7, s11
+    M4_FMA_F32 s1, s4, s8
+    M4_FMA_F32 s1, s5, s9
+    M4_FMA_F32 s1, s6, s10
+    M4_FMA_F32 s1, s7, s11
     subs    r3, r3, #4
     cmp     r3, #4
     bhs     ASMIE_L(m4_gf_r2_4)
@@ -750,23 +800,33 @@ ASMIE_L(m4_gf_r2_1_loop):
     vldmia  r12!, {s4}
     vldmia  r10!, {s8}
     vldmia  r11!, {s9}
-    vfma.f32 s0, s4, s8
-    vfma.f32 s1, s4, s9
+    M4_FMA_F32 s0, s4, s8
+    M4_FMA_F32 s1, s4, s9
     subs    r3, r3, #1
     bne     ASMIE_L(m4_gf_r2_1_loop)
 ASMIE_L(m4_gf_r2_st):
-    vstmia  r4!, {s0, s1}
+    vmov    r0, s0
+    vmov    r1, s1
+    str     r0, [r4], #4
+    str     r1, [r4], #4
     subs    r7, r7, #2
     cmp     r7, #2
     bhs     ASMIE_L(m4_gf_r2)
 
 ASMIE_L(m4_gf_tail):
     cbz     r7, ASMIE_L(m4_gf_done)
+ASMIE_L(m4_gf_ua_row):
+    cbz     r7, ASMIE_L(m4_gf_done)
+ASMIE_L(m4_gf_ua_loop):
     mov     r0, r4
     mov     r1, r5
     mov     r2, r6
     mov     r3, r8
-    bl      asmie_vec_dot_f32_m4
+    bl      ASMIE_L(m4_vdf_entry)
+    adds    r4, r4, #4
+    add     r5, r5, r9
+    subs    r7, r7, #1
+    bne     ASMIE_L(m4_gf_ua_loop)
 ASMIE_L(m4_gf_done):
     ASMIE_THUMB2_EPILOGUE 1, 0, 0
 #else
@@ -784,7 +844,7 @@ ASMIE_L(m4_gf_sf_row):
     mov     r1, r5
     mov     r2, r6
     mov     r3, r8
-    bl      asmie_vec_dot_f32_m4
+    bl      ASMIE_L(m4_vdf_entry)
     adds    r4, r4, #4
     add     r5, r5, r9
     subs    r7, r7, #1
@@ -795,10 +855,16 @@ ASMIE_L(m4_gf_sf_done):
 ASMIE_FUNC_END asmie_gemv_f32_m4
 
 /* ============================================================================
- * 9. vec_add_f32
+ * 9. vec_add_f32 (VFP 4x unrolled + unaligned-safe fallback OR soft-float)
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_vec_add_f32_m4
 #if ASMIE_HAVE_ARM_FPU
+    cbz     r3, ASMIE_L(m4_vadd_done)
+    orr     r12, r0, r1
+    orr     r12, r12, r2
+    tst     r12, #3
+    bne     ASMIE_L(m4_vadd_ua)
+
     cmp     r3, #4
     blo     ASMIE_L(m4_vadd_1)
 ASMIE_ALIGN_LOOP
@@ -822,6 +888,22 @@ ASMIE_L(m4_vadd_1_loop):
     vstmia  r0!, {s0}
     subs    r3, r3, #1
     bne     ASMIE_L(m4_vadd_1_loop)
+    bx      lr
+
+ASMIE_L(m4_vadd_ua):
+    push    {r4, lr}
+ASMIE_L(m4_vadd_ua_loop):
+    ldr     r12, [r1], #4
+    ldr     r4,  [r2], #4
+    vmov    s0, r12
+    vmov    s4, r4
+    vadd.f32 s0, s0, s4
+    vmov    r12, s0
+    str     r12, [r0], #4
+    subs    r3, r3, #1
+    bne     ASMIE_L(m4_vadd_ua_loop)
+    pop     {r4, pc}
+
 ASMIE_L(m4_vadd_done):
     bx      lr
 #else
@@ -845,7 +927,7 @@ ASMIE_L(m4_vadd_sf_done):
 ASMIE_FUNC_END asmie_vec_add_f32_m4
 
 /* ============================================================================
- * 10. rmsnorm_f32 (handles BOTH hardfp & softfp/soft via ASMIE_ARM32_LOAD_F32_ARG5!)
+ * 10. rmsnorm_f32 (hardfp / softfp / soft-float; eps=0 & unaligned safe!)
  *     void asmie_rmsnorm_f32_m4(float *out, const float *x,
  *                               const float *weight, size_t n, float eps)
  * ============================================================================ */
@@ -862,8 +944,9 @@ ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_m4
     vmov    s0, r6                          @ ss = 0.0f
 ASMIE_ALIGN_LOOP
 ASMIE_L(m4_rms_ss):
-    vldmia  r4!, {s2}
-    vfma.f32 s0, s2, s2
+    ldr     r7, [r4], #4                    @ unaligned-safe load
+    vmov    s2, r7
+    M4_FMA_F32 s0, s2, s2
     subs    r5, r5, #1
     bne     ASMIE_L(m4_rms_ss)
 
@@ -871,25 +954,40 @@ ASMIE_L(m4_rms_ss):
     vcvt.f32.u32 s2, s2                     @ (float)n
     vdiv.f32 s0, s0, s2                     @ ss / n
     vadd.f32 s0, s0, s1                     @ mean_sq = ss/n + eps
+
+    /* Guard mean_sq <= 0.0f (e.g. x == 0 && eps == 0) -> inv_rms = 0.0f */
+    vcmp.f32 s0, #0.0
+    vmrs    APSR_nzcv, FPSCR
+    bgt     ASMIE_L(m4_rms_pos)
+    movs    r6, #0
+    vmov    s0, r6
+    b       ASMIE_L(m4_rms_scale)
+ASMIE_L(m4_rms_pos):
     vsqrt.f32 s0, s0                        @ rms
     vmov.f32 s2, #1.0
     vdiv.f32 s0, s2, s0                     @ inv_rms = 1.0f / rms
 
+ASMIE_L(m4_rms_scale):
     cbz     r2, ASMIE_L(m4_rms_now)
 ASMIE_ALIGN_LOOP
 ASMIE_L(m4_rms_w):
-    vldmia  r1!, {s2}
-    vldmia  r2!, {s3}
+    ldr     r6, [r1], #4
+    ldr     r7, [r2], #4
+    vmov    s2, r6
+    vmov    s3, r7
     vmul.f32 s2, s2, s0
     vmul.f32 s2, s2, s3
-    vstmia  r0!, {s2}
+    vmov    r6, s2
+    str     r6, [r0], #4
     subs    r3, r3, #1
     bne     ASMIE_L(m4_rms_w)
     b       ASMIE_L(m4_rms_done)
 ASMIE_L(m4_rms_now):
-    vldmia  r1!, {s2}
+    ldr     r6, [r1], #4
+    vmov    s2, r6
     vmul.f32 s2, s2, s0
-    vstmia  r0!, {s2}
+    vmov    r6, s2
+    str     r6, [r0], #4
     subs    r3, r3, #1
     bne     ASMIE_L(m4_rms_now)
 ASMIE_L(m4_rms_done):
@@ -930,7 +1028,21 @@ ASMIE_L(m4_rmssf_ss):
     bl      __aeabi_fadd
     mov     r8, r0                          @ r8 = mean_sq
 
+    /* Guard mean_sq <= 0.0f or +Inf -> inv_rms = 0.0f (no NaN/Inf!) */
+    movs    r1, #0
+    bl      __aeabi_fcmpgt
+    cmp     r0, #0
+    beq     ASMIE_L(m4_rmssf_zero)
+    lsrs    r1, r8, #23
+    cmp     r1, #255
+    bne     ASMIE_L(m4_rmssf_pos)
+ASMIE_L(m4_rmssf_zero):
+    movs    r10, #0
+    b       ASMIE_L(m4_rmssf_p2)
+
+ASMIE_L(m4_rmssf_pos):
     /* half_x = 0.5f * mean_sq */
+    mov     r0, r8
     ldr     r1, =0x3F000000                 @ 0.5f
     bl      __aeabi_fmul
     mov     r9, r0                          @ r9 = half_x
@@ -977,12 +1089,59 @@ ASMIE_L(m4_rmssf_done):
 ASMIE_FUNC_END asmie_rmsnorm_f32_m4
 
 /* ============================================================================
- * 11. spin_barrier_wait (Single-core Cortex-M: 2 bytes!)
+ * 11. spin_barrier_wait:
+ *     - Bare-metal / single-core MCU: 2-byte bx lr
+ *     - Hosted multi-core ARMv7-A Linux: real ldrex/strex + dmb ish + wfe/sev
  * ============================================================================ */
+#if ASMIE_MCU || ASMIE_NO_THREADS
 ASMIE_FUNC_BEGIN asmie_arm_mcu_spin_barrier_wait_m4
     bx      lr
 ASMIE_FUNC_END asmie_arm_mcu_spin_barrier_wait_m4
-
-ASMIE_FILE_FOOTER
+#else
+ASMIE_FUNC_BEGIN asmie_armv7_spin_barrier_wait
+    cmp     r0, #0
+    beq     ASMIE_L(v7_bar_done)
+    cmp     r1, #1
+    bls     ASMIE_L(v7_bar_done)
+    push    {r4, r5, lr}
+    adds    r2, r0, #ASMIE_OFF_BARRIER_GEN
+    ldr     r3, [r2]                        @ snapshot old gen BEFORE arrival
+    dmb     ish
+ASMIE_ALIGN_LOOP
+ASMIE_L(v7_bar_retry):
+    ldrex   r4, [r0]
+    adds    r5, r4, #1
+    strex   r4, r5, [r0]
+    cmp     r4, #0
+    bne     ASMIE_L(v7_bar_retry)
+    dmb     ish
+    cmp     r5, r1
+    beq     ASMIE_L(v7_bar_last)
+ASMIE_ALIGN_LOOP
+ASMIE_L(v7_bar_spin):
+    ldrex   r4, [r2]                        @ arm global monitor on gen cacheline
+    cmp     r4, r3
+    bne     ASMIE_L(v7_bar_wake)
+    wfe                                     @ low-power wait until monitor clear / sev
+    b       ASMIE_L(v7_bar_spin)
+ASMIE_L(v7_bar_wake):
+    clrex
+    dmb     ish
+    pop     {r4, r5, pc}
+ASMIE_L(v7_bar_last):
+    movs    r4, #0
+    str     r4, [r0]                        @ reset count = 0
+    dmb     ish
+    adds    r3, r3, #1
+    str     r3, [r2]                        @ release gen + 1
+    dsb     ish
+    sev                                     @ wake all waiting cores
+    pop     {r4, r5, pc}
+ASMIE_L(v7_bar_done):
+    bx      lr
+ASMIE_FUNC_END asmie_armv7_spin_barrier_wait
+#endif
 
 #endif /* __ARM_FEATURE_DSP */
+
+ASMIE_FILE_FOOTER

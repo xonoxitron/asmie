@@ -616,7 +616,11 @@ def main():
     ap.add_argument("--emit-mcu-header", default=None,
                     help="Optional path to also write mcu_micro_llm as C XIP header")
     args = ap.parse_args()
-    generate_all(args.out_dir, emit_mcu_header=args.emit_mcu_header)
+    try:
+        generate_all(args.out_dir, emit_mcu_header=args.emit_mcu_header)
+    except (OSError, ValueError) as exc:
+        print(f"[asmie-gen] error: {exc}", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

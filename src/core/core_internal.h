@@ -86,6 +86,10 @@ ASMIE_INLINE int asmie_fs_isnanf(float x) {
            ((u & UINT32_C(0x007FFFFF)) != 0U);
 }
 
+ASMIE_INLINE int asmie_fs_isfinitef(float x) {
+    return (asmie_f32_to_bits(x) & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000);
+}
+
 ASMIE_INLINE float asmie_fs_rsqrtf(float x) {
     if (x <= 0.0f) {
         return 0.0f;
@@ -125,7 +129,7 @@ ASMIE_INLINE float asmie_fs_expf(float x) {
     const float c5     = asmie_bits_to_f32(UINT32_C(0x3C088889));
     const float c6     = asmie_bits_to_f32(UINT32_C(0x3AB60B61));
 
-    if (x <= lo) {
+    if (!(x > lo)) {
         return 0.0f;
     }
     if (x >= hi) {
@@ -150,6 +154,9 @@ ASMIE_INLINE float asmie_fs_expf(float x) {
 }
 
 ASMIE_INLINE float asmie_fs_tanhf(float x) {
+    if (asmie_fs_isnanf(x)) {
+        return 0.0f;
+    }
     if (x > 10.0f) {
         return 1.0f;
     }
@@ -166,8 +173,11 @@ ASMIE_INLINE float asmie_fs_tanhf(float x) {
 }
 
 ASMIE_INLINE float asmie_fs_logf(float x) {
-    if (x <= 0.0f) {
+    if (!(x > 0.0f)) {
         return -88.0f;
+    }
+    if (!asmie_fs_isfinitef(x)) {
+        return 88.0f;
     }
     uint32_t bits = asmie_f32_to_bits(x);
     int32_t  e    = (int32_t)((bits >> 23) & UINT32_C(0xFF)) - 127;
@@ -317,6 +327,11 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                                          uint32_t n_layers_limit,
                                          int compute_logits,
                                          float **logits_out);
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+/* Retrieve internal external draft-model context if configured (else NULL) */
+asmie_ctx_t *asmie_ctx_get_draft(const asmie_ctx_t *ctx);
+#endif
 
 /* Record a token in speculative N-gram rolling history */
 void asmie_spec_record_token(asmie_spec_state_t *spec, int32_t token_id);

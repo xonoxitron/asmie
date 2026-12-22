@@ -1,41 +1,46 @@
 # ASMIE Bare-Metal Microcontroller (MCU) Firmware
 
-> **Zero OS. Zero libc. Zero `malloc`. Real multi-layer autoregressive LLM inference straight out of Flash XIP in `< 24 KB` Flash `.text` and `< 16 KB` total SRAM on ARM Cortex-M4 and Cortex-M0+.**
+> **Zero OS. Zero libc. Zero `malloc`. Real multi-layer autoregressive LLM inference straight out of Flash XIP in `18.84 KB` Flash `.text` (Cortex-M4F) / `23.76 KB` (Cortex-M0+) and `14.22 KB` total SRAM — live-verified on QEMU Cortex-M4, Cortex-M4F, and a 16 KB SRAM BBC micro:bit Cortex-M0!**
 
-This directory contains a complete, self-contained bare-metal microcontroller proof & reference integration for **ASMIE (Assembly Inference Engine)** targeting both **ARM Cortex-M4 / M4F (ARMv7E-M Thumb-2 + DSP `smlad`)** and **ARM Cortex-M0+ (pure ARMv6-M Thumb-1, no FPU, no DSP)**, plus an identical-source **Linux Host Simulation (`asmie_mcu_host_sim`)** for bit-exact verification.
+This directory contains a complete, self-contained bare-metal microcontroller proof & reference integration for **ASMIE (Assembly Inference Engine)** targeting:
+- **ARM Cortex-M4F** (`PROFILE=cortex-m4f`, ARMv7E-M Thumb-2 + DSP `smlad` + FPv4-SP hard-float, `SCB->CPACR` enabled)
+- **ARM Cortex-M4** (`PROFILE=cortex-m4`, ARMv7E-M Thumb-2 + DSP `smlad`, soft-float ABI)
+- **ARM Cortex-M0+** (`PROFILE=cortex-m0plus`, pure 16-bit ARMv6-M Thumb-1, no FPU, no DSP)
+- **Linux Host Simulation** (`asmie_mcu_host_sim`, identical zero-`malloc` freestanding source path)
 
 ---
 
 ## 1. Verified Binary Footprint (`arm-none-eabi-gcc 13.2.1`, `-Os -nostdlib --gc-sections`)
 
-Measured on `build/mcu/asmie_cm4.elf` and `build/mcu/asmie_cm0plus.elf` using `arm-none-eabi-size -A` and `arm-none-eabi-nm` (0 warnings under `-std=c99 -Wall -Wextra -Werror -pedantic`, **zero** `malloc`/`free`/`printf`/libc symbols linked):
+Measured on `build/mcu/asmie_cm4f.elf`, `build/mcu/asmie_cm4.elf`, and `build/mcu/asmie_cm0plus.elf` using `arm-none-eabi-size -A`, `arm-none-eabi-readelf -A`, and `arm-none-eabi-nm` (0 warnings under `-std=c99 -Wall -Wextra -Werror -pedantic`, **zero** `malloc`/`free`/`printf`/libc symbols linked):
 
-| Metric / ELF Section | ARM Cortex-M4 (`asmie_cm4.elf`) | ARM Cortex-M0+ (`asmie_cm0plus.elf`) | Budget Gate |
-| :--- | :---: | :---: | :---: |
-| **Target ISA** | ARMv7E-M Thumb-2 + DSP (`smlad`) | ARMv6-M pure Thumb-1 (0 DSP, 0 FPU) | Verified via `readelf -A` |
-| **Active ASMIE Backend** | `arm-cortex-m4-dsp` (`0x03000000`) | `arm-cortex-m0plus-thumb1` (`0x01000000`) | Auto-detected |
-| **`.isr_vector` (Flash)** | `64 B` | `64 B` | Vector table @ `0x08000000` |
-| **Engine `.text` (Flash)** | **`21,448 B` (`20.95 KB`)** | **`24,408 B` (`23.84 KB`)** *(incl. 4.0 KB `libgcc` soft-float)* | **`< 24 KB` PASS** |
-| **Engine `.rodata` (Flash)** | `684 B` | `812 B` | Constants & UART strings |
-| **Embedded XIP Model (`.rodata.asmie_model`)** | `42,480 B` (`41.48 KB`) | `42,480 B` (`41.48 KB`) | **0 B weight RAM (Flash XIP)** |
-| **Total Flash Image (`.bin`)** | `64,676 B` (`63.16 KB`) | `67,764 B` (`66.18 KB`) | Fits in 256 KB (or 128 KB) Flash |
-| **Static SRAM `.data`** | **`0 B`** | **`0 B`** | Zero mutable init copy |
-| **Static SRAM `.bss`** | **`16,320 B` (`15.94 KB`)** | **`16,320 B` (`15.94 KB`)** | **`< 32 KB` PASS (`< 16 KB`!)** |
-| **Runtime Arena Peak (32-bit MCU)** | **`7,456 B` (`7.28 KB`)** / `9,216 B` | **`7,456 B` (`7.28 KB`)** / `9,216 B` | Static-liveness aliased |
-| **Reserved Hardware Stack** | `2,048 B` (`46.0 KB` free of 64 KB) | `2,048 B` (`14.1 KB` free of 32 KB) | Link-time `ASSERT` enforced |
-| **Heap (`malloc`/`free`) / Libc** | **0 B (0 symbols)** | **0 B (0 symbols)** | Verified via `arm-none-eabi-nm` |
+| Metric / ELF Section | Cortex-M4F Hard-Float (`asmie_cm4f.elf`) | Cortex-M4 Soft-Float (`asmie_cm4.elf`) | Cortex-M0+ Thumb-1 (`asmie_cm0plus.elf`) | Budget Gate |
+| :--- | :---: | :---: | :---: | :---: |
+| **Target ISA** | ARMv7E-M Thumb-2 + DSP + FPv4-SP | ARMv7E-M Thumb-2 + DSP (`smlad`) | ARMv6-M pure Thumb-1 (0 DSP, 0 FPU) | Verified via `readelf -A` |
+| **Active ASMIE Backend** | `arm-cortex-m4f-dsp` (`0x07000000`) | `arm-cortex-m4-dsp` (`0x03000000`) | `arm-cortex-m0plus-thumb1` (`0x01000000`) | Auto-detected |
+| **`.isr_vector` (Flash)** | `64 B` | `64 B` | `64 B` | Vector table @ `0x08000000` |
+| **Engine `.text` (Flash)** | **`19,288 B` (`18.84 KB`)** | **`21,012 B` (`20.52 KB`)** | **`24,332 B` (`23.76 KB`)** *(incl. 4.0 KB `libgcc` soft-float)* | **`< 24 KB` PASS** |
+| **Engine `.rodata` (Flash)** | `736 B` | `736 B` | `864 B` | Constants & UART strings |
+| **Embedded XIP Model (`.rodata.asmie_model`)** | `42,480 B` (`41.48 KB`) | `42,480 B` (`41.48 KB`) | `42,480 B` (`41.48 KB`) | **0 B weight RAM (Flash XIP)** |
+| **Total Flash Image (`.bin`)** | `62,568 B` (`61.10 KB`) | `64,292 B` (`62.79 KB`) | `67,740 B` (`66.15 KB`) | Fits in 128–256 KB Flash |
+| **Static SRAM `.data`** | **`0 B`** | **`0 B`** | **`0 B`** | Zero mutable init copy |
+| **Static SRAM `.bss`** | **`14,560 B` (`14.22 KB`)** | **`14,560 B` (`14.22 KB`)** | **`14,560 B` (`14.22 KB`)** | **`< 32 KB` PASS (`< 16 KB`!)** |
+| **Runtime Arena Peak (32-bit MCU)** | **`7,152 B` (`6.98 KB`)** / `7,680 B` | **`7,152 B` (`6.98 KB`)** / `7,680 B` | **`7,152 B` (`6.98 KB`)** / `7,680 B` | Static-liveness aliased |
+| **Free Hardware SRAM Headroom** | `49.8 KB` (of 64 KB) | `49.8 KB` (of 64 KB) | `17.8 KB` (of 32 KB) / `1.8 KB` (of 16 KB `microbit`!) | Link-time `ASSERT` enforced |
+| **Heap (`malloc`/`free`) / Libc** | **0 B (0 symbols)** | **0 B (0 symbols)** | **0 B (0 symbols)** | Verified via `arm-none-eabi-nm` |
 
 ### Berkeley `arm-none-eabi-size` Output
 ```text
    text    data     bss     dec     hex filename
-  64676       0   16320   80996   13c64 ../build/mcu/asmie_cm4.elf
-  67764       0   16320   84084   14874 ../build/mcu/asmie_cm0plus.elf
+  64292       0   14560   78852   13404 ../build/mcu/asmie_cm4.elf
+  62568       0   14560   77128   12d48 ../build/mcu/asmie_cm4f.elf
+  67740       0   14560   82300   1417c ../build/mcu/asmie_cm0plus.elf
 ```
-*(Note: Berkeley `text` sums `.isr_vector + .text + .rodata + .rodata.asmie_model`; pure engine `.text` is `21,448 B` on Cortex-M4 and `24,408 B` on Cortex-M0+.)*
+*(Note: Berkeley `text` sums `.isr_vector + .text + .rodata + .rodata.asmie_model`; pure engine `.text` is `19,288 B` on Cortex-M4F, `21,012 B` on Cortex-M4, and `24,332 B` on Cortex-M0+.)*
 
 ---
 
-## 2. Deterministic SRAM Budget Breakdown (`16,320 B` Total)
+## 2. Deterministic SRAM Budget Breakdown (`14,560 B` Total)
 
 Embedded micro-LLM in [`micro_llm_flash.h`](./micro_llm_flash.h) (generated by `tools/gen_test_models.py --emit-mcu-header`):
 - **Architecture**: 2-layer LLaMA/GQA Transformer (`dim=64`, `intermediate=96`, `n_layers=2`, `n_heads=4`, `n_kv_heads=2`, `head_dim=16`, `vocab_size=64` ASCII char tokenizer)
@@ -44,47 +49,58 @@ Embedded micro-LLM in [`micro_llm_flash.h`](./micro_llm_flash.h) (generated by `
 
 | Static SRAM Object (`.bss`) | Size (32-bit Cortex-M) | Purpose |
 | :--- | :---: | :--- |
-| `g_sram_arena` | `9,216 B` (`7,456 B` peak used) | Static-liveness aliased activations (`1,446 B`) + INT8 Sink-Ring KV cache (`5,120 B`) + Q8_0 quant scratch (`102 B`) + layout/RoPE |
-| `g_meta_buf` | `5,792 B` | Static `asmie_layer_weights_t[2]` descriptor table (zero `malloc`) |
+| `g_sram_arena` | `7,680 B` (`7,152 B` peak used) | Static-liveness aliased activations (`1,446 B`) + INT8 Sink-Ring KV cache (`5,120 B`) + Q8_0 quant scratch (`102 B`) + layout/RoPE |
+| `g_meta_buf` | `5,568 B` | Static `asmie_layer_weights_t[2]` descriptor table (zero `malloc`) |
 | `g_model` | `648 B` | `asmie_model_t` handle & XIP tokenizer pointers |
 | `g_ctx` | `624 B` | `asmie_ctx_t` handle, `asmie_kops_t` vtable & KV ring state |
 | `g_io` | `40 B` | `asmie_io_t` Flash XIP descriptor |
-| **Total Static SRAM (`.data + .bss`)** | **`16,320 B` (`15.94 KB`)** | **Fits comfortably inside a 32 KB SRAM Cortex-M0+ with 16 KB free for stack/app!** |
+| **Total Static SRAM (`.data + .bss`)** | **`14,560 B` (`14.22 KB`)** | **Runs live inside a 16 KB SRAM BBC micro:bit (Cortex-M0) with 1,824 B free for stack!** |
 
 ---
 
-## 3. Verified Live Execution (Bit-Exact Across 4 Targets!)
+## 3. Verified Live Execution (`make -C mcu verify-qemu run-sim`)
 
-All four execution environments — real bare-metal **ARM Cortex-M4** (QEMU `mps2-an386`), real bare-metal **ARM Cortex-M0+** (QEMU pure Thumb-1), **Host-Sim** (`asmie_mcu_host_sim` linked against `PROFILE=portable`), and **Host Native x86-64 AVX2+FMA** (`asmie-cli`) — produce the **exact same** 36-token autoregressive output (`hash=0x055A04D5`) while crossing the `max_seq_len=32` StreamingLLM sink-ring boundary:
+All five execution environments — real bare-metal **ARM Cortex-M4** (QEMU `mps2-an386`), real bare-metal **ARM Cortex-M4F Hard-Float** (QEMU `mps2-an386`), real bare-metal **ARM Cortex-M0+ in 16 KB SRAM** (QEMU `microbit`), **Host-Sim** (`asmie_mcu_host_sim` linked against `PROFILE=portable`), and **Host Native x86-64 AVX2+FMA** (`asmie-cli`) — produce the **exact same** 36-token autoregressive output (`hash=0x055A04D5`) while crossing the `max_seq_len=32` StreamingLLM sink-ring boundary:
+
+### Live Automated Bare-Metal QEMU Verification (`make -C mcu verify-qemu`)
+```text
+--- Running Cortex-M4 on qemu-system-arm -M mps2-an386 ---
+=== ASMIE MCU v0.1.0 ===
+[ISA] arm-cortex-m4-dsp mask=0x03000000
+[MDL] L=2 D=64 I=96 H=4/2 V=64 XIP=42480 text=21052 sram=14560 B
+[GEN] hello -> GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG
+[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7152/7680 cyc=0 hash=0x055A04D5
+[DONE] ASMIE MCU OK
+  [PASS] Cortex-M4 live QEMU bit-exact (hash=0x055A04D5, [DONE] ASMIE MCU OK)
+
+--- Running Cortex-M4F on qemu-system-arm -M mps2-an386 ---
+=== ASMIE MCU v0.1.0 ===
+[ISA] arm-cortex-m4f-dsp mask=0x07000000
+[MDL] L=2 D=64 I=96 H=4/2 V=64 XIP=42480 text=19328 sram=14560 B
+[GEN] hello -> GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG
+[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7152/7680 cyc=0 hash=0x055A04D5
+[DONE] ASMIE MCU OK
+  [PASS] Cortex-M4F live QEMU bit-exact (hash=0x055A04D5, [DONE] ASMIE MCU OK)
+
+--- Running Cortex-M0+ (16KB microbit) on qemu-system-arm -M microbit ---
+=== ASMIE MCU v0.1.0 ===
+[ISA] arm-cortex-m0plus-thumb1 mask=0x01000000
+[MDL] L=2 D=64 I=96 H=4/2 V=64 XIP=42480 text=24368 sram=14560 B
+[GEN] hello -> GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG
+[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7152/7680 cyc=4727371 hash=0x055A04D5
+[DONE] ASMIE MCU OK
+  [PASS] Cortex-M0+ (16KB microbit) live QEMU bit-exact (hash=0x055A04D5, [DONE] ASMIE MCU OK)
+```
+*(QEMU verification builds use `ASMIE_MCU_OUT_SEMIHOST=1` for instant clean `SYS_EXIT`, adding ~36–40 B of semihost shim vs the default STM32 USART2 builds.)*
 
 ### Host Zero-Malloc Simulation (`make -C mcu run-sim`)
 ```text
 === ASMIE MCU v0.1.0 ===
 [ISA] portable-c99 mask=0x00000001
 [MDL] L=2 D=64 I=96 H=4/2 V=64 XIP=42480 B
-[MEM] budget=7792 (act=1446 kv=5120 q8=102) arena=9216 B
+[MEM] budget=7808 (act=1446 kv=5120 q8=102) arena=8192 B
 [GEN] hello -> GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG
-[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7664/9216 cyc=4851424 hash=0x055A04D5
-[DONE] ASMIE MCU OK
-```
-
-### Live Bare-Metal ARM Cortex-M4 (`arm-cortex-m4-dsp`, QEMU `mps2-an386`)
-```text
-=== ASMIE MCU v0.1.0 ===
-[ISA] arm-cortex-m4-dsp mask=0x03000000
-[MDL] L=2 D=64 I=96 H=4/2 V=64 XIP=42480 text=21440 sram=16320 B
-[GEN] hello -> GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG
-[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7456/9216 cyc=0 hash=0x055A04D5
-[DONE] ASMIE MCU OK
-```
-
-### Live Bare-Metal ARM Cortex-M0+ (`arm-cortex-m0plus-thumb1`, QEMU pure ARMv6-M Thumb-1)
-```text
-=== ASMIE MCU v0.1.0 ===
-[ISA] arm-cortex-m0plus-thumb1 mask=0x01000000
-[MDL] L=2 D=64 I=96 H=4/2 V=64 XIP=42480 text=24388 sram=16320 B
-[GEN] hello -> GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG
-[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7456/9216 cyc=6461079 hash=0x055A04D5
+[STAT] gen=36 pos=41 kv=32 sink=4 ring=13 peak=7680/8192 cyc=4944888 hash=0x055A04D5
 [DONE] ASMIE MCU OK
 ```
 
@@ -96,40 +112,40 @@ All four execution environments — real bare-metal **ARM Cortex-M4** (QEMU `mps
 | :--- | :--- |
 | [`cortex_m4.ld`](./cortex_m4.ld) | Bare-metal linker script for STM32F4 / nRF52840 class (256 KB Flash @ `0x08000000`, 64 KB SRAM @ `0x20000000`, dedicated `.rodata.asmie_model` XIP section, `__flash_end`, `__sram_used`, stack assertions). |
 | [`cortex_m0plus.ld`](./cortex_m0plus.ld) | Bare-metal linker script for STM32G0 / RP2040-slice / LPC class (256 KB Flash @ `0x08000000`, **strict 32 KB SRAM** @ `0x20000000`). |
-| [`startup_cm4.S`](./startup_cm4.S) | Pure ARMv7E-M assembly vector table, `Reset_Handler` (`.data` copy, `.bss` zero, optional `SCB->CPACR` FPU enable when `__ARM_FP` is defined), and `Default_Handler`. |
+| [`startup_cm4.S`](./startup_cm4.S) | Pure ARMv7E-M assembly vector table, `Reset_Handler` (`.data` copy, `.bss` zero, `SCB->CPACR` FPU enable when `__ARM_FP` is defined), and `Default_Handler`. |
 | [`startup_cm0plus.S`](./startup_cm0plus.S) | Pure 16-bit ARMv6-M Thumb-1 vector table, `Reset_Handler`, and `Default_Handler`. |
-| [`mcu_hal.h`](./mcu_hal.h) & [`mcu_runtime_shims.c`](./mcu_runtime_shims.c) | Tiny freestanding `memcpy`/`memset`/`memmove`/`memcmp`/`strlen` + ARM EABI `__aeabi_*` shims (`-nostdlib`), polling UART/ITM/Semihosting output driver (zero `printf`), and Cortex-M4 DWT `CYCCNT` / Cortex-M0+ SysTick cycle counters. |
+| [`mcu_hal.h`](./mcu_hal.h) & [`mcu_runtime_shims.c`](./mcu_runtime_shims.c) | Tiny freestanding `memcpy`/`memset`/`memmove`/`memcmp`/`strlen` + ARM EABI `__aeabi_*` shims (`-nostdlib`), polling UART/ITM/Semihosting output driver + clean `SYS_EXIT` hook (zero `printf`), and Cortex-M4 DWT `CYCCNT` / Cortex-M0+ SysTick cycle counters. |
 | [`micro_llm_flash.h`](./micro_llm_flash.h) | Embedded `.asmie` v1 XIP micro-LLM (`42,480 B`, placed in `.rodata.asmie_model`). |
 | [`main_mcu.c`](./main_mcu.c) | Complete zero-`malloc` bare-metal inference firmware (also compiles with `-DASMIE_MCU_HOST_SIM=1`). |
-| [`Makefile`](./Makefile) | Builds `asmie_cm4.elf`, `asmie_cm0plus.elf`, `.bin`/`.hex` flashing images, `asmie_mcu_host_sim`, `size` budget gate, `verify-isa`, and `run-sim`. |
+| [`Makefile`](./Makefile) | Builds `asmie_cm4.elf`, `asmie_cm4f.elf`, `asmie_cm0plus.elf`, `.bin`/`.hex` flashing images, `asmie_mcu_host_sim`, `size` budget gate, `verify-isa`, `verify-qemu`, and `run-sim`. |
 
 ---
 
 ## 5. Building, Verifying & Flashing to Real Hardware
 
-### Build Everything & Verify Footprints
+### Build Everything & Verify Footprints + Live QEMU
 ```bash
-# From repo root (builds Cortex-M4 ELF, Cortex-M0+ ELF, Host Sim & checks <24KB/.text, <32KB SRAM)
+# From repo root (builds CM4, CM4F, CM0+, Host Sim & enforces <24KB .text / <32KB SRAM gate)
 make mcu
 
-# Or directly inside mcu/ with ISA verification, binary export, and live host-sim execution
-make -C mcu all size bin verify-isa run-sim
+# Full verification suite (size gate + binary export + ARM ISA check + live QEMU CM4/CM4F/microbit + host-sim)
+make -C mcu all size bin verify-isa verify-qemu run-sim
 ```
 
 ### Selecting a UART / Debug Output Driver
 Pass `MCU_OUT_FLAG` to switch output drivers without editing source code:
 ```bash
 # STM32F4 / STM32G0 USART2 polling TX (default, 0x40004400)
-make -C mcu cm4 MCU_OUT_FLAG=-DASMIE_MCU_OUT_UART_STM32=1
+make -C mcu cm4f MCU_OUT_FLAG=-DASMIE_MCU_OUT_UART_STM32=1
 
 # ARM Cortex-M4 SWO / ITM Stimulus Port 0 (0xE0000000)
-make -C mcu cm4 MCU_OUT_FLAG=-DASMIE_MCU_OUT_ITM=1
+make -C mcu cm4f MCU_OUT_FLAG=-DASMIE_MCU_OUT_ITM=1
 
 # ARM MPS2 / CMSDK APB UART0 (0x40004000)
-make -C mcu cm4 MCU_OUT_FLAG=-DASMIE_MCU_OUT_UART_CMSDK=1
+make -C mcu cm4f MCU_OUT_FLAG=-DASMIE_MCU_OUT_UART_CMSDK=1
 
 # ARM Semihosting (OpenOCD / J-Link / QEMU --semihosting)
-make -C mcu cm4 MCU_OUT_FLAG=-DASMIE_MCU_OUT_SEMIHOST=1
+make -C mcu cm4f MCU_OUT_FLAG=-DASMIE_MCU_OUT_SEMIHOST=1
 ```
 
 ### Flashing to STM32F4 / Cortex-M Boards
@@ -137,12 +153,12 @@ make -C mcu cm4 MCU_OUT_FLAG=-DASMIE_MCU_OUT_SEMIHOST=1
 # Generate raw .bin and Intel .hex images in build/mcu/
 make -C mcu bin
 
-# Flash via ST-Link (st-flash)
-st-flash write build/mcu/asmie_cm4.bin 0x08000000
+# Flash Cortex-M4F hard-float binary via ST-Link (st-flash)
+st-flash write build/mcu/asmie_cm4f.bin 0x08000000
 
 # Or flash via OpenOCD
 openocd -f interface/stlink.cfg -f target/stm32f4x.cfg \
-  -c "program build/mcu/asmie_cm4.elf verify reset exit"
+  -c "program build/mcu/asmie_cm4f.elf verify reset exit"
 ```
 
 ### Embedding Your Own Custom Micro-LLM

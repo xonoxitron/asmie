@@ -39,6 +39,15 @@ float asmie_portable_fabsf(float x) {
 }
 
 int32_t asmie_portable_round_i32(float x) {
+    if (x != x) {
+        return 0;
+    }
+    if (x >= 2147483520.0f) {
+        return INT32_MAX;
+    }
+    if (x <= -2147483648.0f) {
+        return INT32_MIN;
+    }
     return (x >= 0.0f) ? (int32_t)(x + 0.5f) : (int32_t)(x - 0.5f);
 }
 
@@ -60,6 +69,9 @@ float asmie_portable_expf(float x) {
     float fx, kf, r, p, scale;
     int32_t k;
 
+    if (x != x) {
+        return x;
+    }
     if (x < lo) {
         return 0.0f;
     }
@@ -96,10 +108,16 @@ float asmie_portable_rsqrtf(float x) {
     uint32_t bits;
     float xhalf, y;
 
+    if (x != x) {
+        return x;
+    }
     if (x <= 0.0f) {
         return 0.0f;
     }
     bits = asmie_f32_to_bits(x);
+    if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000)) {
+        return 0.0f;
+    }
     if ((bits & UINT32_C(0x7F800000)) == 0U) {
         /* Subnormal scaling: multiply by 2^24, compensate by 2^12 */
         x *= asmie_bits_to_f32(UINT32_C(0x4B800000));
@@ -116,8 +134,14 @@ float asmie_portable_rsqrtf(float x) {
 }
 
 float asmie_portable_sqrtf(float x) {
+    if (x != x) {
+        return x;
+    }
     if (x <= 0.0f) {
         return 0.0f;
+    }
+    if ((asmie_f32_to_bits(x) & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000)) {
+        return x;
     }
     return x * asmie_portable_rsqrtf(x);
 }
@@ -139,6 +163,9 @@ float asmie_portable_tanhf(float x) {
 }
 
 float asmie_portable_siluf(float x) {
+    if (x < -88.0f) {
+        return 0.0f;
+    }
     return x / (1.0f + asmie_portable_expf(-x));
 }
 
@@ -153,6 +180,9 @@ float asmie_portable_geluf(float x) {
         return x / (1.0f + asmie_portable_expf(-2.0f * inner));
     } else {
         float e = asmie_portable_expf(2.0f * inner);
+        if (e == 0.0f) {
+            return 0.0f;
+        }
         return (x * e) / (1.0f + e);
     }
 }
@@ -168,10 +198,16 @@ float asmie_portable_logf(float x) {
     float m, u, u2, u_pow, series;
     const float ln2 = 0.69314718056f;
 
+    if (x != x) {
+        return x;
+    }
     if (x <= 0.0f) {
         return 0.0f;
     }
-    bits    = asmie_f32_to_bits(x);
+    bits = asmie_f32_to_bits(x);
+    if ((bits & UINT32_C(0x7F800000)) == UINT32_C(0x7F800000)) {
+        return x;
+    }
     exp_val = (int32_t)((bits >> 23) & UINT32_C(0xFF)) - 127;
     m       = asmie_bits_to_f32((bits & UINT32_C(0x007FFFFF)) | UINT32_C(0x3F800000));
     if (m > 1.41421356f) {
@@ -194,12 +230,21 @@ void asmie_portable_sincosf(float angle, float *sin_out, float *cos_out) {
     const float pi_2_hi  = 1.57079601288f; /* exact 24-bit split */
     const float pi_2_lo  = 3.13916473e-7f;
     float kf = angle * inv_pi_2;
-    int32_t k = (kf >= 0.0f) ? (int32_t)(kf + 0.5f) : (int32_t)(kf - 0.5f);
-    float r  = (angle - (float)k * pi_2_hi) - (float)k * pi_2_lo;
-    float r2 = r * r;
-    float s  = r * (1.0f + r2 * (-0.16666667f + r2 * (0.008333334f - r2 * 0.0001984127f)));
-    float c  = 1.0f + r2 * (-0.5f + r2 * (0.041666668f - r2 * 0.001388889f));
-    uint32_t q = (uint32_t)(k & 3);
+    int32_t k;
+    float r, r2, s, c;
+    uint32_t q;
+
+    if (!(kf > -2.0e9f && kf < 2.0e9f)) {
+        *sin_out = (angle != angle) ? angle : 0.0f;
+        *cos_out = (angle != angle) ? angle : 1.0f;
+        return;
+    }
+    k  = (kf >= 0.0f) ? (int32_t)(kf + 0.5f) : (int32_t)(kf - 0.5f);
+    r  = (angle - (float)k * pi_2_hi) - (float)k * pi_2_lo;
+    r2 = r * r;
+    s  = r * (1.0f + r2 * (-0.16666667f + r2 * (0.008333334f - r2 * 0.0001984127f)));
+    c  = 1.0f + r2 * (-0.5f + r2 * (0.041666668f - r2 * 0.001388889f));
+    q  = (uint32_t)(k & 3);
     switch (q) {
         case 0U: *sin_out =  s; *cos_out =  c; break;
         case 1U: *sin_out =  c; *cos_out = -s; break;
@@ -221,10 +266,16 @@ double asmie_portable_logd(double x) {
     double m, u, u2, u_pow, series;
     const double ln2 = 0.693147180559945309417232121458176568;
 
+    if (x != x) {
+        return x;
+    }
     if (x <= 0.0) {
         return 0.0;
     }
-    cvt.d   = x;
+    cvt.d = x;
+    if ((cvt.u & UINT64_C(0x7FF0000000000000)) == UINT64_C(0x7FF0000000000000)) {
+        return x;
+    }
     exp_val = (int64_t)((cvt.u >> 52) & UINT64_C(0x7FF)) - 1023;
     cvt.u   = (cvt.u & UINT64_C(0x000FFFFFFFFFFFFF)) | UINT64_C(0x3FF0000000000000);
     m       = cvt.d;
@@ -258,11 +309,18 @@ void asmie_portable_sincosd(double angle, float *sin_out, float *cos_out) {
     const double pi_2_hi  = 1.57079632673412561417;             /* top 33 exact bits */
     const double pi_2_lo  = 6.07710050650619224932e-11;
     double kd = angle * inv_pi_2;
-    int64_t k = (kd >= 0.0) ? (int64_t)(kd + 0.5) : (int64_t)(kd - 0.5);
-    double r  = (angle - (double)k * pi_2_hi) - (double)k * pi_2_lo;
-    double r2 = r * r;
-    double s, c;
+    int64_t k;
+    double r, r2, s, c;
     uint32_t quadrant;
+
+    if (!(kd > -4.0e18 && kd < 4.0e18)) {
+        *sin_out = (angle != angle) ? (float)angle : 0.0f;
+        *cos_out = (angle != angle) ? (float)angle : 1.0f;
+        return;
+    }
+    k  = (kd >= 0.0) ? (int64_t)(kd + 0.5) : (int64_t)(kd - 0.5);
+    r  = (angle - (double)k * pi_2_hi) - (double)k * pi_2_lo;
+    r2 = r * r;
 
     s = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0
         + r2 * (1.0 / 362880.0 - r2 * (1.0 / 39916800.0))))));
@@ -307,7 +365,7 @@ void asmie_portable_rmsnorm_f32(float *out, const float *x, const float *weight,
     float inv_rms;
     size_t i;
 
-    if (n == 0U) {
+    if (out == NULL || x == NULL || n == 0U) {
         return;
     }
     for (i = 0U; i < n; ++i) {
@@ -333,7 +391,7 @@ void asmie_portable_rmsnorm_quant_q8_0(void *out_q8, const float *x, const float
     float inv_rms;
     size_t nb, b;
 
-    if (n == 0U) {
+    if (out_q8 == NULL || x == NULL || n == 0U) {
         return;
     }
     for (b = 0U; b < n; ++b) {
@@ -367,7 +425,10 @@ void asmie_portable_rmsnorm_quant_q8_0(void *out_q8, const float *x, const float
         }
 
         d  = amax * (1.0f / 127.0f);
-        id = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        id = (amax > 0.0f &&
+              (asmie_f32_to_bits(amax) & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000))
+                 ? (127.0f / amax)
+                 : 0.0f;
         dst[b].d = asmie_f32_to_f16(d);
 
         for (j = 0U; j < ASMIE_QK_Q8_0; ++j) {
@@ -390,7 +451,7 @@ void asmie_portable_layernorm_f32(float *out, const float *x, const float *weigh
     float inv_std;
     size_t i;
 
-    if (n == 0U) {
+    if (out == NULL || x == NULL || n == 0U) {
         return;
     }
     for (i = 0U; i < n; ++i) {
@@ -420,6 +481,9 @@ void asmie_portable_layernorm_f32(float *out, const float *x, const float *weigh
 
 void asmie_portable_swiglu_f32(float *out, const float *gate, const float *up, size_t n) {
     size_t i;
+    if (out == NULL || gate == NULL || up == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         out[i] = asmie_portable_siluf(gate[i]) * up[i];
     }
@@ -427,6 +491,9 @@ void asmie_portable_swiglu_f32(float *out, const float *gate, const float *up, s
 
 void asmie_portable_geglu_f32(float *out, const float *gate, const float *up, size_t n) {
     size_t i;
+    if (out == NULL || gate == NULL || up == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         out[i] = asmie_portable_geluf(gate[i]) * up[i];
     }
@@ -434,6 +501,9 @@ void asmie_portable_geglu_f32(float *out, const float *gate, const float *up, si
 
 void asmie_portable_silu_f32(float *out, const float *x, size_t n) {
     size_t i;
+    if (out == NULL || x == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         out[i] = asmie_portable_siluf(x[i]);
     }
@@ -441,6 +511,9 @@ void asmie_portable_silu_f32(float *out, const float *x, size_t n) {
 
 void asmie_portable_gelu_f32(float *out, const float *x, size_t n) {
     size_t i;
+    if (out == NULL || x == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         out[i] = asmie_portable_geluf(x[i]);
     }
@@ -448,6 +521,9 @@ void asmie_portable_gelu_f32(float *out, const float *x, size_t n) {
 
 void asmie_portable_relu2_f32(float *out, const float *x, size_t n) {
     size_t i;
+    if (out == NULL || x == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         float v = (x[i] > 0.0f) ? x[i] : 0.0f;
         out[i] = v * v;
@@ -460,7 +536,7 @@ void asmie_portable_softmax_f32(float *out, const float *x, size_t n) {
     float inv_sum;
     size_t i;
 
-    if (n == 0U) {
+    if (out == NULL || x == NULL || n == 0U) {
         return;
     }
     max_val = x[0];
@@ -470,7 +546,8 @@ void asmie_portable_softmax_f32(float *out, const float *x, size_t n) {
         }
     }
     for (i = 0U; i < n; ++i) {
-        float e = asmie_portable_expf(x[i] - max_val);
+        float diff = (x[i] == max_val) ? 0.0f : (x[i] - max_val);
+        float e = asmie_portable_expf(diff);
         out[i] = e;
         sum += (asmie_acc_t)e;
     }
@@ -587,6 +664,9 @@ void asmie_portable_rope_f32(float *x, const asmie_rope_params_t *p) {
 
 void asmie_portable_vec_add_f32(float *dst, const float *a, const float *b, size_t n) {
     size_t i;
+    if (dst == NULL || a == NULL || b == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         dst[i] = a[i] + b[i];
     }
@@ -594,6 +674,9 @@ void asmie_portable_vec_add_f32(float *dst, const float *a, const float *b, size
 
 void asmie_portable_vec_fma_scale_f32(float *dst, const float *x, size_t n, float scale) {
     size_t i;
+    if (dst == NULL || x == NULL || n == 0U) {
+        return;
+    }
     for (i = 0U; i < n; ++i) {
         dst[i] += x[i] * scale;
     }

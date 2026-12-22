@@ -113,14 +113,14 @@ ASMIE_FUNC_BEGIN asmie_gemv_f32_avx512
     and         r12, -16
     shl         r12, 2                      /* k16_bytes */
 
-    /* Precompute opmask k1 for (k & 15) tail */
+    /* Precompute opmask k1 for (k & 15) tail (no mid-function stack mutation!) */
     mov         eax, r8d
     and         eax, 15
     mov         ebp, 1
-    push        rcx
+    mov         r10, rcx
     mov         ecx, eax
     shl         ebp, cl
-    pop         rcx
+    mov         rcx, r10
     dec         ebp
     kmovw       k1, ebp                     /* k1 = (1 << (k & 15)) - 1 */
 

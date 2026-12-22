@@ -1,0 +1,259 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 580" width="1280" height="580" role="img" aria-label="ASMIE System Architecture">
+  <defs>
+    <clipPath id="archClipL">
+      <rect x="0.5" y="0.5" width="1279" height="579" rx="14"/>
+    </clipPath>
+    <pattern id="archDotL" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.65" fill="#09090B" fill-opacity="0.16"/>
+    </pattern>
+  </defs>
+
+  <g clip-path="url(#archClipL)">
+    <!-- Canvas surface-0 (alabaster) + subtle dot-matrix grid -->
+    <rect x="0" y="0" width="1280" height="580" fill="#FAFAFA"/>
+    <rect x="0" y="64" width="1280" height="516" fill="url(#archDotL)"/>
+
+    <!-- HEADER BAR (y=0..64) -->
+    <rect x="0" y="0" width="1280" height="64" fill="#FFFFFF"/>
+    <line x1="0" y1="64" x2="1280" y2="64" stroke="#E4E4E7" stroke-width="1"/>
+
+    <g transform="translate(36, 20) scale(0.375)">
+      <polygon points="26.50,9.00 37.50,9.00 49.57,38.50 38.57,38.50 32.00,22.44 19.50,53.00 8.50,53.00" fill="#09090B"/>
+      <polygon points="28.45,43.00 51.41,43.00 55.50,53.00 24.36,53.00" fill="#D9380A"/>
+    </g>
+
+    <text x="74" y="36.5"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="12.5" font-weight="700" letter-spacing="1.8" fill="#09090B">SYSTEM ARCHITECTURE</text>
+    <text x="272" y="36.5"
+          font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+          font-size="13" font-weight="400" fill="#52525B">—  Universal Zero-Dependency Stack</text>
+    <text x="1244" y="36.5" text-anchor="end"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11" font-weight="600" letter-spacing="1.0" fill="#686873">FREESTANDING ISO C99 ABI · ZERO MALLOC HOT PATH</text>
+
+    <!-- ================================================================ -->
+    <!-- TIER 01: FORMATS & API (y=86..166) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="112"
+            font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+            font-size="11" font-weight="700" letter-spacing="1.4" fill="#686873">01</text>
+      <text x="36" y="132"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#09090B">FORMATS &amp; API</text>
+      <text x="36" y="150"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="11" font-weight="400" fill="#686873">Zero-copy loaders</text>
+    </g>
+
+    <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif" text-anchor="middle">
+      <rect x="204" y="86" width="160" height="80" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="284" y="120" font-size="13.5" font-weight="600" fill="#09090B">.asmie v1 XIP</text>
+      <text x="284" y="142" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">Flash ROM · CRC32</text>
+
+      <rect x="380" y="86" width="160" height="80" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="460" y="120" font-size="13.5" font-weight="600" fill="#09090B">GGUF v2 / v3</text>
+      <text x="460" y="142" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">mmap · K-Quants</text>
+
+      <rect x="556" y="86" width="160" height="80" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="636" y="120" font-size="13.5" font-weight="600" fill="#09090B">SafeTensors</text>
+      <text x="636" y="142" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">Zero-copy HF</text>
+
+      <rect x="732" y="86" width="160" height="80" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="812" y="120" font-size="13.5" font-weight="600" fill="#09090B">ONNX Protobuf</text>
+      <text x="812" y="142" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">Pure C99 wire</text>
+
+      <rect x="908" y="86" width="160" height="80" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="988" y="120" font-size="13.5" font-weight="600" fill="#09090B">llama2.c .bin</text>
+      <text x="988" y="142" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">v0 FP32 · v2 Q8</text>
+
+      <rect x="1084" y="86" width="160" height="80" rx="8" fill="#F4F4F6" stroke="#D1D1D6" stroke-width="1"/>
+      <text x="1164" y="120" font-size="13" font-weight="600" fill="#09090B">CLI · C99 · C++ · Py</text>
+      <text x="1164" y="142" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">Zero-dep bindings</text>
+    </g>
+
+    <!-- Connector 01 -> 02 (Symmetric orthogonal Swiss bus: 6 formats -> shared bus -> all 5 runtime modules) -->
+    <g stroke="#D1D1D6" stroke-width="1" fill="none">
+      <line x1="284"  y1="166" x2="284"  y2="181"/>
+      <line x1="460"  y1="166" x2="460"  y2="181"/>
+      <line x1="636"  y1="166" x2="636"  y2="181"/>
+      <line x1="812"  y1="166" x2="812"  y2="181"/>
+      <line x1="988"  y1="166" x2="988"  y2="181"/>
+      <line x1="1164" y1="166" x2="1164" y2="181"/>
+      <line x1="284"  y1="181" x2="1164" y2="181"/>
+      <line x1="302"  y1="181" x2="302"  y2="196"/>
+      <line x1="513"  y1="181" x2="513"  y2="196"/>
+      <line x1="724"  y1="181" x2="724"  y2="196"/>
+      <line x1="935"  y1="181" x2="935"  y2="196"/>
+      <line x1="1146" y1="181" x2="1146" y2="196"/>
+    </g>
+    <g fill="#686873">
+      <circle cx="284"  cy="166" r="2"/>
+      <circle cx="460"  cy="166" r="2"/>
+      <circle cx="636"  cy="166" r="2"/>
+      <circle cx="812"  cy="166" r="2"/>
+      <circle cx="988"  cy="166" r="2"/>
+      <circle cx="1164" cy="166" r="2"/>
+      <circle cx="302"  cy="196" r="2.2"/>
+      <circle cx="513"  cy="196" r="2.2"/>
+      <circle cx="724"  cy="196" r="2.2"/>
+      <circle cx="935"  cy="196" r="2.2"/>
+      <circle cx="1146" cy="196" r="2.2"/>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 02: CORE RUNTIME (y=196..312) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="226"
+            font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+            font-size="11" font-weight="700" letter-spacing="1.4" fill="#686873">02</text>
+      <text x="36" y="246"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#09090B">CORE RUNTIME</text>
+      <text x="36" y="264"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="11" font-weight="400" fill="#686873">Deterministic graph</text>
+    </g>
+
+    <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif" text-anchor="middle">
+      <rect x="204" y="196" width="196" height="76" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="302" y="228" font-size="13.5" font-weight="600" fill="#09090B">Static-Liveness Arena</text>
+      <text x="302" y="250" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">-48.7% RAM · 0 malloc</text>
+
+      <rect x="415" y="196" width="196" height="76" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="513" y="228" font-size="13.5" font-weight="600" fill="#09090B">Online FlashAttention</text>
+      <text x="513" y="250" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">O(head_dim) · I8 Ring</text>
+
+      <rect x="626" y="196" width="196" height="76" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="724" y="228" font-size="13.5" font-weight="600" fill="#09090B">Fused Operators</text>
+      <text x="724" y="250" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">RMSNorm+Q8 · SwiGLU</text>
+
+      <rect x="837" y="196" width="196" height="76" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="935" y="228" font-size="13.5" font-weight="600" fill="#09090B">Lossless Speculative</text>
+      <text x="935" y="250" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">N-Gram · LayerSkip · Draft</text>
+
+      <rect x="1048" y="196" width="196" height="76" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="1146" y="228" font-size="13.5" font-weight="600" fill="#09090B">I/O &amp; Threadpool</text>
+      <text x="1146" y="250" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">XIP · mmap · 271ns Latch</text>
+    </g>
+
+    <!-- Model Families Strip inside Tier 02 -->
+    <rect x="204" y="282" width="1040" height="30" rx="6" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+    <text x="220" y="301"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="10.5" font-weight="700" letter-spacing="1.4" fill="#686873">MODEL FAMILIES</text>
+    <line x1="342" y1="290" x2="342" y2="304" stroke="#E4E4E7" stroke-width="1"/>
+    <text x="358" y="301"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11.5" font-weight="500" fill="#52525B">Dense · GQA / MQA · BitNet 1.58b · DeepSeek MLA · Sparse MoE · Mamba &amp; RWKV SSM</text>
+
+    <!-- Connector 02 -> 03 (Signature Vermilion hot-path bus) -->
+    <line x1="724" y1="312" x2="724" y2="342" stroke="#D9380A" stroke-width="1.2"/>
+    <circle cx="724" cy="312" r="3" fill="#D9380A"/>
+    <circle cx="724" cy="342" r="3" fill="#D9380A"/>
+
+    <!-- ================================================================ -->
+    <!-- TIER 03: KERNEL ABI (THE SINGLE VERMILION FOCAL TIER, y=342..424) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="370"
+            font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+            font-size="11" font-weight="700" letter-spacing="1.4" fill="#C83208">03</text>
+      <text x="36" y="390"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#09090B">KERNEL ABI</text>
+      <text x="36" y="408"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="11" font-weight="400" fill="#686873">Frozen dispatch</text>
+    </g>
+
+    <!-- Card fill + exact-geometry curved 3px left vermilion bar flush with rx=8 corners -->
+    <rect x="204" y="342" width="1040" height="82" rx="8" fill="#FFF5F2"/>
+    <path d="M 207.5 344.0 A 7.5 7.5 0 0 0 204.5 350.0 L 204.5 416.0 A 7.5 7.5 0 0 0 207.5 422.0 Z" fill="#D9380A"/>
+    <rect x="204" y="342" width="1040" height="82" rx="8" fill="none" stroke="#E8A894" stroke-width="1"/>
+
+    <text x="228" y="375"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="14" font-weight="700" fill="#C83208">asmie_kops_t</text>
+    <line x1="344" y1="362" x2="344" y2="379" stroke="#D9380A" stroke-opacity="0.38" stroke-width="1"/>
+    <text x="360" y="375"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="12.5" font-weight="600" fill="#09090B">57-Slot Frozen VTable · ≤ 6 Args Cross-ABI · Runtime CPUID / HWCAP / Compile-Time MCU</text>
+    <text x="228" y="402"
+          font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+          font-size="11.5" font-weight="400" fill="#52525B">Unified asm_macros.inc: ELF · Mach-O · PE-COFF  |  SysV AMD64 · Win64 · AAPCS64 · AAPCS32 · RISC-V psABI</text>
+
+    <!-- Connector 03 -> 04 (Signature Vermilion orthogonal distribution bus -> 6 silicon targets) -->
+    <g stroke="#D9380A" stroke-opacity="0.72" stroke-width="1.2" fill="none">
+      <line x1="724"  y1="424" x2="724"  y2="439"/>
+      <line x1="284"  y1="439" x2="1164" y2="439"/>
+      <line x1="284"  y1="439" x2="284"  y2="454"/>
+      <line x1="460"  y1="439" x2="460"  y2="454"/>
+      <line x1="636"  y1="439" x2="636"  y2="454"/>
+      <line x1="812"  y1="439" x2="812"  y2="454"/>
+      <line x1="988"  y1="439" x2="988"  y2="454"/>
+      <line x1="1164" y1="439" x2="1164" y2="454"/>
+    </g>
+    <g fill="#D9380A">
+      <circle cx="724"  cy="424" r="3"/>
+      <circle cx="284"  cy="454" r="2.3"/>
+      <circle cx="460"  cy="454" r="2.3"/>
+      <circle cx="636"  cy="454" r="2.3"/>
+      <circle cx="812"  cy="454" r="2.3"/>
+      <circle cx="988"  cy="454" r="2.3"/>
+      <circle cx="1164" cy="454" r="2.3"/>
+    </g>
+
+    <!-- ================================================================ -->
+    <!-- TIER 04: PURE ASSEMBLY MICROKERNELS (6 Monochrome Cards, y=454..548) -->
+    <!-- ================================================================ -->
+    <g>
+      <text x="36" y="486"
+            font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
+            font-size="11" font-weight="700" letter-spacing="1.4" fill="#686873">04</text>
+      <text x="36" y="506"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#09090B">MICROKERNELS</text>
+      <text x="36" y="524"
+            font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
+            font-size="11" font-weight="400" fill="#686873">6 ISAs · 13 tiers</text>
+    </g>
+
+    <g font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif" text-anchor="middle">
+      <rect x="204" y="454" width="160" height="94" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="284" y="486" font-size="14" font-weight="700" fill="#09090B">x86_64</text>
+      <text x="284" y="508" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">AVX-512 · AVX2</text>
+      <text x="284" y="526" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">SSE2 · Win64</text>
+
+      <rect x="380" y="454" width="160" height="94" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="460" y="486" font-size="14" font-weight="700" fill="#09090B">AArch64</text>
+      <text x="460" y="508" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">SVE2 · I8MM</text>
+      <text x="460" y="526" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">DotProd · NEON</text>
+
+      <rect x="556" y="454" width="160" height="94" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="636" y="486" font-size="13.5" font-weight="700" fill="#09090B">ARM Cortex-M / v7</text>
+      <text x="636" y="508" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">M4/M4F DSP · M0+</text>
+      <text x="636" y="526" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">ARMv7-A NEON</text>
+
+      <rect x="732" y="454" width="160" height="94" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="812" y="486" font-size="14" font-weight="700" fill="#09090B">RISC-V</text>
+      <text x="812" y="508" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">RV64GC</text>
+      <text x="812" y="526" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">RVV 1.0 VLA</text>
+
+      <rect x="908" y="454" width="160" height="94" rx="8" fill="#FFFFFF" stroke="#E4E4E7" stroke-width="1"/>
+      <text x="988" y="486" font-size="14" font-weight="700" fill="#09090B">WebAssembly</text>
+      <text x="988" y="508" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">SIMD128 (.wat)</text>
+      <text x="988" y="526" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">i8x16.swizzle</text>
+
+      <rect x="1084" y="454" width="160" height="94" rx="8" fill="#F4F4F6" stroke="#D1D1D6" stroke-width="1"/>
+      <text x="1164" y="486" font-size="14" font-weight="700" fill="#09090B">ISO C99 Oracle</text>
+      <text x="1164" y="508" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#52525B">Freestanding</text>
+      <text x="1164" y="526" font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace" font-size="10.5" fill="#686873">Universal C99</text>
+    </g>
+  </g>
+
+  <!-- Crisp continuous outer card border drawn LAST above all clipped fills -->
+  <rect x="0.5" y="0.5" width="1279" height="579" rx="14" fill="none" stroke="#E4E4E7" stroke-width="1.2"/>
+</svg>

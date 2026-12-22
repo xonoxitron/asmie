@@ -14,9 +14,9 @@
  *   - asmie_arm_mcu_spin_barrier_wait_m0 : 2-byte single-core NOP
  * ============================================================================ */
 
-#if defined(__arm__) && !defined(__ARM_FEATURE_DSP)
-
 #include "../common/asm_macros.inc"
+
+#if defined(__arm__) && !defined(__ARM_FEATURE_DSP)
 
 ASMIE_FILE_HEADER
 
@@ -475,6 +475,6 @@ ASMIE_FUNC_BEGIN asmie_arm_mcu_spin_barrier_wait_m0
     bx      lr
 ASMIE_FUNC_END asmie_arm_mcu_spin_barrier_wait_m0
 
-ASMIE_FILE_FOOTER
-
 #endif /* __arm__ && !__ARM_FEATURE_DSP */
+
+ASMIE_FILE_FOOTER

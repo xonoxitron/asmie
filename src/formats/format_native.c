@@ -156,10 +156,36 @@ static void unpack_vocab_header(const uint8_t buf[32], asmie_file_vocab_header_t
 static asmie_status_t verify_native_crc32(const asmie_io_t *io,
                                           uint64_t total_file_size,
                                           uint32_t expected_crc) {
+#if ASMIE_ARCH_ARM_CORTEX_M
+    size_t rem = (size_t)total_file_size - 64U;
+    uint32_t crc = 0U;
+    if (io->map_ptr != NULL) {
+        const void *p = io->map_ptr(io->ctx, 64U, rem);
+        if (p != NULL) {
+            crc = fmt_crc32_compute((const uint8_t *)p, rem);
+            return (crc == expected_crc) ? ASMIE_OK : ASMIE_ERR_CORRUPT;
+        }
+    }
+    {
+        uint8_t chunk[64];
+        size_t off = 64U;
+        while (rem > 0U) {
+            size_t step = (rem > sizeof(chunk)) ? sizeof(chunk) : rem;
+            asmie_status_t st = fmt_io_read_exact(io, (uint64_t)off, chunk, step);
+            if (st != ASMIE_OK) {
+                return st;
+            }
+            crc = fmt_crc32_update(crc, chunk, step);
+            off += step;
+            rem -= step;
+        }
+    }
+    return (crc == expected_crc) ? ASMIE_OK : ASMIE_ERR_CORRUPT;
+#else
     uint64_t rem = total_file_size - 64U;
     uint32_t crc = 0U;
 
-    if (io->map_ptr != NULL) {
+    if (io->map_ptr != NULL && rem <= (uint64_t)SIZE_MAX) {
         const void *p = io->map_ptr(io->ctx, 64U, (size_t)rem);
         if (p != NULL) {
             crc = fmt_crc32_compute((const uint8_t *)p, (size_t)rem);
@@ -181,6 +207,7 @@ static asmie_status_t verify_native_crc32(const asmie_io_t *io,
         }
     }
     return (crc == expected_crc) ? ASMIE_OK : ASMIE_ERR_CORRUPT;
+#endif
 }
 
 /* ============================================================================
@@ -197,7 +224,9 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
     int can_xip;
     int stream_mode;
     int copy_payloads;
+#if !ASMIE_FREESTANDING
     size_t needed_arena;
+#endif
     uint32_t i;
 
     if (!model_out || !io) {
@@ -226,16 +255,21 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
     if (hdr.version != ASMIE_NATIVE_VERSION || hdr.header_size < 64U || hdr.hparams_size < 128U) {
         return ASMIE_ERR_UNSUPPORTED;
     }
-    if (hdr.tensor_align > 1U && !asmie_is_pow2((size_t)hdr.tensor_align)) {
-        return ASMIE_ERR_FORMAT;
+    if (hdr.tensor_align == 0U || !asmie_is_pow2((size_t)hdr.tensor_align)) {
+        return ASMIE_ERR_ALIGN;
     }
     if (hdr.total_file_size < 192U || hdr.total_file_size > io->size) {
         return ASMIE_ERR_BOUNDS;
     }
-    if ((uint64_t)hdr.hparams_offset + 128U > hdr.total_file_size) {
+#if ASMIE_ARCH_ARM_CORTEX_M
+    if (hdr.total_file_size > (uint64_t)UINT32_MAX) {
         return ASMIE_ERR_BOUNDS;
     }
-    if ((uint64_t)hdr.n_tensors > UINT32_C(1000000) ||
+#endif
+    if (hdr.hparams_offset > hdr.total_file_size - 128U) {
+        return ASMIE_ERR_BOUNDS;
+    }
+    if (hdr.n_tensors == 0U || hdr.n_tensors > FMT_MAX_TENSORS ||
         (uint64_t)hdr.tensor_table_offset + (uint64_t)hdr.n_tensors * 64U > hdr.total_file_size) {
         return ASMIE_ERR_BOUNDS;
     }
@@ -265,7 +299,13 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
     }
     unpack_file_hparams(hp_raw, &model_out->cfg);
 
-    if (model_out->cfg.n_layers > 1024U || model_out->cfg.n_experts > 2048U) {
+    if (model_out->cfg.n_layers == 0U || model_out->cfg.n_layers > FMT_MAX_LAYERS
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        || model_out->cfg.n_experts > FMT_MAX_EXPERTS ||
+        model_out->cfg.hidden_size > FMT_MAX_HIDDEN_SIZE ||
+        model_out->cfg.vocab_size > FMT_MAX_VOCAB_SIZE
+#endif
+    ) {
         return ASMIE_ERR_FORMAT;
     }
 
@@ -277,36 +317,6 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
     copy_payloads = (!can_xip && !stream_mode) ? 1 : 0;
 #endif
 
-    /* Compute exact metadata arena footprint */
-    needed_arena = 0U;
-    if (model_out->cfg.n_layers > 0U) {
-        needed_arena += asmie_align_up((size_t)model_out->cfg.n_layers * sizeof(asmie_layer_weights_t), 16U) + 16U;
-        if (model_out->cfg.n_experts > 0U) {
-            needed_arena += (size_t)model_out->cfg.n_layers *
-                            (asmie_align_up((size_t)model_out->cfg.n_experts * sizeof(asmie_moe_expert_t), 16U) + 16U);
-        }
-    }
-    if (!can_xip && hdr.vocab_offset != 0U && hdr.vocab_size >= 32U) {
-        needed_arena += asmie_align_up((size_t)hdr.vocab_size, 16U) + 16U;
-    }
-    if (copy_payloads) {
-        uint64_t payload_sum = 0U;
-        for (i = 0U; i < hdr.n_tensors; ++i) {
-            uint8_t d_raw[64];
-            asmie_file_tensor_desc_t td;
-            st = fmt_io_read_exact(io, (uint64_t)hdr.tensor_table_offset + (uint64_t)i * 64U, d_raw, 64U);
-            if (st != ASMIE_OK) {
-                return st;
-            }
-            unpack_tensor_desc(d_raw, &td);
-            payload_sum += fmt_align_up_u64(td.data_size, 64U) + 64U;
-        }
-        needed_arena += (size_t)payload_sum;
-    }
-    if (needed_arena == 0U) {
-        needed_arena = 64U;
-    }
-
     /* Bind static meta_buf (zero-malloc MCU) or allocate single hosted meta_arena */
     if (opts && opts->meta_buf != NULL) {
         fmt_arena_init(&model_out->meta_arena, opts->meta_buf, opts->meta_buf_bytes, 0U);
@@ -315,12 +325,76 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
 #if ASMIE_FREESTANDING
         return ASMIE_ERR_INVALID_ARG;
 #else
-        void *mem = malloc(needed_arena);
-        if (!mem) {
-            return ASMIE_ERR_OOM;
+        /* Compute exact metadata arena footprint with overflow protection */
+        needed_arena = 0U;
+        if (model_out->cfg.n_layers > 0U) {
+            size_t lbytes = 0U;
+            if (!fmt_size_mul_checked((size_t)model_out->cfg.n_layers, sizeof(asmie_layer_weights_t), &lbytes) ||
+                lbytes > SIZE_MAX - 32U) {
+                return ASMIE_ERR_OVERFLOW;
+            }
+            needed_arena = asmie_align_up(lbytes, 16U) + 16U;
+            if (model_out->cfg.n_experts > 0U) {
+                size_t ebytes = 0U, etot = 0U;
+                if (!fmt_size_mul_checked((size_t)model_out->cfg.n_experts, sizeof(asmie_moe_expert_t), &ebytes) ||
+                    ebytes > SIZE_MAX - 32U) {
+                    return ASMIE_ERR_OVERFLOW;
+                }
+                ebytes = asmie_align_up(ebytes, 16U) + 16U;
+                if (!fmt_size_mul_checked((size_t)model_out->cfg.n_layers, ebytes, &etot) ||
+                    !fmt_size_add_checked(needed_arena, etot, &needed_arena)) {
+                    return ASMIE_ERR_OVERFLOW;
+                }
+            }
         }
-        fmt_arena_init(&model_out->meta_arena, mem, needed_arena, ASMIE_ARENA_FLAG_OWNS_MEMORY);
-        model_out->owns_meta = 1U;
+        if (!can_xip && hdr.vocab_offset != 0U && hdr.vocab_size >= 32U) {
+            size_t vsz = 0U;
+            if (!fmt_u64_to_size((uint64_t)hdr.vocab_size, &vsz) || vsz > SIZE_MAX - 32U ||
+                !fmt_size_add_checked(needed_arena, asmie_align_up(vsz, 16U) + 16U, &needed_arena)) {
+                return ASMIE_ERR_OVERFLOW;
+            }
+        }
+        if (copy_payloads) {
+            uint64_t payload_sum = 0U;
+            for (i = 0U; i < hdr.n_tensors; ++i) {
+                uint8_t d_raw[64];
+                asmie_file_tensor_desc_t td;
+                uint64_t aligned_sz = 0U;
+                st = fmt_io_read_exact(io, (uint64_t)hdr.tensor_table_offset + (uint64_t)i * 64U, d_raw, 64U);
+                if (st != ASMIE_OK) {
+                    return st;
+                }
+                unpack_tensor_desc(d_raw, &td);
+                if (td.data_size > hdr.total_file_size ||
+                    td.data_offset > hdr.total_file_size - td.data_size) {
+                    return ASMIE_ERR_BOUNDS;
+                }
+                if (!fmt_align_up_u64_checked(td.data_size, 64U, &aligned_sz) ||
+                    !fmt_u64_add_checked(aligned_sz, 64U, &aligned_sz) ||
+                    !fmt_u64_add_checked(payload_sum, aligned_sz, &payload_sum) ||
+                    payload_sum > hdr.total_file_size + (uint64_t)hdr.n_tensors * 128U) {
+                    return ASMIE_ERR_OVERFLOW;
+                }
+            }
+            {
+                size_t ps_sz = 0U;
+                if (!fmt_u64_to_size(payload_sum, &ps_sz) ||
+                    !fmt_size_add_checked(needed_arena, ps_sz, &needed_arena)) {
+                    return ASMIE_ERR_OVERFLOW;
+                }
+            }
+        }
+        if (needed_arena == 0U) {
+            needed_arena = 64U;
+        }
+        {
+            void *mem = malloc(needed_arena);
+            if (!mem) {
+                return ASMIE_ERR_OOM;
+            }
+            fmt_arena_init(&model_out->meta_arena, mem, needed_arena, ASMIE_ARENA_FLAG_OWNS_MEMORY);
+            model_out->owns_meta = 1U;
+        }
 #endif
     }
 
@@ -378,6 +452,11 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
             goto fail;
         }
         unpack_vocab_header(vbase, &vhdr);
+        if (vhdr.tok_type > (uint32_t)ASMIE_TOK_RAW_BYTE ||
+            vhdr.vocab_size > FMT_MAX_VOCAB_SIZE) {
+            st = ASMIE_ERR_CORRUPT;
+            goto fail;
+        }
         v_min_bytes = 32U + (uint64_t)vhdr.vocab_size * 10U + (uint64_t)vhdr.string_blob_bytes;
         if (v_min_bytes > (uint64_t)hdr.vocab_size) {
             st = ASMIE_ERR_CORRUPT;
@@ -397,10 +476,28 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
         model_out->tokenizer.string_blob       = (const char *)(vbase + 32U + (size_t)vhdr.vocab_size * 10U);
         model_out->tokenizer.string_blob_bytes = vhdr.string_blob_bytes;
         model_out->tokenizer.n_merges          = vhdr.n_merges;
+        {
+            /* Verify every token slice stays strictly within string_blob */
+            uint32_t vi;
+            for (vi = 0U; vi < vhdr.vocab_size; ++vi) {
+                uint32_t off_v = model_out->tokenizer.token_offsets[vi];
+                uint32_t len_v = (uint32_t)model_out->tokenizer.token_lens[vi];
+                if (len_v > vhdr.string_blob_bytes ||
+                    off_v > vhdr.string_blob_bytes - len_v) {
+                    st = ASMIE_ERR_CORRUPT;
+                    goto fail;
+                }
+            }
+        }
         if (vhdr.n_merges > 0U && v_min_bytes < (uint64_t)hdr.vocab_size) {
+            if (vbase[hdr.vocab_size - 1U] != 0U) {
+                st = ASMIE_ERR_CORRUPT;
+                goto fail;
+            }
             model_out->tokenizer.merges_blob = (const char *)(vbase + (size_t)v_min_bytes);
         } else {
             model_out->tokenizer.merges_blob = NULL;
+            model_out->tokenizer.n_merges = 0U;
         }
     }
 
@@ -409,6 +506,7 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
         uint8_t d_raw[64];
         asmie_file_tensor_desc_t td;
         asmie_tensor_t tensor;
+        uint64_t expected_bytes = 0U;
         uint32_t tflags;
         void *ptr = NULL;
 
@@ -422,6 +520,27 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
             st = ASMIE_ERR_FORMAT;
             goto fail;
         }
+        if (!fmt_tensor_nbytes_checked((asmie_dtype_t)td.dtype, td.n_dims, td.ne, &expected_bytes) ||
+            td.data_size < expected_bytes) {
+            st = ASMIE_ERR_CORRUPT;
+            goto fail;
+        }
+#if ASMIE_ARCH_ARM_CORTEX_M
+        {
+            uint32_t total32 = (uint32_t)hdr.total_file_size;
+            uint32_t off32 = (uint32_t)td.data_offset;
+            uint32_t sz32 = (uint32_t)td.data_size;
+            if ((td.data_offset >> 32) != 0U || (td.data_size >> 32) != 0U ||
+                sz32 > total32 || off32 > total32 - sz32) {
+                st = ASMIE_ERR_BOUNDS;
+                goto fail;
+            }
+            if (hdr.tensor_align > 1U && (off32 & (hdr.tensor_align - 1U)) != 0U) {
+                st = ASMIE_ERR_ALIGN;
+                goto fail;
+            }
+        }
+#else
         if (td.data_size > hdr.total_file_size ||
             td.data_offset > hdr.total_file_size - td.data_size) {
             st = ASMIE_ERR_BOUNDS;
@@ -431,10 +550,17 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
             st = ASMIE_ERR_ALIGN;
             goto fail;
         }
+#endif
 
         tflags = td.flags;
         if (can_xip && !stream_mode) {
-            const void *p = fmt_io_map_or_null(io, td.data_offset, (size_t)td.data_size);
+            size_t map_sz = 0U;
+            const void *p;
+            if (!fmt_u64_to_size(td.data_size, &map_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto fail;
+            }
+            p = fmt_io_map_or_null(io, td.data_offset, map_sz);
             if (!p) {
                 st = ASMIE_ERR_IO;
                 goto fail;
@@ -444,12 +570,17 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
                 tflags |= ASMIE_TENSOR_FLAG_XIP;
             }
         } else if (copy_payloads) {
-            ptr = fmt_arena_alloc(&model_out->meta_arena, (size_t)td.data_size, 64U);
+            size_t cp_sz = 0U;
+            if (!fmt_u64_to_size(td.data_size, &cp_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto fail;
+            }
+            ptr = fmt_arena_alloc(&model_out->meta_arena, cp_sz, 64U);
             if (!ptr) {
                 st = ASMIE_ERR_OOM;
                 goto fail;
             }
-            st = fmt_io_read_exact(io, td.data_offset, ptr, (size_t)td.data_size);
+            st = fmt_io_read_exact(io, td.data_offset, ptr, cp_sz);
             if (st != ASMIE_OK) {
                 goto fail;
             }
@@ -474,6 +605,10 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
         model_out->cfg.flags |= ASMIE_MODEL_FLAG_STREAM_LAYERS;
     }
     fmt_finalize_model_config(model_out);
+    st = fmt_validate_model_config(model_out);
+    if (st != ASMIE_OK) {
+        goto fail;
+    }
     return ASMIE_OK;
 
 fail:
@@ -519,9 +654,17 @@ static asmie_status_t export_list_push(export_list_t *list,
     if (!asmie_tensor_is_valid(t)) {
         return ASMIE_OK;
     }
+    if (list->count >= FMT_MAX_TENSORS) {
+        return ASMIE_ERR_OVERFLOW;
+    }
     if (list->count == list->cap) {
         uint32_t ncap = (list->cap == 0U) ? 64U : (list->cap * 2U);
-        export_item_t *ni = (export_item_t *)realloc(list->items, (size_t)ncap * sizeof(export_item_t));
+        size_t alloc_b = 0U;
+        export_item_t *ni;
+        if (ncap < list->cap || !fmt_size_mul_checked((size_t)ncap, sizeof(export_item_t), &alloc_b)) {
+            return ASMIE_ERR_OVERFLOW;
+        }
+        ni = (export_item_t *)realloc(list->items, alloc_b);
         if (!ni) {
             return ASMIE_ERR_OOM;
         }
@@ -741,24 +884,43 @@ asmie_status_t asmie_native_export_file(const asmie_model_t *model,
         model->tokenizer.token_offsets != NULL &&
         model->tokenizer.token_lens != NULL &&
         model->tokenizer.string_blob != NULL) {
+        uint64_t vsz64 = 0U;
         has_vocab = 1U;
         hdr.flags |= ASMIE_FILE_FLAG_HAS_VOCAB;
         hdr.vocab_offset = cursor;
         if (model->tokenizer.n_merges > 0U && model->tokenizer.merges_blob != NULL) {
-            merges_bytes = (uint32_t)(fmt_strlen(model->tokenizer.merges_blob) + 1U);
+            size_t mlen = fmt_strlen(model->tokenizer.merges_blob);
+            if (mlen >= (size_t)UINT32_MAX) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto cleanup;
+            }
+            merges_bytes = (uint32_t)(mlen + 1U);
         }
-        hdr.vocab_size = 32U + model->tokenizer.vocab_size * 10U +
-                         model->tokenizer.string_blob_bytes + merges_bytes;
-        cursor += (uint64_t)hdr.vocab_size;
+        vsz64 = 32U + (uint64_t)model->tokenizer.vocab_size * 10U +
+                (uint64_t)model->tokenizer.string_blob_bytes + (uint64_t)merges_bytes;
+        if (vsz64 > (uint64_t)UINT32_MAX || !fmt_u64_add_checked(cursor, vsz64, &cursor)) {
+            st = ASMIE_ERR_OVERFLOW;
+            goto cleanup;
+        }
+        hdr.vocab_size = (uint32_t)vsz64;
     }
 
-    cursor = fmt_align_up_u64(cursor, (uint64_t)tensor_align);
+    if (!fmt_align_up_u64_checked(cursor, (uint64_t)tensor_align, &cursor)) {
+        st = ASMIE_ERR_OVERFLOW;
+        goto cleanup;
+    }
     hdr.data_offset = cursor;
 
     for (i = 0U; i < list.count; ++i) {
-        cursor = fmt_align_up_u64(cursor, (uint64_t)tensor_align);
+        if (!fmt_align_up_u64_checked(cursor, (uint64_t)tensor_align, &cursor)) {
+            st = ASMIE_ERR_OVERFLOW;
+            goto cleanup;
+        }
         list.items[i].data_offset = cursor;
-        cursor += list.items[i].data_size;
+        if (!fmt_u64_add_checked(cursor, list.items[i].data_size, &cursor)) {
+            st = ASMIE_ERR_OVERFLOW;
+            goto cleanup;
+        }
         if (list.items[i].tensor->dtype == ASMIE_DTYPE_TQ1_58_TILE) {
             hdr.flags |= ASMIE_FILE_FLAG_LUT_PACKED;
         }
@@ -859,8 +1021,13 @@ asmie_status_t asmie_native_export_file(const asmie_model_t *model,
         cursor += pad;
 
         if (t->data != NULL) {
+            size_t w_sz = 0U;
+            if (!fmt_u64_to_size(list.items[i].data_size, &w_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto cleanup;
+            }
             if ((st = write_and_crc(fp, (const uint8_t *)t->data,
-                                    (size_t)list.items[i].data_size, &crc)) != ASMIE_OK) {
+                                    w_sz, &crc)) != ASMIE_OK) {
                 goto cleanup;
             }
         } else {

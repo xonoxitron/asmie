@@ -7,6 +7,8 @@
 
 #include "asmie/asmie.h"
 
+#include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,11 +78,12 @@ static void print_usage(const char *prog) {
         "\n"
         "Hardware, KV Cache & Speculative Options:\n"
         "  -t, --threads <N>             Worker thread count; 0 = auto (default: 0)\n"
-        "  --isa <tier>                  Force ISA: auto|portable|sse2|avx2|avx512|neon\n"
+        "  --isa <tier>                  Force ISA: auto|portable|sse2|avx2|avx512|neon|i8mm|sve2|armv7|rvv|wasm\n"
         "  --kv-dtype <dtype>            KV cache dtype: f32|f16|i8|q8_0|q4_0 (default: f32)\n"
         "  --sink-len <N>                StreamingLLM pinned attention-sink tokens (default: 0)\n"
         "  --ring-cap <N>                Total KV cache sequence capacity (default: model max)\n"
-        "  --speculative <mode>          Speculative decoding: off|ngram|layerskip (default: off)\n"
+        "  --speculative <mode>          Speculative decoding: off|ngram|layerskip|draft (default: off)\n"
+        "  --draft-model <path>          External draft model path (for --speculative draft)\n"
         "  --draft-k <N>                 Speculative draft tokens per step (default: 4)\n"
         "  --draft-layer <N>             LayerSkip early-exit layer index (default: auto)\n"
         "  --no-fused                    Disable fused RMSNorm+Q8_0 & Gate+Up SwiGLU paths\n"
@@ -121,7 +124,98 @@ static int parse_isa_flag(const char *s, uint64_t *mask_out) {
                     ASMIE_ISA_ARM64_FP16 | ASMIE_ISA_ARM64_DOTPROD;
         return 1;
     }
+    if (strcmp(s, "i8mm") == 0) {
+        *mask_out = ASMIE_ISA_PORTABLE | ASMIE_ISA_ARM64_NEON |
+                    ASMIE_ISA_ARM64_FP16 | ASMIE_ISA_ARM64_DOTPROD |
+                    ASMIE_ISA_ARM64_I8MM;
+        return 1;
+    }
+    if (strcmp(s, "sve2") == 0) {
+        *mask_out = ASMIE_ISA_PORTABLE | ASMIE_ISA_ARM64_NEON |
+                    ASMIE_ISA_ARM64_FP16 | ASMIE_ISA_ARM64_DOTPROD |
+                    ASMIE_ISA_ARM64_I8MM | ASMIE_ISA_ARM64_SVE |
+                    ASMIE_ISA_ARM64_SVE2;
+        return 1;
+    }
+    if (strcmp(s, "armv7") == 0) {
+        *mask_out = ASMIE_ISA_PORTABLE | ASMIE_ISA_ARM_DSP |
+                    ASMIE_ISA_ARM_VFP_F32 | ASMIE_ISA_ARM_NEON32;
+        return 1;
+    }
+    if (strcmp(s, "rvv") == 0) {
+        *mask_out = ASMIE_ISA_PORTABLE | ASMIE_ISA_RV_GC | ASMIE_ISA_RV_RVV_1_0;
+        return 1;
+    }
+    if (strcmp(s, "wasm") == 0) {
+        *mask_out = ASMIE_ISA_PORTABLE | ASMIE_ISA_WASM_SIMD128;
+        return 1;
+    }
     return 0;
+}
+
+static int parse_u32_arg(const char *opt, const char *s, uint32_t *out) {
+    if (!s || s[0] == '\0' || s[0] == '-' || s[0] == '+') {
+        fprintf(stderr, "Error: invalid unsigned integer for %s: '%s'\n", opt, s ? s : "");
+        return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0' || v > (unsigned long long)UINT32_MAX) {
+        fprintf(stderr, "Error: invalid unsigned integer for %s: '%s'\n", opt, s);
+        return 0;
+    }
+    *out = (uint32_t)v;
+    return 1;
+}
+
+static int parse_u64_arg(const char *opt, const char *s, uint64_t *out) {
+    if (!s || s[0] == '\0' || s[0] == '-' || s[0] == '+') {
+        fprintf(stderr, "Error: invalid 64-bit unsigned integer for %s: '%s'\n", opt, s ? s : "");
+        return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    unsigned long long v = strtoull(s, &end, 10);
+    if (errno == ERANGE || !end || *end != '\0') {
+        fprintf(stderr, "Error: invalid 64-bit unsigned integer for %s: '%s'\n", opt, s);
+        return 0;
+    }
+    *out = (uint64_t)v;
+    return 1;
+}
+
+static int parse_f32_arg(const char *opt, const char *s,
+                         double min_v, int min_inclusive,
+                         double max_v, int max_inclusive,
+                         float *out) {
+    if (!s || s[0] == '\0') {
+        fprintf(stderr, "Error: invalid number for %s: ''\n", opt);
+        return 0;
+    }
+    errno = 0;
+    char *end = NULL;
+    double v = strtod(s, &end);
+    if (errno == ERANGE || !end || *end != '\0' || !isfinite(v)) {
+        fprintf(stderr, "Error: invalid finite float for %s: '%s'\n", opt, s);
+        return 0;
+    }
+    if ((min_inclusive ? (v < min_v) : (v <= min_v)) ||
+        (max_inclusive ? (v > max_v) : (v >= max_v))) {
+        fprintf(stderr, "Error: value out of range for %s: '%s'\n", opt, s);
+        return 0;
+    }
+    *out = (float)v;
+    return 1;
+}
+
+static int require_next_arg(int argc, char **argv, int *i, const char *opt, const char **val_out) {
+    if (*i + 1 >= argc) {
+        fprintf(stderr, "Error: option '%s' requires a value\n", opt);
+        return 0;
+    }
+    *val_out = argv[++(*i)];
+    return 1;
 }
 
 static int parse_kv_dtype(const char *s, asmie_dtype_t *dt_out) {
@@ -144,6 +238,10 @@ static int parse_spec_mode(const char *s, asmie_spec_mode_t *mode_out) {
     }
     if (strcmp(s, "layerskip") == 0) {
         *mode_out = ASMIE_SPEC_LAYERSKIP;
+        return 1;
+    }
+    if (strcmp(s, "draft") == 0 || strcmp(s, "draft-model") == 0) {
+        *mode_out = ASMIE_SPEC_DRAFT_MODEL;
         return 1;
     }
     return 0;
@@ -230,10 +328,11 @@ static int cli_on_token(int32_t token_id, const char *piece,
 }
 
 int main(int argc, char **argv) {
-    const char *model_path   = NULL;
-    const char *export_path  = NULL;
-    const char *prompt       = "";
-    int         info_only    = 0;
+    const char *model_path       = NULL;
+    const char *draft_model_path = NULL;
+    const char *export_path      = NULL;
+    const char *prompt           = "";
+    int         info_only        = 0;
 
     asmie_load_options_t lopts = asmie_load_default_options();
     asmie_ctx_params_t   cparams = asmie_ctx_default_params();
@@ -245,6 +344,7 @@ int main(int argc, char **argv) {
     int i;
     for (i = 1; i < argc; i++) {
         const char *arg = argv[i];
+        const char *val = NULL;
         if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -259,60 +359,95 @@ int main(int argc, char **argv) {
             lopts.stream_layers = 1U;
         } else if (strcmp(arg, "--no-fused") == 0) {
             cparams.enable_fused_ops = 0U;
-        } else if ((strcmp(arg, "-m") == 0 || strcmp(arg, "--model") == 0) && i + 1 < argc) {
-            model_path = argv[++i];
-        } else if (strcmp(arg, "--config") == 0 && i + 1 < argc) {
-            lopts.config_json_path = argv[++i];
-        } else if (strcmp(arg, "--tokenizer") == 0 && i + 1 < argc) {
-            lopts.tokenizer_path = argv[++i];
-        } else if (strcmp(arg, "--export-asmie") == 0 && i + 1 < argc) {
-            export_path = argv[++i];
-        } else if ((strcmp(arg, "-p") == 0 || strcmp(arg, "--prompt") == 0) && i + 1 < argc) {
-            prompt = argv[++i];
-        } else if ((strcmp(arg, "-n") == 0 || strcmp(arg, "--max-tokens") == 0) && i + 1 < argc) {
-            gparams.max_new_tokens = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(arg, "--temp") == 0 && i + 1 < argc) {
-            gparams.sampler.temperature = (float)strtod(argv[++i], NULL);
-        } else if (strcmp(arg, "--top-k") == 0 && i + 1 < argc) {
-            gparams.sampler.top_k = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(arg, "--top-p") == 0 && i + 1 < argc) {
-            gparams.sampler.top_p = (float)strtod(argv[++i], NULL);
-        } else if (strcmp(arg, "--min-p") == 0 && i + 1 < argc) {
-            gparams.sampler.min_p = (float)strtod(argv[++i], NULL);
-        } else if (strcmp(arg, "--repeat-penalty") == 0 && i + 1 < argc) {
-            gparams.sampler.repeat_penalty = (float)strtod(argv[++i], NULL);
-        } else if (strcmp(arg, "--seed") == 0 && i + 1 < argc) {
-            gparams.sampler.seed = (uint64_t)strtoull(argv[++i], NULL, 10);
-        } else if ((strcmp(arg, "-t") == 0 || strcmp(arg, "--threads") == 0) && i + 1 < argc) {
-            cparams.n_threads = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(arg, "--isa") == 0 && i + 1 < argc) {
-            if (!parse_isa_flag(argv[++i], &cparams.isa_force_mask)) {
-                fprintf(stderr, "Error: unknown --isa '%s'\n", argv[i]);
+        } else if (strcmp(arg, "-m") == 0 || strcmp(arg, "--model") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            model_path = val;
+        } else if (strcmp(arg, "--draft-model") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            draft_model_path = val;
+        } else if (strcmp(arg, "--config") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            lopts.config_json_path = val;
+        } else if (strcmp(arg, "--tokenizer") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            lopts.tokenizer_path = val;
+        } else if (strcmp(arg, "--export-asmie") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            export_path = val;
+        } else if (strcmp(arg, "-p") == 0 || strcmp(arg, "--prompt") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            prompt = val;
+        } else if (strcmp(arg, "-n") == 0 || strcmp(arg, "--max-tokens") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &gparams.max_new_tokens)) return 1;
+        } else if (strcmp(arg, "--temp") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 1e6, 1, &gparams.sampler.temperature)) return 1;
+        } else if (strcmp(arg, "--top-k") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &gparams.sampler.top_k)) return 1;
+        } else if (strcmp(arg, "--top-p") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 0, 1.0, 1, &gparams.sampler.top_p)) return 1;
+        } else if (strcmp(arg, "--min-p") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 1.0, 1, &gparams.sampler.min_p)) return 1;
+        } else if (strcmp(arg, "--repeat-penalty") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 0, 1e4, 1, &gparams.sampler.repeat_penalty)) return 1;
+        } else if (strcmp(arg, "--seed") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u64_arg(arg, val, &gparams.sampler.seed)) return 1;
+        } else if (strcmp(arg, "-t") == 0 || strcmp(arg, "--threads") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &cparams.n_threads)) return 1;
+        } else if (strcmp(arg, "--isa") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            if (!parse_isa_flag(val, &cparams.isa_force_mask)) {
+                fprintf(stderr, "Error: unknown --isa '%s'\n", val);
                 return 1;
             }
-        } else if (strcmp(arg, "--kv-dtype") == 0 && i + 1 < argc) {
-            if (!parse_kv_dtype(argv[++i], &cparams.kv_dtype)) {
-                fprintf(stderr, "Error: unknown --kv-dtype '%s'\n", argv[i]);
+        } else if (strcmp(arg, "--kv-dtype") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            if (!parse_kv_dtype(val, &cparams.kv_dtype)) {
+                fprintf(stderr, "Error: unknown --kv-dtype '%s'\n", val);
                 return 1;
             }
-        } else if (strcmp(arg, "--sink-len") == 0 && i + 1 < argc) {
-            cparams.kv_sink_len = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if ((strcmp(arg, "--ring-cap") == 0 || strcmp(arg, "--max-seq") == 0) && i + 1 < argc) {
-            cparams.max_seq_len = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(arg, "--speculative") == 0 && i + 1 < argc) {
-            if (!parse_spec_mode(argv[++i], &cparams.spec.mode)) {
-                fprintf(stderr, "Error: unknown --speculative '%s'\n", argv[i]);
+        } else if (strcmp(arg, "--sink-len") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &cparams.kv_sink_len)) return 1;
+        } else if (strcmp(arg, "--ring-cap") == 0 || strcmp(arg, "--max-seq") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &cparams.max_seq_len)) return 1;
+        } else if (strcmp(arg, "--speculative") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 1;
+            if (!parse_spec_mode(val, &cparams.spec.mode)) {
+                fprintf(stderr, "Error: unknown --speculative '%s'\n", val);
                 return 1;
             }
-        } else if (strcmp(arg, "--draft-k") == 0 && i + 1 < argc) {
-            cparams.spec.draft_k = (uint32_t)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(arg, "--draft-layer") == 0 && i + 1 < argc) {
-            cparams.spec.draft_exit_layer = (uint32_t)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(arg, "--draft-k") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &cparams.spec.draft_k)) return 1;
+        } else if (strcmp(arg, "--draft-layer") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &cparams.spec.draft_exit_layer)) return 1;
         } else {
-            fprintf(stderr, "Error: unrecognized or incomplete option '%s'\n", arg);
+            fprintf(stderr, "Error: unrecognized option '%s'\n", arg);
             print_usage(argv[0]);
             return 1;
         }
+    }
+
+    if (cparams.kv_sink_len > 0U && cparams.max_seq_len > 0U &&
+        cparams.kv_sink_len >= cparams.max_seq_len) {
+        fprintf(stderr, "Error: --sink-len (%u) must be strictly less than --ring-cap (%u)\n",
+                cparams.kv_sink_len, cparams.max_seq_len);
+        return 1;
+    }
+
+    if (cparams.spec.mode == ASMIE_SPEC_DRAFT_MODEL && !draft_model_path) {
+        fprintf(stderr, "Error: --speculative draft requires --draft-model <path>\n");
+        return 1;
     }
 
     if (info_only && !model_path) {
@@ -326,7 +461,10 @@ int main(int argc, char **argv) {
     }
 
     asmie_model_t model;
+    asmie_model_t draft_model;
+    int           has_draft_model = 0;
     memset(&model, 0, sizeof(model));
+    memset(&draft_model, 0, sizeof(draft_model));
     asmie_status_t st = asmie_model_load_file(&model, model_path, &lopts);
     if (st != ASMIE_OK) {
         fprintf(stderr, "Error: failed to load '%s': %s (%d)\n",
@@ -334,9 +472,25 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (draft_model_path) {
+        st = asmie_model_load_file(&draft_model, draft_model_path, &lopts);
+        if (st != ASMIE_OK) {
+            fprintf(stderr, "Error: failed to load draft model '%s': %s (%d)\n",
+                    draft_model_path, asmie_status_str(st), (int)st);
+            asmie_model_free(&model);
+            return 1;
+        }
+        has_draft_model = 1;
+        cparams.spec.draft_model = &draft_model;
+        if (cparams.spec.mode == ASMIE_SPEC_NONE) {
+            cparams.spec.mode = ASMIE_SPEC_DRAFT_MODEL;
+        }
+    }
+
     if (info_only) {
         print_cpu_info(cparams.isa_force_mask);
         print_model_info(&model, &cparams);
+        if (has_draft_model) asmie_model_free(&draft_model);
         asmie_model_free(&model);
         return 0;
     }
@@ -350,10 +504,12 @@ int main(int argc, char **argv) {
         if (st != ASMIE_OK) {
             fprintf(stderr, "Error: failed to export '%s': %s (%d)\n",
                     export_path, asmie_status_str(st), (int)st);
+            if (has_draft_model) asmie_model_free(&draft_model);
             asmie_model_free(&model);
             return 1;
         }
         fprintf(stderr, "[asmie] Exported XIP-ready .asmie v1 model -> %s\n", export_path);
+        if (has_draft_model) asmie_model_free(&draft_model);
         asmie_model_free(&model);
         return 0;
     }
@@ -363,6 +519,7 @@ int main(int argc, char **argv) {
     if (st != ASMIE_OK) {
         fprintf(stderr, "Error: failed to create inference context: %s (%d)\n",
                 asmie_status_str(st), (int)st);
+        if (has_draft_model) asmie_model_free(&draft_model);
         asmie_model_free(&model);
         return 1;
     }
@@ -389,6 +546,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: generation failed: %s (%d)\n",
                 asmie_status_str(st), (int)st);
         asmie_ctx_destroy(ctx);
+        if (has_draft_model) asmie_model_free(&draft_model);
         asmie_model_free(&model);
         return 1;
     }
@@ -420,6 +578,7 @@ int main(int argc, char **argv) {
     fputc('\n', stderr);
 
     asmie_ctx_destroy(ctx);
+    if (has_draft_model) asmie_model_free(&draft_model);
     asmie_model_free(&model);
     return 0;
 }

@@ -16,6 +16,18 @@
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__amd64__)
 
+#if defined(__SANITIZE_THREAD__)
+#  define ASMIE_X86_TSAN 1
+#elif defined(__has_feature)
+#  if __has_feature(thread_sanitizer)
+#    define ASMIE_X86_TSAN 1
+#  else
+#    define ASMIE_X86_TSAN 0
+#  endif
+#else
+#  define ASMIE_X86_TSAN 0
+#endif
+
 /* ---- Barrier (x86_64_barrier.S) ---- */
 extern void asmie_x86_64_spin_barrier_wait(asmie_barrier_t *b, uint32_t n_threads);
 
@@ -129,7 +141,7 @@ static void asmie_rope_f32_avx2_trampoline(float *x, const asmie_rope_params_t *
 
 static void asmie_flash_attn_f32_avx2_trampoline(float *out, const float *q,
                                                  const asmie_attn_params_t *p) {
-    if (ASMIE_LIKELY(p != NULL &&
+    if (ASMIE_LIKELY(out != NULL && p != NULL &&
                      (p->kv_dtype == (uint32_t)ASMIE_DTYPE_F32 ||
                       p->kv_dtype == (uint32_t)ASMIE_DTYPE_F16 ||
                       p->kv_dtype == (uint32_t)ASMIE_DTYPE_I8))) {
@@ -160,8 +172,12 @@ void asmie_kernels_register_x86_64(asmie_kops_t *kops, uint64_t isa_flags) {
         s_fallback_flash_attn_f32 = kops->flash_attn_head_f32;
     }
 
-    /* Layer 0: Lock-free assembly spin barrier (valid on all x86-64 CPUs) */
+    /* Layer 0: Lock-free assembly spin barrier (valid on all x86-64 CPUs).
+     * Under ThreadSanitizer, keep portable C11/GCC __atomic barrier so TSan
+     * observes the happens-before release/acquire edges across threads. */
+#if !ASMIE_X86_TSAN
     kops->spin_barrier_wait = asmie_x86_64_spin_barrier_wait;
+#endif
 
     /* Layer 1: Universal x86-64 SSE2 baseline */
     if ((isa_flags & ASMIE_ISA_X86_SSE2) != 0U) {
@@ -240,8 +256,9 @@ void asmie_kernels_register_x86_64(asmie_kops_t *kops, uint64_t isa_flags) {
         kops->backend_name = "x86_64-avx2-fma";
     }
 
-    /* Layer 3: AVX-512F / BW+VL / VNNI / BF16 */
-    if ((isa_flags & ASMIE_ISA_X86_AVX512F) != 0U) {
+    /* Layer 3: AVX-512F / BW+VL / VNNI / BF16 (requires AVX2+FMA+F16C base) */
+    if (((isa_flags & req_avx2) == req_avx2) &&
+        ((isa_flags & ASMIE_ISA_X86_AVX512F) != 0U)) {
         kops->vec_dot_f32 = asmie_vec_dot_f32_avx512;
         kops->gemv_f32    = asmie_gemv_f32_avx512;
         kops->vec_add_f32 = asmie_vec_add_f32_avx512;

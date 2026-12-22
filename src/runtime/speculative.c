@@ -39,7 +39,9 @@ static uint32_t spec_draft_ngram(const asmie_spec_state_t *spec,
     }
     uint32_t hlen = spec->history_len;
     uint32_t nmin = (spec->cfg.ngram_min > 0U) ? spec->cfg.ngram_min : 2U;
-    uint32_t nmax = (spec->cfg.ngram_max >= nmin) ? spec->cfg.ngram_max : 5U;
+    uint32_t nmax = (spec->cfg.ngram_max > 0U)
+                        ? ((spec->cfg.ngram_max >= nmin) ? spec->cfg.ngram_max : nmin)
+                        : ((nmin > 5U) ? nmin : 5U);
     if (hlen <= nmin) {
         return 0U;
     }
@@ -101,7 +103,7 @@ static uint32_t spec_draft_layerskip(asmie_ctx_t *ctx,
     }
     /* Avoid rolling back across a StreamingLLM ring overwrite */
     if (ctx->kv.sink_len > 0U &&
-        ctx->kv.total_seen + (uint64_t)max_draft > (uint64_t)ctx->kv.max_seq_len) {
+        ctx->kv.seq_len + max_draft > ctx->kv.max_seq_len) {
         return 0U;
     }
     /* Pure SSM models mutate recurrent state in-place; skip LayerSkip drafting */
@@ -139,6 +141,110 @@ static uint32_t spec_draft_layerskip(asmie_ctx_t *ctx,
     asmie_kv_restore(&ctx->kv, snap);
     return drafted;
 }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+/*
+ * Tier C: External Lightweight Draft-Model Speculative Drafting.
+ * Keeps the dedicated `draft_ctx` (allocated zero-malloc inside `ctx->workspace`)
+ * synchronized with `history_tokens[0..pos-1]`, drafts up to `max_draft` tokens
+ * greedily, and rolls back draft KV state cleanly to `pos` before target verification.
+ */
+static uint32_t spec_draft_external_model(asmie_ctx_t *ctx,
+                                          int32_t last_token,
+                                          uint32_t pos,
+                                          int32_t *draft_out,
+                                          uint32_t max_draft) {
+    asmie_ctx_t *dctx = asmie_ctx_get_draft(ctx);
+    if (!dctx || !dctx->model || max_draft == 0U) {
+        return 0U;
+    }
+    if (dctx->kv.ssm_h_state != NULL) {
+        return 0U;
+    }
+    uint32_t target_vocab = ctx->model->cfg.vocab_size;
+    uint32_t draft_vocab  = dctx->model->cfg.vocab_size;
+    if (draft_vocab == 0U) {
+        return 0U;
+    }
+
+    /* Synchronize draft KV prefix [0..pos-1] with recorded history tokens */
+    if (dctx->kv.total_seen > (uint64_t)pos) {
+        if (dctx->kv.sink_len == 0U && pos <= dctx->kv.seq_len) {
+            (void)asmie_kv_rollback(&dctx->kv, pos);
+        } else {
+            asmie_ctx_reset_kv(dctx);
+        }
+    }
+
+    if (ctx->spec.history_tokens && ctx->spec.history_len > 0U &&
+        dctx->kv.total_seen < (uint64_t)pos) {
+        /*
+         * history_tokens holds the most recent `history_len` tokens ending with
+         * `last_token` at logical index `pos` (so index `h_end = history_len - 1`
+         * corresponds to `pos`).
+         */
+        uint32_t h_end   = (ctx->spec.history_tokens[ctx->spec.history_len - 1U] == last_token)
+                               ? (ctx->spec.history_len - 1U)
+                               : ctx->spec.history_len;
+        uint32_t d_seen  = (uint32_t)dctx->kv.total_seen;
+        uint32_t missing = pos - d_seen;
+        if (missing <= h_end) {
+            uint32_t h_start = h_end - missing;
+            uint32_t k;
+            for (k = 0U; k < missing; k++) {
+                int32_t htok = ctx->spec.history_tokens[h_start + k];
+                if (htok < 0 || (uint32_t)htok >= draft_vocab) {
+                    return 0U;
+                }
+                if (dctx->kv.sink_len == 0U && (d_seen + k) >= dctx->kv.max_seq_len) {
+                    return 0U;
+                }
+                asmie_status_t st = asmie_forward_token_range(
+                    dctx, htok, d_seen + k, dctx->model->cfg.n_layers, 0, NULL);
+                if (st != ASMIE_OK) {
+                    return 0U;
+                }
+            }
+        }
+    }
+
+    /* Avoid clobbering live ring slots when restoring draft KV snapshot */
+    if (dctx->kv.sink_len > 0U &&
+        dctx->kv.seq_len + max_draft > dctx->kv.max_seq_len) {
+        return 0U;
+    }
+
+    uint32_t d_pos0 = (uint32_t)dctx->kv.total_seen;
+    asmie_kv_snapshot_t snap = asmie_kv_snapshot(&dctx->kv);
+    uint32_t drafted = 0U;
+    int32_t  cur_tok = last_token;
+    uint32_t i;
+
+    for (i = 0U; i < max_draft; i++) {
+        if (cur_tok < 0 || (uint32_t)cur_tok >= draft_vocab) {
+            break;
+        }
+        if (dctx->kv.sink_len == 0U && (d_pos0 + i) >= dctx->kv.max_seq_len) {
+            break;
+        }
+        float *d_logits = NULL;
+        asmie_status_t st = asmie_forward_token_range(
+            dctx, cur_tok, d_pos0 + i, dctx->model->cfg.n_layers, 1, &d_logits);
+        if (st != ASMIE_OK || !d_logits) {
+            break;
+        }
+        int32_t cand = asmie_sampler_greedy(d_logits, draft_vocab);
+        if (cand < 0 || (uint32_t)cand >= target_vocab) {
+            break;
+        }
+        draft_out[drafted++] = cand;
+        cur_tok = cand;
+    }
+
+    asmie_kv_restore(&dctx->kv, snap);
+    return drafted;
+}
+#endif
 
 /*
  * Mathematically Exact Leviathan et al. Verification for a deterministic proposal `cand`
@@ -224,9 +330,9 @@ asmie_status_t asmie_eval_speculative(asmie_ctx_t *ctx,
         asmie_spec_record_token(&ctx->spec, last_token);
     }
 
-    /* Determine max draftable count (leave room for bonus token + KV bounds) */
+    /* Determine max draftable count (leave room for bonus token + KV bounds).
+     * Explicit draft_k == 0 disables drafting cleanly (1-token standard eval). */
     uint32_t gamma = ctx->spec.cfg.draft_k;
-    if (gamma == 0U) gamma = 4U;
     if (gamma > ASMIE_SPEC_MAX_DRAFT) gamma = ASMIE_SPEC_MAX_DRAFT;
     if (max_out <= 1U) {
         gamma = 0U;
@@ -255,10 +361,16 @@ asmie_status_t asmie_eval_speculative(asmie_ctx_t *ctx,
                 n_draft = spec_draft_layerskip(ctx, last_token, pos, drafts, gamma);
             }
         } else if (ctx->spec.cfg.mode == ASMIE_SPEC_DRAFT_MODEL) {
-            /* Try N-gram first, then LayerSkip fallback when draft model shares runtime */
-            n_draft = spec_draft_ngram(&ctx->spec, drafts, gamma);
-            if (n_draft == 0U) {
-                n_draft = spec_draft_layerskip(ctx, last_token, pos, drafts, gamma);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (asmie_ctx_get_draft(ctx) != NULL) {
+                n_draft = spec_draft_external_model(ctx, last_token, pos, drafts, gamma);
+            } else
+#endif
+            {
+                n_draft = spec_draft_ngram(&ctx->spec, drafts, gamma);
+                if (n_draft == 0U) {
+                    n_draft = spec_draft_layerskip(ctx, last_token, pos, drafts, gamma);
+                }
             }
         }
     }

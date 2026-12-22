@@ -17,6 +17,23 @@
 #include "asmie/asmie_types.h"
 
 /* ============================================================================
+ * 0. Hard Security Limits (Prevent DoS / Overflow / Allocation Bombs)
+ * ============================================================================ */
+
+#define FMT_MAX_LAYERS         1024U
+#define FMT_MAX_EXPERTS        2048U
+#define FMT_MAX_SHARED_EXPERTS 256U
+#define FMT_MAX_HEADS          1024U
+#define FMT_MAX_HIDDEN_SIZE    262144U
+#define FMT_MAX_INTERMEDIATE   1048576U
+#define FMT_MAX_VOCAB_SIZE     2000000U
+#define FMT_MAX_SEQ_LEN        16777216U
+#define FMT_MAX_TENSORS        1000000U
+#define FMT_MAX_KV_COUNT       1000000U
+#define FMT_MAX_TOKEN_LEN      65535U
+#define FMT_MAX_COMPANION_FILE (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+
+/* ============================================================================
  * 1. Freestanding Memory & String Primitives (Zero libc Dependency)
  * ============================================================================ */
 
@@ -114,14 +131,85 @@ ASMIE_INLINE int fmt_str_has_suffix(const char *s, const char *suffix) {
 }
 
 /* ============================================================================
- * 2. Alignment & Endian-Safe Little-Endian Decoders (Cortex-M0+ Unaligned-Safe)
+ * 2. Checked Arithmetic, Alignment & Endian-Safe Little-Endian Decoders
  * ============================================================================ */
+
+ASMIE_INLINE int fmt_u64_add_checked(uint64_t a, uint64_t b, uint64_t *out) {
+    if (b > UINT64_MAX - a) {
+        return 0;
+    }
+    *out = a + b;
+    return 1;
+}
+
+ASMIE_INLINE int fmt_u64_mul_checked(uint64_t a, uint64_t b, uint64_t *out) {
+    if (a != 0U && b > UINT64_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
+ASMIE_INLINE int fmt_size_add_checked(size_t a, size_t b, size_t *out) {
+    if (b > SIZE_MAX - a) {
+        return 0;
+    }
+    *out = a + b;
+    return 1;
+}
+
+ASMIE_INLINE int fmt_size_mul_checked(size_t a, size_t b, size_t *out) {
+    if (a != 0U && b > SIZE_MAX / a) {
+        return 0;
+    }
+    *out = a * b;
+    return 1;
+}
+
+ASMIE_INLINE int fmt_u64_to_size(uint64_t v, size_t *out) {
+    if (v > (uint64_t)SIZE_MAX) {
+        return 0;
+    }
+    *out = (size_t)v;
+    return 1;
+}
 
 ASMIE_INLINE uint64_t fmt_align_up_u64(uint64_t val, uint64_t align) {
     if (align <= 1U) {
         return val;
     }
     return (val + (align - 1U)) & ~(align - 1U);
+}
+
+ASMIE_INLINE int fmt_align_up_u64_checked(uint64_t val, uint64_t align, uint64_t *out) {
+    if (align <= 1U) {
+        *out = val;
+        return 1;
+    }
+    if (val > UINT64_MAX - (align - 1U)) {
+        return 0;
+    }
+    *out = (val + (align - 1U)) & ~(align - 1U);
+    return 1;
+}
+
+ASMIE_INLINE int fmt_u32_mul_checked(uint32_t a, uint32_t b, uint32_t *out) {
+    uint64_t p = (uint64_t)a * (uint64_t)b;
+    if (p > (uint64_t)UINT32_MAX) {
+        return 0;
+    }
+    *out = (uint32_t)p;
+    return 1;
+}
+
+ASMIE_INLINE int fmt_f32_is_finite(float f) {
+    uint32_t bits = asmie_f32_to_bits(f);
+    return ((bits & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000));
+}
+
+ASMIE_INLINE int fmt_f32_is_pos_finite(float f) {
+    uint32_t bits = asmie_f32_to_bits(f);
+    return (bits > 0U && bits < UINT32_C(0x7F800000));
 }
 
 ASMIE_INLINE uint16_t fmt_read_u16_le(const uint8_t *p) {
@@ -209,7 +297,7 @@ ASMIE_INLINE asmie_status_t fmt_io_read_exact(const asmie_io_t *io, uint64_t off
         while (done < len) {
             int64_t got = io->read_at(io->ctx, offset + (uint64_t)done,
                                       out + done, len - done);
-            if (got <= 0) {
+            if (got <= 0 || (uint64_t)got > (uint64_t)(len - done)) {
                 return ASMIE_ERR_IO;
             }
             done += (size_t)got;
@@ -240,20 +328,28 @@ ASMIE_INLINE void fmt_arena_init(asmie_arena_t *a, void *buf, size_t cap, uint32
 
 ASMIE_INLINE void *fmt_arena_alloc(asmie_arena_t *a, size_t size_bytes, size_t align) {
     uintptr_t base_addr;
+    uintptr_t cur_addr;
     uintptr_t aligned_addr;
     size_t start_off;
     size_t end_off;
 
-    if (!a || !a->base) {
+    if (!a || !a->base || a->offset > a->capacity) {
         return NULL;
     }
     if (align == 0U) {
         align = 8U;
     }
-    base_addr = (uintptr_t)a->base + a->offset;
-    aligned_addr = (base_addr + (align - 1U)) & ~(uintptr_t)(align - 1U);
-    start_off = (size_t)(aligned_addr - (uintptr_t)a->base);
-    if (size_bytes > a->capacity || start_off > a->capacity - size_bytes) {
+    if (!asmie_is_pow2(align)) {
+        return NULL;
+    }
+    base_addr = (uintptr_t)a->base;
+    cur_addr = base_addr + a->offset;
+    if (cur_addr < base_addr || cur_addr > UINTPTR_MAX - (align - 1U)) {
+        return NULL;
+    }
+    aligned_addr = (cur_addr + (align - 1U)) & ~(uintptr_t)(align - 1U);
+    start_off = (size_t)(aligned_addr - base_addr);
+    if (start_off > a->capacity || size_bytes > a->capacity - start_off) {
         return NULL;
     }
     end_off = start_off + size_bytes;
@@ -283,8 +379,10 @@ uint32_t fmt_crc32_compute(const uint8_t *data, size_t len);
 /* FNV-1a 64-bit string hash */
 uint64_t fmt_fnv1a_64(const char *data, size_t len);
 
-/* Tensor byte footprint & stride helpers (freestanding, handles TQ1_58_TILE) */
+/* Tensor byte footprint & stride helpers (freestanding, overflow-checked) */
 size_t   fmt_dtype_row_bytes(asmie_dtype_t dtype, uint32_t ne0);
+int      fmt_tensor_nbytes_checked(asmie_dtype_t dtype, uint32_t n_dims,
+                                   const uint32_t ne[4], uint64_t *bytes_out);
 uint64_t fmt_tensor_nbytes(asmie_dtype_t dtype, uint32_t n_dims, const uint32_t ne[4]);
 void     fmt_tensor_setup(asmie_tensor_t *t, asmie_dtype_t dtype,
                           uint32_t n_dims, const uint32_t ne[4],
@@ -302,6 +400,9 @@ asmie_status_t fmt_bind_tensor_role(asmie_model_t *model,
 /* Finalize inferred hyperparams, layer types, and tied lm_head */
 void fmt_finalize_model_config(asmie_model_t *model);
 
+/* Validate final model configuration invariants (no div-by-zero / impossible dims) */
+asmie_status_t fmt_validate_model_config(const asmie_model_t *model);
+
 /* Shared hosted-only helpers (config.json, tokenizer.bin, tokenizer.json, file I/O) */
 #if !ASMIE_FREESTANDING
 /* Architecture name -> default config presets */
@@ -313,6 +414,9 @@ asmie_tensor_role_t fmt_map_tensor_name_to_role(const char *name,
                                                 uint16_t *layer_out,
                                                 uint16_t *expert_out,
                                                 int *is_shared_expert_out);
+
+/* Security validator: rejects absolute paths, drive letters, '..', control chars */
+int fmt_is_safe_rel_path(const char *rel_path);
 
 asmie_status_t fmt_read_entire_file(const char *path, uint8_t **data_out, size_t *size_out);
 
@@ -351,8 +455,8 @@ asmie_status_t fmt_load_external_tokenizer_file(const char *path,
                                                 uint32_t expected_vocab,
                                                 fmt_parsed_vocab_t *out);
 
-/* Compute arena size for layers + experts + shared experts */
-size_t fmt_calc_layers_arena_bytes(const asmie_model_config_t *cfg);
+/* Compute arena size for layers + experts + shared experts (overflow-checked) */
+int fmt_calc_layers_arena_bytes_checked(const asmie_model_config_t *cfg, size_t *out);
 asmie_status_t fmt_alloc_model_layers(asmie_model_t *model);
 
 /* Minimal zero-dep JSON scanner primitives shared by SafeTensors & config/tokenizer */

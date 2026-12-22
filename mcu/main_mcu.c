@@ -23,7 +23,11 @@
 #endif
 
 #ifndef MCU_SRAM_ARENA_BYTES
-#  define MCU_SRAM_ARENA_BYTES 9216U  /* 9 KB static arena (KV + aliased acts) */
+#  if ASMIE_PTR_SIZE == 4
+#    define MCU_SRAM_ARENA_BYTES 7680U /* 7.5 KB static arena (peak 7,456 B on 32b MCU!) */
+#  else
+#    define MCU_SRAM_ARENA_BYTES 8192U /* 8.0 KB static arena (peak 7,664 B on 64b host) */
+#  endif
 #endif
 
 #ifndef MCU_MAX_SEQ_LEN
@@ -39,7 +43,7 @@
 #endif
 
 /* Static SRAM allocations (ZERO malloc, ZERO heap, 100% deterministic) */
-static uint8_t       g_meta_buf[MCU_MAX_LAYERS * sizeof(asmie_layer_weights_t) + 256U] ASMIE_ALIGN(16);
+static uint8_t       g_meta_buf[MCU_MAX_LAYERS * sizeof(asmie_layer_weights_t) + 32U] ASMIE_ALIGN(16);
 static uint8_t       g_sram_arena[MCU_SRAM_ARENA_BYTES] ASMIE_ALIGN(16);
 static asmie_io_t    g_io;
 static asmie_model_t g_model;
@@ -60,7 +64,6 @@ int main(void) {
     asmie_status_t       st;
     asmie_load_options_t lopts;
     asmie_ctx_params_t   cparams;
-    asmie_kops_t         kops;
     int32_t              prompt_ids[12];
     size_t               n_prompt     = 0U;
     float               *logits       = NULL;
@@ -75,12 +78,12 @@ int main(void) {
     mcu_hal_init();
     mcu_puts("\r\n=== ASMIE MCU v" ASMIE_VERSION_STRING " ===\r\n");
 
-    /* 1. Initialize MCU assembly kernel dispatch vtable */
-    asmie_kernels_init(&kops, 0U);
+    /* 1. Initialize MCU assembly kernel dispatch vtable (zero extra stack) */
+    asmie_kernels_init(&g_ctx.kops, 0U);
     mcu_puts("[ISA] ");
-    mcu_puts(kops.backend_name ? kops.backend_name : "none");
+    mcu_puts(g_ctx.kops.backend_name ? g_ctx.kops.backend_name : "none");
     mcu_puts(" mask=");
-    mcu_put_hex32((uint32_t)(kops.active_isa & UINT64_C(0xFFFFFFFF)));
+    mcu_put_hex32((uint32_t)(g_ctx.kops.active_isa & UINT64_C(0xFFFFFFFF)));
     mcu_puts("\r\n");
 
     /* 2. Open embedded .asmie v1 micro-LLM straight from Flash XIP (0 B RAM copy) */
@@ -221,6 +224,7 @@ int main(void) {
     asmie_model_free(&g_model);
     asmie_io_close(&g_io);
 #endif
+    mcu_halt(0);
     return 0;
 
 fail:
@@ -228,5 +232,6 @@ fail:
     mcu_puts(" st=");
     mcu_put_i32((int32_t)st);
     mcu_puts("\r\n");
+    mcu_halt(rc);
     return rc;
 }

@@ -1097,6 +1097,17 @@ static void test_fused_gate_up_swiglu(const asmie_kops_t *k, const char *tag) {
         fill_rand_q8_0(wu8, m * nb, 1);
         fill_rand_q4_0(wg4, m * nb);
         fill_rand_q4_0(wu4, m * nb);
+        /* Use realistic post-RMSNorm scales (~[-1.2, +1.2]) so g lands in SwiGLU's
+         * active non-linear regime [-6, +6] instead of saturating at +/-400. */
+        for (size_t b = 0; b < nb; b++) {
+            xq8[b].d = asmie_f32_to_f16(rng_f32(0.004f, 0.012f));
+        }
+        for (size_t b = 0; b < m * nb; b++) {
+            wg8[b].d = asmie_f32_to_f16(rng_f32(0.002f, 0.008f));
+            wu8[b].d = asmie_f32_to_f16(rng_f32(0.002f, 0.008f));
+            wg4[b].d = asmie_f32_to_f16(rng_f32(0.02f,  0.08f));
+            wu4[b].d = asmie_f32_to_f16(rng_f32(0.02f,  0.08f));
+        }
 
         k->fused_gate_up_swiglu_q8_0(of8, wg8, wu8, xq8, m, n);
         k->gemv_q8_0_q8_0(g, wg8, xq8, m, n);
@@ -1935,6 +1946,25 @@ static void test_flash_attention(const asmie_kops_t *k, const char *tag) {
     run_one_attn_case(k, tag, ASMIE_DTYPE_F32,  64U, 64U, 10U, 4U,  9U, 12U, 0.0f);
     run_one_attn_case(k, tag, ASMIE_DTYPE_I8,   64U, 64U, 16U, 4U, 11U, 12U, 0.0f);
     run_one_attn_case(k, tag, ASMIE_DTYPE_Q8_0, 64U, 64U, 16U, 4U,  5U, 12U, 0.0f);
+
+    /* Multi-lap sink-ring sweep across ALL 5 KV dtypes, boundary kv_lens & ring_start positions */
+    {
+        static const uint32_t rstarts[] = {0U, 1U, 6U, 11U};
+        for (size_t di = 0; di < sizeof(dtypes) / sizeof(dtypes[0]); di++) {
+            /* Before ring is active: kv_len < sink_len, == sink_len, == sink_len + 1 */
+            run_one_attn_case(k, tag, dtypes[di], 64U, 64U, 2U, 4U, 0U, 12U, 0.0f);
+            run_one_attn_case(k, tag, dtypes[di], 64U, 64U, 4U, 4U, 0U, 12U, 0.0f);
+            run_one_attn_case(k, tag, dtypes[di], 64U, 64U, 5U, 4U, 0U, 12U, 0.0f);
+            /* Full wrapped ring across every wrap phase */
+            for (size_t ri = 0; ri < sizeof(rstarts) / sizeof(rstarts[0]); ri++) {
+                run_one_attn_case(k, tag, dtypes[di], 64U, 64U, 16U, 4U, rstarts[ri], 12U, 0.0f);
+            }
+        }
+        /* Sink-ring + Gemma-2 softcap + MLA combined */
+        run_one_attn_case(k, tag, ASMIE_DTYPE_F32, 96U, 64U, 16U, 4U, 7U, 12U, 15.0f);
+        run_one_attn_case(k, tag, ASMIE_DTYPE_I8,  96U, 64U, 16U, 4U, 9U, 12U, 15.0f);
+        run_one_attn_case(k, tag, ASMIE_DTYPE_F16, 64U, 32U, 16U, 4U, 11U, 12U, 5.0f);
+    }
 }
 
 /* ============================================================================
@@ -2108,11 +2138,696 @@ static void test_spin_barrier(const asmie_kops_t *k, const char *tag) {
 }
 
 /* ============================================================================
+ * 12b. Edge Cases: 0-Length Inputs Across ALL 57 Kernel Slots (Canary Guarded)
+ * ============================================================================ */
+
+static void test_edge_zero_length(const asmie_kops_t *k, const char *tag) {
+    uint8_t dummy_in[2048];
+    float   y_buf[16];
+    uint8_t out_bytes[128];
+    memset(dummy_in, 0, sizeof(dummy_in));
+    for (size_t i = 0; i < 16U; i++) y_buf[i] = 12345.5f;
+    memset(out_bytes, 0xA5, sizeof(out_bytes));
+
+    /* All 11 vec_dot_* with n = 0 must write 0.0f and never touch out[1] */
+    float dot_pair[2];
+    const char *dot_names[11] = {
+        "vec_dot_f32", "vec_dot_f16", "vec_dot_bf16",
+        "vec_dot_q8_0_q8_0", "vec_dot_q4_0_q8_0", "vec_dot_q4_1_q8_0",
+        "vec_dot_q4_k_q8_0", "vec_dot_q6_k_q8_0", "vec_dot_q4_k_q8_k",
+        "vec_dot_q6_k_q8_k", "vec_dot_tq1_58_lut"
+    };
+    for (int di = 0; di < 11; di++) {
+        dot_pair[0] = 777.0f;
+        dot_pair[1] = -999.25f;
+        switch (di) {
+            case 0:  k->vec_dot_f32(&dot_pair[0], (const float *)dummy_in, (const float *)dummy_in, 0U); break;
+            case 1:  k->vec_dot_f16(&dot_pair[0], (const asmie_f16_t *)dummy_in, (const float *)dummy_in, 0U); break;
+            case 2:  k->vec_dot_bf16(&dot_pair[0], (const asmie_bf16_t *)dummy_in, (const float *)dummy_in, 0U); break;
+            case 3:  k->vec_dot_q8_0_q8_0(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 4:  k->vec_dot_q4_0_q8_0(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 5:  k->vec_dot_q4_1_q8_0(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 6:  k->vec_dot_q4_k_q8_0(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 7:  k->vec_dot_q6_k_q8_0(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 8:  k->vec_dot_q4_k_q8_k(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 9:  k->vec_dot_q6_k_q8_k(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            case 10: k->vec_dot_tq1_58_lut(&dot_pair[0], dummy_in, dummy_in, 0U); break;
+            default: break;
+        }
+        CHECK_COND(dot_pair[0] == 0.0f && dot_pair[1] == -999.25f,
+                   "[%s] %s(n=0) got=%.3f canary=%.3f",
+                   tag, dot_names[di], (double)dot_pair[0], (double)dot_pair[1]);
+    }
+
+    /* All 11 gemv_* with m = 0 (must not touch y_buf[0]) and m = 4, k = 0 (y[0..3]==0, canary y[4] intact) */
+    y_buf[0] = 42.25f;
+    k->gemv_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in, 0U, 64U);
+    k->gemv_f16(y_buf, (const asmie_f16_t *)dummy_in, (const float *)dummy_in, 0U, 64U);
+    k->gemv_bf16(y_buf, (const asmie_bf16_t *)dummy_in, (const float *)dummy_in, 0U, 64U);
+    k->gemv_q8_0_q8_0(y_buf, dummy_in, dummy_in, 0U, 64U);
+    k->gemv_q4_0_q8_0(y_buf, dummy_in, dummy_in, 0U, 64U);
+    k->gemv_q4_1_q8_0(y_buf, dummy_in, dummy_in, 0U, 64U);
+    k->gemv_q4_k_q8_0(y_buf, dummy_in, dummy_in, 0U, 256U);
+    k->gemv_q6_k_q8_0(y_buf, dummy_in, dummy_in, 0U, 256U);
+    k->gemv_q4_k_q8_k(y_buf, dummy_in, dummy_in, 0U, 256U);
+    k->gemv_q6_k_q8_k(y_buf, dummy_in, dummy_in, 0U, 256U);
+    k->gemv_tq1_58_lut(y_buf, dummy_in, dummy_in, 0U, 128U);
+    CHECK_COND(y_buf[0] == 42.25f, "[%s] gemv_*(m=0) clobbered canary %.3f", tag, (double)y_buf[0]);
+
+    for (int gi = 0; gi < 11; gi++) {
+        for (size_t i = 0; i < 8U; i++) y_buf[i] = 55.5f;
+        switch (gi) {
+            case 0:  k->gemv_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in, 4U, 0U); break;
+            case 1:  k->gemv_f16(y_buf, (const asmie_f16_t *)dummy_in, (const float *)dummy_in, 4U, 0U); break;
+            case 2:  k->gemv_bf16(y_buf, (const asmie_bf16_t *)dummy_in, (const float *)dummy_in, 4U, 0U); break;
+            case 3:  k->gemv_q8_0_q8_0(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 4:  k->gemv_q4_0_q8_0(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 5:  k->gemv_q4_1_q8_0(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 6:  k->gemv_q4_k_q8_0(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 7:  k->gemv_q6_k_q8_0(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 8:  k->gemv_q4_k_q8_k(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 9:  k->gemv_q6_k_q8_k(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            case 10: k->gemv_tq1_58_lut(y_buf, dummy_in, dummy_in, 4U, 0U); break;
+            default: break;
+        }
+        CHECK_COND(y_buf[0] == 0.0f && y_buf[3] == 0.0f && y_buf[4] == 55.5f,
+                   "[%s] gemv[%d](m=4,k=0) y0=%.3f y3=%.3f canary=%.3f",
+                   tag, gi, (double)y_buf[0], (double)y_buf[3], (double)y_buf[4]);
+    }
+
+    /* All 4 fused_gate_up_swiglu_* with m = 0 and k = 0 */
+    y_buf[0] = 33.75f;
+    k->fused_gate_up_swiglu_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in,
+                                (const float *)dummy_in, 0U, 64U);
+    k->fused_gate_up_swiglu_q8_0(y_buf, dummy_in, dummy_in, dummy_in, 0U, 64U);
+    k->fused_gate_up_swiglu_q4_0(y_buf, dummy_in, dummy_in, dummy_in, 0U, 64U);
+    k->fused_gate_up_swiglu_tq1_58(y_buf, dummy_in, dummy_in, dummy_in, 0U, 128U);
+    CHECK_COND(y_buf[0] == 33.75f, "[%s] fused_gate_up_swiglu_*(m=0) clobbered canary", tag);
+
+    for (size_t i = 0; i < 8U; i++) y_buf[i] = 99.0f;
+    k->fused_gate_up_swiglu_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in,
+                                (const float *)dummy_in, 4U, 0U);
+    CHECK_COND(y_buf[0] == 0.0f && y_buf[3] == 0.0f && y_buf[4] == 99.0f,
+               "[%s] fused_gate_up_swiglu_f32(m=4,k=0) failed", tag);
+    for (size_t i = 0; i < 8U; i++) y_buf[i] = 99.0f;
+    k->fused_gate_up_swiglu_q8_0(y_buf, dummy_in, dummy_in, dummy_in, 4U, 0U);
+    CHECK_COND(y_buf[0] == 0.0f && y_buf[3] == 0.0f && y_buf[4] == 99.0f,
+               "[%s] fused_gate_up_swiglu_q8_0(m=4,k=0) failed", tag);
+    for (size_t i = 0; i < 8U; i++) y_buf[i] = 99.0f;
+    k->fused_gate_up_swiglu_q4_0(y_buf, dummy_in, dummy_in, dummy_in, 4U, 0U);
+    CHECK_COND(y_buf[0] == 0.0f && y_buf[3] == 0.0f && y_buf[4] == 99.0f,
+               "[%s] fused_gate_up_swiglu_q4_0(m=4,k=0) failed", tag);
+    for (size_t i = 0; i < 8U; i++) y_buf[i] = 99.0f;
+    k->fused_gate_up_swiglu_tq1_58(y_buf, dummy_in, dummy_in, dummy_in, 4U, 0U);
+    CHECK_COND(y_buf[0] == 0.0f && y_buf[3] == 0.0f && y_buf[4] == 99.0f,
+               "[%s] fused_gate_up_swiglu_tq1_58(m=4,k=0) failed", tag);
+
+    /* All 3 gemm_tiled_* with m=0, n=0, and k=0 (overwrite & accum) */
+    {
+        asmie_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.ldc_bytes = 4U * sizeof(float);
+        gp.lda_bytes = 64U;
+        gp.ldb_bytes = 64U;
+
+        y_buf[0] = 17.5f;
+        gp.m = 0U; gp.n = 4U; gp.k = 32U; gp.flags = ASMIE_GEMM_FLAG_B_TRANSPOSE;
+        k->gemm_tiled_f32(y_buf, dummy_in, dummy_in, &gp);
+        k->gemm_tiled_q8_0_q8_0(y_buf, dummy_in, dummy_in, &gp);
+        k->gemm_tiled_q4_0_q8_0(y_buf, dummy_in, dummy_in, &gp);
+        gp.m = 4U; gp.n = 0U; gp.k = 32U;
+        k->gemm_tiled_f32(y_buf, dummy_in, dummy_in, &gp);
+        k->gemm_tiled_q8_0_q8_0(y_buf, dummy_in, dummy_in, &gp);
+        k->gemm_tiled_q4_0_q8_0(y_buf, dummy_in, dummy_in, &gp);
+        CHECK_COND(y_buf[0] == 17.5f, "[%s] gemm_tiled_*(m=0|n=0) clobbered canary", tag);
+
+        /* k = 0 overwrite -> zeros; k = 0 accum -> preserves */
+        for (size_t i = 0; i < 16U; i++) y_buf[i] = 3.25f;
+        gp.m = 2U; gp.n = 4U; gp.k = 0U;
+        gp.flags = ASMIE_GEMM_FLAG_B_TRANSPOSE | ASMIE_GEMM_FLAG_ACCUM;
+        k->gemm_tiled_f32(y_buf, dummy_in, dummy_in, &gp);
+        k->gemm_tiled_q8_0_q8_0(y_buf, dummy_in, dummy_in, &gp);
+        k->gemm_tiled_q4_0_q8_0(y_buf, dummy_in, dummy_in, &gp);
+        CHECK_COND(y_buf[0] == 3.25f && y_buf[7] == 3.25f,
+                   "[%s] gemm_tiled_*(k=0,ACCUM) modified output", tag);
+
+        gp.flags = ASMIE_GEMM_FLAG_B_TRANSPOSE;
+        k->gemm_tiled_f32(y_buf, dummy_in, dummy_in, &gp);
+        CHECK_COND(y_buf[0] == 0.0f && y_buf[7] == 0.0f && y_buf[8] == 3.25f,
+                   "[%s] gemm_tiled_f32(k=0,overwrite) failed", tag);
+    }
+
+    /* Norms, activations, softmax, quant/dequant, LUT, pack, elementwise with n = 0 */
+    y_buf[0] = 61.5f;
+    out_bytes[0] = 0x5A;
+    float sc_canary = 88.0f;
+    k->rmsnorm_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in, 0U, 1e-5f);
+    k->rmsnorm_quant_q8_0(out_bytes, (const float *)dummy_in, (const float *)dummy_in, 0U, 1e-5f);
+    k->layernorm_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in,
+                     (const float *)dummy_in, 0U, 1e-5f);
+    k->swiglu_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in, 0U);
+    k->geglu_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in, 0U);
+    k->silu_f32(y_buf, (const float *)dummy_in, 0U);
+    k->gelu_f32(y_buf, (const float *)dummy_in, 0U);
+    k->relu2_f32(y_buf, (const float *)dummy_in, 0U);
+    k->softmax_f32(y_buf, (const float *)dummy_in, 0U);
+    k->quantize_row_q8_0(out_bytes, (const float *)dummy_in, 0U);
+    k->quantize_row_q8_k(out_bytes, (const float *)dummy_in, 0U);
+    k->quantize_row_i8((int8_t *)out_bytes, &sc_canary, (const float *)dummy_in, 0U);
+    k->dequantize_row_f16(y_buf, (const asmie_f16_t *)dummy_in, 0U);
+    k->dequantize_row_bf16(y_buf, (const asmie_bf16_t *)dummy_in, 0U);
+    k->dequantize_row_q8_0(y_buf, dummy_in, 0U);
+    k->dequantize_row_q4_0(y_buf, dummy_in, 0U);
+    k->dequantize_row_q4_1(y_buf, dummy_in, 0U);
+    k->dequantize_row_q4_k(y_buf, dummy_in, 0U);
+    k->dequantize_row_q6_k(y_buf, dummy_in, 0U);
+    k->dequantize_row_tq1_58(y_buf, dummy_in, 0U);
+    k->lut_build_tq1_58(out_bytes, (const float *)dummy_in, 0U);
+    k->pack_tile_tq1_58(out_bytes, dummy_in, 0U);
+    k->vec_add_f32(y_buf, (const float *)dummy_in, (const float *)dummy_in, 0U);
+    k->vec_fma_scale_f32(y_buf, (const float *)dummy_in, 0U, 2.0f);
+    CHECK_COND(y_buf[0] == 61.5f && out_bytes[0] == 0x5A,
+               "[%s] n=0 unary/binary/quant kernels clobbered canary (y=%.2f b=0x%02x)",
+               tag, (double)y_buf[0], (unsigned)out_bytes[0]);
+
+    /* RoPE with n_heads = 0 and rot_dim = 0 */
+    {
+        float rx[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        asmie_rope_params_t rp;
+        memset(&rp, 0, sizeof(rp));
+        rp.cos_row = (const float *)dummy_in;
+        rp.sin_row = (const float *)dummy_in;
+        rp.n_heads = 0U; rp.head_dim = 8U; rp.rot_dim = 8U; rp.head_stride = 8U;
+        rp.freq_base = 10000.0f; rp.freq_scale = 1.0f;
+        k->rope_f32(rx, &rp);
+        rp.n_heads = 1U; rp.head_dim = 0U; rp.rot_dim = 0U;
+        k->rope_f32(rx, &rp);
+        CHECK_COND(rx[0] == 1.0f && rx[7] == 8.0f,
+                   "[%s] rope_f32(n_heads=0|head_dim=0) modified input", tag);
+    }
+
+    /* FlashAttention with kv_len = 0 across F32/F16/I8/Q8_0/Q4_0 */
+    {
+        static const asmie_dtype_t kdts[5] = {
+            ASMIE_DTYPE_F32, ASMIE_DTYPE_F16, ASMIE_DTYPE_I8, ASMIE_DTYPE_Q8_0, ASMIE_DTYPE_Q4_0
+        };
+        float scratch[64];
+        for (size_t di = 0; di < 5U; di++) {
+            float aout[16];
+            for (size_t i = 0; i < 16U; i++) aout[i] = 7.0f;
+            asmie_attn_params_t ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.k_cache = dummy_in; ap.v_cache = dummy_in;
+            ap.scratch = scratch;
+            ap.kv_len = 0U; ap.head_dim = 16U; ap.v_head_dim = 16U;
+            ap.kv_stride_bytes = 64U; ap.kv_dtype = (uint32_t)kdts[di];
+            ap.scale = 0.25f;
+            k->flash_attn_head_f32(aout, (const float *)dummy_in, &ap);
+            CHECK_COND(isfinite(aout[0]) && isfinite(aout[15]),
+                       "[%s] flash_attn(kv_len=0, dtype=%s) non-finite",
+                       tag, asmie_dtype_name(kdts[di]));
+        }
+    }
+
+    /* SSM scan step with d_inner = 0 and d_state = 0 (both Mamba & RWKV modes) */
+    {
+        float sout[4] = {11.0f, 12.0f, 13.0f, 14.0f};
+        asmie_ssm_params_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.state = (float *)dummy_in; sp.x = (const float *)dummy_in;
+        sp.dt = (const float *)dummy_in; sp.a_param = (const float *)dummy_in;
+        sp.b_param = (const float *)dummy_in; sp.c_param = (const float *)dummy_in;
+        sp.d_skip = (const float *)dummy_in;
+        for (uint32_t m = 0U; m < 2U; m++) {
+            sp.mode = m;
+            sp.d_inner = 0U; sp.d_state = 8U;
+            k->ssm_scan_step_f32(sout, &sp);
+            CHECK_COND(sout[0] == 11.0f, "[%s] ssm(d_inner=0,mode=%u) clobbered canary", tag, m);
+            sp.d_inner = 2U; sp.d_state = 0U;
+            k->ssm_scan_step_f32(sout, &sp);
+            CHECK_COND(isfinite(sout[0]) && isfinite(sout[1]) && sout[2] == 13.0f,
+                       "[%s] ssm(d_state=0,mode=%u) bad output", tag, m);
+            sout[0] = 11.0f; sout[1] = 12.0f;
+        }
+    }
+
+    /* spin_barrier_wait with n_threads = 0 and n_threads = 1 must return immediately */
+    {
+        asmie_barrier_t b0;
+        memset(&b0, 0, sizeof(b0));
+        k->spin_barrier_wait(&b0, 0U);
+        k->spin_barrier_wait(&b0, 1U);
+        CHECK_MSG(1, "spin_barrier_wait(0/1) returned cleanly");
+    }
+}
+
+/* ============================================================================
+ * 12c. Edge Cases: Unaligned Pointers (Breaking 16B/32B/64B SIMD Alignment
+ *      and +1/+2/+3 Byte Offsets on Byte-Addressable Buffers)
+ * ============================================================================ */
+
+static void test_edge_unaligned_pointers(const asmie_kops_t *k, const char *tag) {
+    /* Allocate oversized 64B-aligned slabs and slice at deliberately unaligned offsets:
+     *   - float*: +1/+3/+5 floats (+4B/+12B/+20B) -> breaks 16B SSE/NEON, 32B AVX2, 64B AVX-512
+     *   - f16/bf16/quant blocks: +2B/+6B -> naturally 2B-aligned, breaks 4B/16B/32B
+     *   - int8/uint8 byte buffers: +1B/+2B/+3B -> odd byte misalignment */
+    const size_t n = 131U; /* non-multiple of 4/8/16/32 */
+    const size_t n_q = 256U;
+    uint8_t *slab_a = (uint8_t *)alloc_aligned(64, 16384U);
+    uint8_t *slab_b = (uint8_t *)alloc_aligned(64, 16384U);
+    uint8_t *slab_c = (uint8_t *)alloc_aligned(64, 16384U);
+    uint8_t *slab_d = (uint8_t *)alloc_aligned(64, 16384U);
+
+    /* Unaligned float pointers (+4B, +12B, +20B off 64B boundary) */
+    float *ua = (float *)(slab_a + 4U);
+    float *ub = (float *)(slab_b + 12U);
+    float *uc = (float *)(slab_c + 20U);
+    float *ud = (float *)(slab_d + 28U);
+    fill_rand_f32(ua, n_q, -1.5f, 1.5f);
+    fill_rand_f32(ub, n_q, -1.5f, 1.5f);
+    fill_rand_f32(ud, n_q,  0.5f, 1.5f);
+
+    /* 1. vec_dot_f32 + gemv_f32 + rmsnorm_f32 + layernorm_f32 + activations + softmax + elem */
+    {
+        float got = 0.0f;
+        double ref = 0.0;
+        for (size_t i = 0; i < n; i++) ref += (double)ua[i] * (double)ub[i];
+        k->vec_dot_f32(&got, ua, ub, n);
+        CHECK_COND(vec_max_rel_err(&got, &ref, 1U, NULL) < 1e-5,
+                   "[%s] unaligned vec_dot_f32 failed", tag);
+
+        /* gemv_f32 (m=5, k=37) with +4B w, +12B x, +20B y */
+        float *gw = (float *)(slab_a + 4U);
+        float *gx = (float *)(slab_b + 12U);
+        float *gy = (float *)(slab_c + 20U);
+        double gref[5];
+        for (size_t r = 0; r < 5U; r++) {
+            double s = 0.0;
+            for (size_t c = 0; c < 37U; c++) s += (double)gw[r * 37U + c] * (double)gx[c];
+            gref[r] = s;
+        }
+        k->gemv_f32(gy, gw, gx, 5U, 37U);
+        CHECK_COND(vec_max_rel_err(gy, gref, 5U, NULL) < 1e-5,
+                   "[%s] unaligned gemv_f32 failed", tag);
+
+        /* rmsnorm_f32, silu_f32, gelu_f32, relu2_f32, swiglu_f32, geglu_f32, softmax_f32, vec_add, vec_fma */
+        double rref[256];
+        double ss = 0.0;
+        for (size_t i = 0; i < n; i++) ss += (double)ua[i] * (double)ua[i];
+        double inv = 1.0 / sqrt(ss / (double)n + 1e-5);
+        for (size_t i = 0; i < n; i++) rref[i] = (double)ua[i] * inv * (double)ud[i];
+        k->rmsnorm_f32(uc, ua, ud, n, 1e-5f);
+        CHECK_COND(vec_max_rel_err(uc, rref, n, NULL) < 1e-5,
+                   "[%s] unaligned rmsnorm_f32 failed", tag);
+
+        for (size_t i = 0; i < n; i++) rref[i] = (double)ua[i] / (1.0 + exp(-(double)ua[i]));
+        k->silu_f32(uc, ua, n);
+        CHECK_COND(vec_max_rel_err(uc, rref, n, NULL) < 1e-5,
+                   "[%s] unaligned silu_f32 failed", tag);
+
+        for (size_t i = 0; i < n; i++) rref[i] = ((double)ua[i] / (1.0 + exp(-(double)ua[i]))) * (double)ub[i];
+        k->swiglu_f32(uc, ua, ub, n);
+        CHECK_COND(vec_max_rel_err(uc, rref, n, NULL) < 1e-5,
+                   "[%s] unaligned swiglu_f32 failed", tag);
+
+        double mx = -DBL_MAX;
+        for (size_t i = 0; i < n; i++) if ((double)ua[i] > mx) mx = (double)ua[i];
+        double sm = 0.0;
+        for (size_t i = 0; i < n; i++) { rref[i] = exp((double)ua[i] - mx); sm += rref[i]; }
+        for (size_t i = 0; i < n; i++) rref[i] /= sm;
+        k->softmax_f32(uc, ua, n);
+        CHECK_COND(vec_max_rel_err(uc, rref, n, NULL) < 1e-5,
+                   "[%s] unaligned softmax_f32 failed", tag);
+
+        for (size_t i = 0; i < n; i++) rref[i] = (double)ua[i] + (double)ub[i];
+        k->vec_add_f32(uc, ua, ub, n);
+        CHECK_COND(vec_max_rel_err(uc, rref, n, NULL) < 1e-5,
+                   "[%s] unaligned vec_add_f32 failed", tag);
+
+        for (size_t i = 0; i < n; i++) rref[i] = (double)uc[i] + 0.375 * (double)ub[i];
+        k->vec_fma_scale_f32(uc, ub, n, 0.375f);
+        CHECK_COND(vec_max_rel_err(uc, rref, n, NULL) < 1e-5,
+                   "[%s] unaligned vec_fma_scale_f32 failed", tag);
+    }
+
+    /* 2. Unaligned f16 / bf16 (+2B) & quant blocks (+2B) & Q8_K (+4B) */
+    {
+        asmie_f16_t  *wf16  = (asmie_f16_t *)(slab_a + 2U);
+        asmie_bf16_t *wbf16 = (asmie_bf16_t *)(slab_d + 6U);
+        double ref_f16 = 0.0, ref_bf16 = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            float v = rng_f32(-1.5f, 1.5f);
+            wf16[i]  = asmie_f32_to_f16(v);
+            wbf16[i] = asmie_f32_to_bf16(v);
+            ref_f16  += (double)asmie_f16_to_f32(wf16[i]) * (double)ub[i];
+            ref_bf16 += (double)asmie_bf16_to_f32(wbf16[i]) * (double)ub[i];
+        }
+        float df16 = 0.0f, dbf16 = 0.0f;
+        k->vec_dot_f16(&df16, wf16, ub, n);
+        k->vec_dot_bf16(&dbf16, wbf16, ub, n);
+        CHECK_COND(vec_max_rel_err(&df16, &ref_f16, 1U, NULL) < 1e-5,
+                   "[%s] unaligned(+2B) vec_dot_f16 failed", tag);
+        CHECK_COND(vec_max_rel_err(&dbf16, &ref_bf16, 1U, NULL) < 1e-5,
+                   "[%s] unaligned(+6B) vec_dot_bf16 failed", tag);
+
+        double deq_ref[256];
+        for (size_t i = 0; i < n; i++) deq_ref[i] = (double)asmie_f16_to_f32(wf16[i]);
+        k->dequantize_row_f16(uc, wf16, n);
+        CHECK_COND(vec_max_rel_err(uc, deq_ref, n, NULL) < 1e-5,
+                   "[%s] unaligned(+2B) dequantize_row_f16 failed", tag);
+
+        /* Quantized blocks at +2B / +6B off 64B boundary */
+        asmie_block_q8_0_t *uq8w = (asmie_block_q8_0_t *)(slab_a + 2U);
+        asmie_block_q8_0_t *uq8x = (asmie_block_q8_0_t *)(slab_b + 6U);
+        asmie_block_q4_0_t *uq4w = (asmie_block_q4_0_t *)(slab_c + 2U);
+        asmie_block_q4_k_t *uq4k = (asmie_block_q4_k_t *)(slab_d + 2U);
+        fill_rand_q8_0(uq8w, n_q / 32U, 0);
+        fill_rand_q8_0(uq8x, n_q / 32U, 0);
+        fill_rand_q4_0(uq4w, n_q / 32U);
+        fill_rand_q4_k(uq4k, n_q / 256U);
+
+        double dw[256], dx[256];
+        ref_dequant_q8_0(dx, uq8x, n_q);
+
+        ref_dequant_q8_0(dw, uq8w, n_q);
+        double ref8 = 0.0, l1 = 0.0;
+        for (size_t i = 0; i < n_q; i++) { ref8 += dw[i] * dx[i]; l1 += fabs(dw[i] * dx[i]); }
+        float got8 = 0.0f;
+        k->vec_dot_q8_0_q8_0(&got8, uq8w, uq8x, n_q);
+        CHECK_COND(vec_max_rel_err_scaled(&got8, &ref8, 1U, l1, NULL) < 1e-5,
+                   "[%s] unaligned(+2B/+6B) vec_dot_q8_0_q8_0 failed", tag);
+
+        ref_dequant_q4_0(dw, uq4w, n_q);
+        double ref4 = 0.0; l1 = 0.0;
+        for (size_t i = 0; i < n_q; i++) { ref4 += dw[i] * dx[i]; l1 += fabs(dw[i] * dx[i]); }
+        float got4 = 0.0f;
+        k->vec_dot_q4_0_q8_0(&got4, uq4w, uq8x, n_q);
+        CHECK_COND(vec_max_rel_err_scaled(&got4, &ref4, 1U, l1, NULL) < 1e-5,
+                   "[%s] unaligned(+2B/+6B) vec_dot_q4_0_q8_0 failed", tag);
+
+        ref_dequant_q4_k(dw, uq4k, n_q);
+        double ref4k = 0.0; l1 = 0.0;
+        for (size_t i = 0; i < n_q; i++) { ref4k += dw[i] * dx[i]; l1 += fabs(dw[i] * dx[i]); }
+        float got4k = 0.0f;
+        k->vec_dot_q4_k_q8_0(&got4k, uq4k, uq8x, n_q);
+        CHECK_COND(vec_max_rel_err_scaled(&got4k, &ref4k, 1U, l1, NULL) < 1e-5,
+                   "[%s] unaligned(+2B/+6B) vec_dot_q4_k_q8_0 failed", tag);
+
+        /* Unaligned TQ1_58 LUT (+4B) & tile (+2B) */
+        asmie_lut_block_tq1_58_t *ulut = (asmie_lut_block_tq1_58_t *)(slab_a + 4U);
+        asmie_block_tq1_58_t     *utq  = (asmie_block_tq1_58_t *)(slab_c + 2U);
+        float *ux_in = (float *)(slab_b + 12U);
+        fill_rand_f32(ux_in, 128U, -2.0f, 2.0f);
+        fill_rand_tq1_58(utq, 1U, 0);
+        k->lut_build_tq1_58(ulut, ux_in, 128U);
+        double ref_tq = ref_dot_tq1_58_row_lut(utq, ulut, 128U);
+        float got_tq = 0.0f;
+        k->vec_dot_tq1_58_lut(&got_tq, utq, ulut, 128U);
+        CHECK_COND(vec_max_rel_err(&got_tq, &ref_tq, 1U, NULL) < 1e-5,
+                   "[%s] unaligned(+2B/+4B) vec_dot_tq1_58_lut failed", tag);
+    }
+
+    /* 3. Strict +1, +2, +3 BYTE misalignment on byte-addressable kernels (I8 quant & I8 FlashAttn) */
+    {
+        float *uq_in = (float *)(slab_d + 4096U + 4U);
+        fill_rand_f32(uq_in, 128U, -1.5f, 1.5f);
+        for (size_t boff = 1U; boff <= 3U; boff++) {
+            int8_t *dst_i8 = (int8_t *)(slab_c + 4096U + boff);
+            float sc_i8 = 0.0f;
+            k->quantize_row_i8(dst_i8, &sc_i8, uq_in, 67U);
+            float amax = 0.0f;
+            for (size_t i = 0; i < 67U; i++) if (fabsf(uq_in[i]) > amax) amax = fabsf(uq_in[i]);
+            CHECK_COND(fabsf(sc_i8 - (amax / 127.0f)) < 1e-5f,
+                       "[%s] quantize_row_i8 byte offset +%zu scale mismatch", tag, boff);
+
+            /* FlashAttention I8 KV cache at +1/+2/+3 byte offset! */
+            uint32_t hd = 64U, kv_len = 17U;
+            uint32_t stride = 67U; /* odd stride forces odd byte addresses on every slot! */
+            int8_t *kc = (int8_t *)(slab_a + 4096U + boff);
+            int8_t *vc = (int8_t *)(slab_b + 4096U + boff);
+            float ksc[17], vsc[17], scratch[128], aout[64];
+            double aref[64];
+            for (uint32_t t = 0; t < kv_len; t++) {
+                ksc[t] = rng_f32(0.01f, 0.2f);
+                vsc[t] = rng_f32(0.01f, 0.2f);
+                for (uint32_t d = 0; d < hd; d++) {
+                    kc[t * stride + d] = (int8_t)rng_i32(-127, 127);
+                    vc[t * stride + d] = (int8_t)rng_i32(-127, 127);
+                }
+            }
+            asmie_attn_params_t ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.k_cache = kc; ap.v_cache = vc;
+            ap.k_scales = ksc; ap.v_scales = vsc;
+            ap.scratch = scratch;
+            ap.kv_len = kv_len; ap.head_dim = hd; ap.v_head_dim = hd;
+            ap.kv_stride_bytes = stride; ap.kv_dtype = (uint32_t)ASMIE_DTYPE_I8;
+            ap.scale = 1.0f / sqrtf((float)hd);
+            ref_flash_attn_fp64(aref, uq_in, &ap);
+            k->flash_attn_head_f32(aout, uq_in, &ap);
+            CHECK_COND(vec_max_rel_err(aout, aref, hd, NULL) < 1e-5,
+                       "[%s] flash_attn(I8, byte_off=+%zu, stride=67) failed", tag, boff);
+        }
+    }
+
+    free(slab_a); free(slab_b); free(slab_c); free(slab_d);
+}
+
+/* ============================================================================
+ * 12d. Edge Cases: Denormals, -0.0f, eps=0.0f, Extreme Ranges, NaN/Inf Safety
+ * ============================================================================ */
+
+static void test_edge_special_ieee754(const asmie_kops_t *k, const char *tag) {
+    const float pos_denorm = asmie_bits_to_f32(UINT32_C(0x00000001));
+    const float neg_denorm = asmie_bits_to_f32(UINT32_C(0x80000001));
+    const float neg_zero   = asmie_bits_to_f32(UINT32_C(0x80000000));
+    const float f_qnan     = asmie_bits_to_f32(UINT32_C(0x7FC00000));
+    const float f_pinf     = asmie_bits_to_f32(UINT32_C(0x7F800000));
+    const float f_ninf     = asmie_bits_to_f32(UINT32_C(0xFF800000));
+
+    float x[128], w[128], b[128], out[128];
+    double ref[128];
+
+    /* 1. All-zero & -0.0f vectors: norms, quantizers, LUT must return finite zeros */
+    for (size_t i = 0; i < 128U; i++) {
+        x[i] = (i & 1U) ? neg_zero : 0.0f;
+        w[i] = 1.0f;
+        b[i] = 0.0f;
+    }
+    k->rmsnorm_f32(out, x, w, 128U, 1e-5f);
+    int all_z = 1;
+    for (size_t i = 0; i < 128U; i++) if (!isfinite(out[i]) || out[i] != 0.0f) all_z = 0;
+    CHECK_COND(all_z, "[%s] rmsnorm_f32(all-zero) non-zero/non-finite", tag);
+
+    k->layernorm_f32(out, x, w, b, 128U, 1e-5f);
+    all_z = 1;
+    for (size_t i = 0; i < 128U; i++) if (!isfinite(out[i]) || out[i] != 0.0f) all_z = 0;
+    CHECK_COND(all_z, "[%s] layernorm_f32(all-zero) non-zero/non-finite", tag);
+
+    asmie_block_q8_0_t q8[4];
+    k->rmsnorm_quant_q8_0(q8, x, w, 128U, 1e-5f);
+    CHECK_COND(asmie_f16_to_f32(q8[0].d) == 0.0f && q8[0].qs[0] == 0,
+               "[%s] rmsnorm_quant_q8_0(all-zero) non-zero", tag);
+
+    k->quantize_row_q8_0(q8, x, 128U);
+    CHECK_COND(asmie_f16_to_f32(q8[0].d) == 0.0f && q8[0].qs[0] == 0,
+               "[%s] quantize_row_q8_0(all-zero) non-zero", tag);
+
+    asmie_block_q8_k_t q8k[1];
+    float x256[256];
+    memset(x256, 0, sizeof(x256));
+    k->quantize_row_q8_k(q8k, x256, 256U);
+    CHECK_COND(q8k[0].d == 0.0f && q8k[0].qs[0] == 0 && q8k[0].bsums[0] == 0,
+               "[%s] quantize_row_q8_k(all-zero) non-zero", tag);
+
+    int8_t qi8[128];
+    float sc = 99.0f;
+    k->quantize_row_i8(qi8, &sc, x, 128U);
+    CHECK_COND(sc == 0.0f && qi8[0] == 0, "[%s] quantize_row_i8(all-zero) non-zero", tag);
+
+    asmie_lut_block_tq1_58_t lut;
+    k->lut_build_tq1_58(&lut, x, 128U);
+    CHECK_COND(lut.d == 0.0f && lut.lut[0][0] == 0 && lut.lut[63][8] == 0,
+               "[%s] lut_build_tq1_58(all-zero) non-zero", tag);
+
+    /* 2. Denormal inputs (+/- 1.4e-45f) must never cause NaN/Inf in norms or quantizers */
+    for (size_t i = 0; i < 128U; i++) {
+        x[i] = (i & 1U) ? neg_denorm : pos_denorm;
+        w[i] = 1.25f;
+    }
+    k->rmsnorm_f32(out, x, w, 128U, 1e-5f);
+    int fin_ok = 1;
+    for (size_t i = 0; i < 128U; i++) if (!isfinite(out[i])) fin_ok = 0;
+    CHECK_COND(fin_ok, "[%s] rmsnorm_f32(denormals) produced non-finite", tag);
+
+    k->layernorm_f32(out, x, w, NULL, 128U, 1e-5f);
+    fin_ok = 1;
+    for (size_t i = 0; i < 128U; i++) if (!isfinite(out[i])) fin_ok = 0;
+    CHECK_COND(fin_ok, "[%s] layernorm_f32(denormals) produced non-finite", tag);
+
+    k->quantize_row_q8_0(q8, x, 128U);
+    CHECK_COND(isfinite(asmie_f16_to_f32(q8[0].d)),
+               "[%s] quantize_row_q8_0(denormals) non-finite scale", tag);
+
+    k->quantize_row_i8(qi8, &sc, x, 128U);
+    CHECK_COND(isfinite(sc), "[%s] quantize_row_i8(denormals) non-finite scale", tag);
+
+    k->lut_build_tq1_58(&lut, x, 128U);
+    CHECK_COND(isfinite(lut.d), "[%s] lut_build_tq1_58(denormals) non-finite scale", tag);
+
+    /* 3. eps = 0.0f on non-zero vectors must match FP64 within 1e-5 */
+    for (size_t i = 0; i < 64U; i++) {
+        x[i] = -2.0f + 0.07f * (float)i;
+        w[i] = 0.5f + 0.02f * (float)i;
+    }
+    {
+        double ss = 0.0, mu = 0.0, var = 0.0;
+        for (size_t i = 0; i < 64U; i++) { ss += (double)x[i] * (double)x[i]; mu += (double)x[i]; }
+        mu /= 64.0;
+        double inv_rms = 1.0 / sqrt(ss / 64.0);
+        for (size_t i = 0; i < 64U; i++) ref[i] = (double)x[i] * inv_rms * (double)w[i];
+        k->rmsnorm_f32(out, x, w, 64U, 0.0f);
+        CHECK_COND(vec_max_rel_err(out, ref, 64U, NULL) < 1e-5,
+                   "[%s] rmsnorm_f32(eps=0) rel_err=%.3e", tag, vec_max_rel_err(out, ref, 64U, NULL));
+
+        for (size_t i = 0; i < 64U; i++) { double d = (double)x[i] - mu; var += d * d; }
+        double inv_std = 1.0 / sqrt(var / 64.0);
+        for (size_t i = 0; i < 64U; i++) ref[i] = ((double)x[i] - mu) * inv_std * (double)w[i];
+        k->layernorm_f32(out, x, w, NULL, 64U, 0.0f);
+        CHECK_COND(vec_max_rel_err(out, ref, 64U, NULL) < 1e-5,
+                   "[%s] layernorm_f32(eps=0) rel_err=%.3e", tag, vec_max_rel_err(out, ref, 64U, NULL));
+    }
+
+    /* 4. Extreme activation inputs & extreme softmax stability */
+    {
+        static const float ext[16] = {
+            -100.0f, -50.0f, -20.0f, -10.0f, -1.0f, -1e-6f, -0.0f, 0.0f,
+            1e-6f, 1.0f, 10.0f, 20.0f, 50.0f, 100.0f, -1e-30f, 1e-30f
+        };
+        float up[16];
+        for (size_t i = 0; i < 16U; i++) up[i] = 1.5f;
+
+        k->silu_f32(out, ext, 16U);
+        for (size_t i = 0; i < 16U; i++) {
+            double v = (double)ext[i];
+            ref[i] = (v >= 0.0) ? (v / (1.0 + exp(-v))) : (v * exp(v) / (1.0 + exp(v)));
+        }
+        CHECK_COND(vec_max_rel_err(out, ref, 16U, NULL) < 1e-5,
+                   "[%s] silu_f32(extreme) failed", tag);
+
+        k->gelu_f32(out, ext, 16U);
+        const double c_sqrt_2_pi = 0.79788456080286535588;
+        for (size_t i = 0; i < 16U; i++) {
+            double v = (double)ext[i];
+            double inner = c_sqrt_2_pi * (v + 0.044715 * v * v * v);
+            ref[i] = 0.5 * v * (1.0 + tanh(inner));
+        }
+        CHECK_COND(vec_max_rel_err(out, ref, 16U, NULL) < 1e-5,
+                   "[%s] gelu_f32(extreme) failed", tag);
+
+        k->relu2_f32(out, ext, 16U);
+        for (size_t i = 0; i < 16U; i++) ref[i] = (ext[i] > 0.0f) ? ((double)ext[i] * (double)ext[i]) : 0.0;
+        CHECK_COND(vec_max_rel_err(out, ref, 16U, NULL) < 1e-5,
+                   "[%s] relu2_f32(extreme) failed", tag);
+
+        k->swiglu_f32(out, ext, up, 16U);
+        fin_ok = 1;
+        for (size_t i = 0; i < 16U; i++) if (!isfinite(out[i])) fin_ok = 0;
+        CHECK_COND(fin_ok, "[%s] swiglu_f32(extreme) produced non-finite", tag);
+
+        k->geglu_f32(out, ext, up, 16U);
+        fin_ok = 1;
+        for (size_t i = 0; i < 16U; i++) if (!isfinite(out[i])) fin_ok = 0;
+        CHECK_COND(fin_ok, "[%s] geglu_f32(extreme) produced non-finite", tag);
+
+        /* Softmax on all -1e6f, all +1e6f, and single-element -1e9f */
+        for (size_t i = 0; i < 16U; i++) x[i] = -1e6f;
+        k->softmax_f32(out, x, 16U);
+        double sum1 = 0.0;
+        for (size_t i = 0; i < 16U; i++) sum1 += (double)out[i];
+        CHECK_COND(fabs(sum1 - 1.0) < 1e-5, "[%s] softmax_f32(all -1e6) sum=%.6f", tag, sum1);
+
+        for (size_t i = 0; i < 16U; i++) x[i] = 1e6f;
+        k->softmax_f32(out, x, 16U);
+        sum1 = 0.0;
+        for (size_t i = 0; i < 16U; i++) sum1 += (double)out[i];
+        CHECK_COND(fabs(sum1 - 1.0) < 1e-5, "[%s] softmax_f32(all +1e6) sum=%.6f", tag, sum1);
+
+        x[0] = -1e9f;
+        k->softmax_f32(out, x, 1U);
+        CHECK_COND(fabsf(out[0] - 1.0f) < 1e-6f, "[%s] softmax_f32(n=1, -1e9) got=%.6f", tag, (double)out[0]);
+    }
+
+    /* 5. NaN / +Inf / -Inf non-crash & sanitizer resilience on pure FP32 kernels */
+    {
+        float spec[16] = {
+            f_qnan, f_pinf, f_ninf, 0.0f, -0.0f, 1.0f, -1.0f, 1e30f,
+            -1e30f, pos_denorm, neg_denorm, 0.5f, -0.5f, 2.0f, -2.0f, 3.0f
+        };
+        float ones[16];
+        for (size_t i = 0; i < 16U; i++) ones[i] = 1.0f;
+        float dot_r = 0.0f;
+        k->vec_dot_f32(&dot_r, spec, ones, 16U);
+        k->rmsnorm_f32(out, spec, ones, 16U, 1e-5f);
+        k->layernorm_f32(out, spec, ones, NULL, 16U, 1e-5f);
+        k->silu_f32(out, spec, 16U);
+        k->gelu_f32(out, spec, 16U);
+        k->relu2_f32(out, spec, 16U);
+        k->softmax_f32(out, spec, 16U);
+        k->vec_add_f32(out, spec, ones, 16U);
+        k->vec_fma_scale_f32(out, ones, 16U, 0.5f);
+        CHECK_MSG(isnan(dot_r) || !isfinite(dot_r),
+                  "NaN/Inf FP32 kernels completed without crash or sanitizer error");
+    }
+}
+
+/* ============================================================================
+ * 12e. Dtype Metadata & GGUF TQ1_0 / TQ2_0 Interop Checks
+ * ============================================================================ */
+
+static void test_dtype_metadata_and_tq12(void) {
+    for (int d = 0; d < (int)ASMIE_DTYPE_COUNT; d++) {
+        asmie_dtype_t dt = (asmie_dtype_t)d;
+        const asmie_dtype_info_t *info = asmie_dtype_info(dt);
+        CHECK_COND(info != NULL && info->name != NULL && info->block_size >= 1U && info->type_size >= 1U,
+                   "asmie_dtype_info(%d) invalid", d);
+        CHECK_COND(asmie_dtype_name(dt) != NULL, "asmie_dtype_name(%d) NULL", d);
+        CHECK_COND(asmie_dtype_row_bytes(dt, 0U) == 0U,
+                   "asmie_dtype_row_bytes(%s, 0) != 0", asmie_dtype_name(dt));
+        if (info) {
+            CHECK_COND(asmie_dtype_row_bytes(dt, info->block_size) == info->type_size,
+                       "asmie_dtype_row_bytes(%s, bs=%u) got %zu expected %u",
+                       info->name, info->block_size,
+                       asmie_dtype_row_bytes(dt, info->block_size), info->type_size);
+        }
+    }
+
+    /* Specific block geometry assertions for TQ1_0, TQ2_0, TQ1_58, Q4_K, Q6_K, Q8_K */
+    const asmie_dtype_info_t *tq1 = asmie_dtype_info(ASMIE_DTYPE_TQ1_0);
+    const asmie_dtype_info_t *tq2 = asmie_dtype_info(ASMIE_DTYPE_TQ2_0);
+    CHECK_COND(tq1 && tq1->block_size == 256U && tq1->type_size == 54U && tq1->is_quant == 1U,
+               "TQ1_0 metadata mismatch (%d)", 0);
+    CHECK_COND(tq2 && tq2->block_size == 256U && tq2->type_size == 66U && tq2->is_quant == 1U,
+               "TQ2_0 metadata mismatch (%d)", 0);
+    CHECK_COND(asmie_dtype_row_bytes(ASMIE_DTYPE_TQ1_0, 512U) == 108U,
+               "TQ1_0 row_bytes(512) != 108 (%zu)", asmie_dtype_row_bytes(ASMIE_DTYPE_TQ1_0, 512U));
+    CHECK_COND(asmie_dtype_row_bytes(ASMIE_DTYPE_TQ2_0, 512U) == 132U,
+               "TQ2_0 row_bytes(512) != 132 (%zu)", asmie_dtype_row_bytes(ASMIE_DTYPE_TQ2_0, 512U));
+
+    /* Out-of-range dtype must not crash */
+    CHECK_COND(asmie_dtype_row_bytes(ASMIE_DTYPE_COUNT, 64U) == 0U,
+               "out-of-range dtype_row_bytes != 0 (%d)", 0);
+    CHECK_COND(asmie_dtype_name(ASMIE_DTYPE_COUNT) != NULL,
+               "out-of-range dtype_name returned NULL (%d)", 0);
+}
+
+/* ============================================================================
  * 13. Cross-ISA Equivalence Suite Runner
  * ============================================================================ */
 
 static void run_backend_suite(const asmie_kops_t *k, const asmie_kops_t *k_port,
                               const char *tag) {
+    g_rng = UINT64_C(0x9E3779B97F4A7C15);
     printf("  [ISA] Testing backend '%s' (tag=%s, isa=0x%llx)\n",
            k->backend_name ? k->backend_name : "(null)", tag,
            (unsigned long long)k->active_isa);
@@ -2128,6 +2843,9 @@ static void run_backend_suite(const asmie_kops_t *k, const asmie_kops_t *k_port,
     test_flash_attention(k, tag);
     test_ssm_scan(k, k_port, tag);
     test_spin_barrier(k, tag);
+    test_edge_zero_length(k, tag);
+    test_edge_unaligned_pointers(k, tag);
+    test_edge_special_ieee754(k, tag);
 }
 
 static void test_fp16_bf16_inline_converters(void) {
@@ -2176,6 +2894,7 @@ int main(void) {
            cpu.arch_name, cpu.num_cores, (unsigned long long)cpu.isa_flags);
 
     test_fp16_bf16_inline_converters();
+    test_dtype_metadata_and_tq12();
 
     /* 1. Portable freestanding C99 reference */
     asmie_kops_t k_portable;

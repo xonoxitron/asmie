@@ -25,7 +25,7 @@
 #  if ASMIE_OS_LINUX
 #    include <stdio.h>
 #    include <unistd.h>
-#    if ASMIE_ARCH_AARCH64 || ASMIE_ARCH_RISCV64 || ASMIE_ARCH_RISCV32
+#    if ASMIE_ARCH_AARCH64 || ASMIE_ARCH_ARM32 || ASMIE_ARCH_RISCV64 || ASMIE_ARCH_RISCV32
 #      include <sys/auxv.h>
 #    endif
 #  elif ASMIE_OS_MACOS
@@ -232,9 +232,9 @@ static uint64_t asmie_aarch64_probe_isa(void) {
         }
         if ((hwcap & (1UL << 22)) != 0UL) { /* HWCAP_SVE */
             flags |= ASMIE_ISA_ARM64_SVE;
-        }
-        if ((hwcap2 & (1UL << 1)) != 0UL) { /* HWCAP2_SVE2 */
-            flags |= ASMIE_ISA_ARM64_SVE2;
+            if ((hwcap2 & (1UL << 1)) != 0UL) { /* HWCAP2_SVE2 (requires SVE) */
+                flags |= ASMIE_ISA_ARM64_SVE2;
+            }
         }
         if ((hwcap2 & (1UL << 13)) != 0UL) { /* HWCAP2_I8MM */
             flags |= ASMIE_ISA_ARM64_I8MM;
@@ -306,6 +306,20 @@ static uint64_t asmie_arm32_probe_isa(void) {
 #endif
 #ifdef __ARM_NEON
     flags |= ASMIE_ISA_ARM_NEON32;
+#endif
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+    {
+#  ifndef AT_HWCAP
+#    define AT_HWCAP 16
+#  endif
+        unsigned long hwcap = getauxval(AT_HWCAP);
+        if ((hwcap & (1UL << 6)) != 0UL) { /* HWCAP_VFP */
+            flags |= ASMIE_ISA_ARM_VFP_F32;
+        }
+        if ((hwcap & (1UL << 12)) != 0UL) { /* HWCAP_NEON */
+            flags |= ASMIE_ISA_ARM_NEON32;
+        }
+    }
 #endif
     return flags;
 }
@@ -468,7 +482,8 @@ void asmie_cpu_get_info(asmie_cpu_info_t *out) {
     out->l1d_bytes  = 65536U;
     out->l2_bytes   = 524288U;
     out->vlen_bytes = 16U;
-    if ((isa & ASMIE_ISA_ARM64_SVE2) != 0U) {
+    if ((isa & (ASMIE_ISA_ARM64_SVE | ASMIE_ISA_ARM64_SVE2)) ==
+        (ASMIE_ISA_ARM64_SVE | ASMIE_ISA_ARM64_SVE2)) {
         name = "aarch64-sve2";
     } else if ((isa & ASMIE_ISA_ARM64_I8MM) != 0U) {
         name = "aarch64-neon-i8mm";
@@ -477,7 +492,7 @@ void asmie_cpu_get_info(asmie_cpu_info_t *out) {
     } else {
         name = "aarch64-neon";
     }
-#elif ASMIE_ARCH_ARM_CORTEX_M || ASMIE_ARCH_ARM32
+#elif ASMIE_ARCH_ARM_CORTEX_M
     out->cacheline_bytes = 32U;
     if ((isa & ASMIE_ISA_ARM_MVE) != 0U) {
         out->vlen_bytes = 16U;
@@ -488,6 +503,19 @@ void asmie_cpu_get_info(asmie_cpu_info_t *out) {
     } else {
         out->vlen_bytes = 4U;
         name = "cortex-m0plus-thumb";
+    }
+#elif ASMIE_ARCH_ARM32
+    out->l1d_bytes       = 32768U;
+    out->cacheline_bytes = 64U;
+    if ((isa & ASMIE_ISA_ARM_NEON32) != 0U) {
+        out->vlen_bytes = 16U;
+        name = "armv7-neon";
+    } else if ((isa & ASMIE_ISA_ARM_DSP) != 0U) {
+        out->vlen_bytes = 4U;
+        name = "armv7-dsp";
+    } else {
+        out->vlen_bytes = 4U;
+        name = "armv7-scalar";
     }
 #elif ASMIE_ARCH_RISCV64 || ASMIE_ARCH_RISCV32
     if ((isa & ASMIE_ISA_RV_RVV_1_0) != 0U) {

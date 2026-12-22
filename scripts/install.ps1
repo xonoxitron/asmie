@@ -175,6 +175,12 @@ if ($Toolchain -eq "msvc") {
 & cmake @InstallArgs
 if ($LASTEXITCODE -ne 0) { throw "ASMIE install failed." }
 
+$InstalledDll = if (Test-Path (Join-Path $Prefix "bin\libasmie.dll")) {
+    Join-Path $Prefix "bin\libasmie.dll"
+} else {
+    Join-Path $Prefix "bin\asmie.dll"
+}
+
 Write-Info "ASMIE installed successfully!"
 Write-Host ""
 Write-Host "  CLI executable : $(Join-Path $Prefix 'bin\asmie-cli.exe')"
@@ -186,5 +192,5 @@ Write-Host "    `$env:Path = `"$(Join-Path $Prefix 'bin');`$env:Path`""
 Write-Host "    asmie-cli --info"
 Write-Host ""
 Write-Host "  Python zero-pip binding:"
-Write-Host "    `$env:ASMIE_LIB_PATH = `"$(Join-Path $Prefix 'bin\libasmie.dll')`""
+Write-Host "    `$env:ASMIE_LIB_PATH = `"$InstalledDll`""
 Write-Host "    python bindings\python\asmie.py --info"

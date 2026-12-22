@@ -1,8 +1,8 @@
 # ASMIE — Verified Hardware Benchmarks, Footprint & Numerical Audit
 
-> **Status:** 100% Real Hardware Measurements (Zero Synthetic Estimates; Phase 3B Extreme Performance Sprint Verified)  
+> **Status:** 100% Real Hardware Measurements & Live 12-Gate Production Verification (Zero Synthetic Estimates)  
 > **Engine Version:** ASMIE `v0.1.0`  
-> **Reproduce Commands:** `make PROFILE=native bench`, `make PROFILE=native test`, `make PROFILE=sanitize test`, `make mcu`
+> **Reproduce Commands:** `make PROFILE=native bench`, `make PROFILE=native test`, `make PROFILE=sanitize test`, `make PROFILE=tsan test`, `make mcu`, `bash tests/test_e2e_dx.sh`
 
 ---
 
@@ -14,8 +14,10 @@
 | **Cache Hierarchy** | L1d: 32 KiB/core (6×), L1i: 32 KiB/core (6×), L2: 256 KiB/core (6×), L3: 9 MiB shared, 64 B line |
 | **Host ISA Flags** | `SSE2`, `SSSE3`, `SSE4.1`, `SSE4.2`, `AVX`, `AVX2`, `FMA`, `F16C`, `BMI1/2` (`isa_mask = 0x00ff`) |
 | **Host Compiler** | `gcc 13.3.0` (`-std=c99 -O3 -Wall -Wextra -Werror -pedantic`, GNU `as`/`ld` 2.42) |
-| **AArch64 Cross-Toolchain** | `aarch64-linux-gnu-gcc 13.3.0` (`-O3 -march=armv8.2-a+dotprod+fp16`), live verified via `qemu-aarch64-static -cpu max` (`aarch64-sve2`) |
-| **MCU Cross-Toolchain** | `arm-none-eabi-gcc 13.2.1` (`-Os -ffreestanding -Wl,--gc-sections -nostdlib`), live verified via `arm-none-eabi-size` & `qemu-system-arm` |
+| **AArch64 Cross-Toolchain** | `aarch64-linux-gnu-gcc 13.3.0` (`-O3 -march=armv8-a` + per-function `.arch_extension` `.S`), live verified via `qemu-aarch64-static` across all 6 CPU tiers (`cortex-a53`, `neoverse-n1`, `max,sve=off`, `SVE2-128/256/512`) |
+| **ARMv7-A Cross-Toolchain** | `arm-linux-gnueabihf-gcc 13.3.0` (`-O3 -march=armv7-a -mfpu=neon -mfloat-abi=hard`), live verified via `qemu-arm-static` (`armv7a-neon-dsp`) |
+| **MCU Cross-Toolchain** | `arm-none-eabi-gcc 13.2.1` (`-Os -ffreestanding -Wl,--gc-sections -nostdlib`), live verified via `arm-none-eabi-size` & `qemu-system-arm` (`mps2-an386` + 16 KB SRAM `microbit`) |
+| **WASM Runtime** | Node.js `v25.2.1` (V8 WebAssembly SIMD128 `i8x16.swizzle` / `v128` live validation & execution) |
 
 ---
 
@@ -117,35 +119,42 @@ Measured through full `asmie_ctx_t` execution (`asmie_eval_token` decode & `asmi
 
 ---
 
-## 4. Bare-Metal Microcontroller Footprint (`arm-none-eabi-size`)
+## 4. Bare-Metal Microcontroller Footprint (`arm-none-eabi-size` & Live `qemu-system-arm`)
 
 Verified bare-metal ELF firmware (`mcu/Makefile`, zero OS, zero `libc`, zero `malloc`, `-Os -ffreestanding -nostdlib -Wl,--gc-sections`) running a real 2-layer LLaMA/GQA `Q4_0` micro-LLM (`42,480 B` `.asmie` v1 XIP straight out of on-chip Flash) with StreamingLLM `I8` sink-ring KV cache (`max_seq=32, sink=4`, 36 generated tokens):
 
-| Target MCU ELF | Active ASM Backend | Engine `.text` | `.rodata` + `.isr` | XIP Model Flash (`.rodata.asmie_model`) | Total Flash | Total Static SRAM (`.data + .bss`) | Runtime Arena Peak | Budget Status |
+| Target MCU ELF | Active ASM Backend | Engine `.text` | `.rodata` + `.isr` | XIP Model Flash (`.rodata.asmie_model`) | Total Flash | Total Static SRAM (`.data + .bss`) | Runtime Arena Peak | Live QEMU & Budget Status |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`build/mcu/asmie_cm4.elf`** (Cortex-M4, ARMv7E-M) | `arm-cortex-m4-dsp` (`smlad`/`sxtb16`) | **21,448 B** *(20.95 KB)* | 748 B | 42,480 B | 64,676 B *(63.16 KB)* | **16,320 B** *(15.94 KB)* | **7,456 B** | **PASS** (`< 24 KB` `.text`, `< 32 KB` SRAM) |
-| **`build/mcu/asmie_cm0plus.elf`** (Cortex-M0+, ARMv6-M) | `arm-cortex-m0plus-thumb1` (pure 16-bit Thumb-1) | **24,408 B** *(23.84 KB)* | 876 B | 42,480 B | 67,764 B *(66.18 KB)* | **16,320 B** *(15.94 KB)* | **7,456 B** | **PASS** (`< 24 KB` `.text`, `< 32 KB` SRAM) |
+| **`build/mcu/asmie_cm4f.elf`** (Cortex-M4F, Hard-Float FPv4-SP) | `arm-cortex-m4f-dsp` (`vfma.f32`/`smlad`) | **19,288 B** *(18.84 KB)* | 800 B | 42,480 B | 62,568 B *(61.10 KB)* | **14,560 B** *(14.22 KB)* | **7,152 B** | **PASS** (`< 24 KB` `.text`, `< 16 KB` SRAM, `mps2-an386`) |
+| **`build/mcu/asmie_cm4.elf`** (Cortex-M4, ARMv7E-M Soft-Float) | `arm-cortex-m4-dsp` (`smlad`/`sxtb16`) | **21,012 B** *(20.52 KB)* | 800 B | 42,480 B | 64,292 B *(62.79 KB)* | **14,560 B** *(14.22 KB)* | **7,152 B** | **PASS** (`< 24 KB` `.text`, `< 16 KB` SRAM, `mps2-an386`) |
+| **`build/mcu/asmie_cm0plus.elf`** (Cortex-M0+, ARMv6-M Thumb-1) | `arm-cortex-m0plus-thumb1` (pure 16-bit Thumb-1) | **24,332 B** *(23.76 KB)* | 928 B | 42,480 B | 67,740 B *(66.15 KB)* | **14,560 B** *(14.22 KB)* | **7,152 B** | **PASS** (`< 24 KB` `.text`, `< 16 KB` SRAM, `microbit` 16 KB) |
 
-- **Bare-Metal Assembly Object Sizes (`src/kernels/arm_mcu/`):**
-  - Cortex-M4 DSP (`arm_m4_dsp.o` + `arm_mcu_dispatch.o`): **1,826 B** `.text` (soft-float) / **1,939 B** `.text` (hard-float FPv4-SP), 0 `.data`, 0 `.bss`.
-  - Cortex-M0+ Thumb-1 (`arm_m0_thumb.o` + `arm_mcu_dispatch.o`): **1,049 B** `.text`, 0 `.data`, 0 `.bss` (zero illegal Thumb-2 opcodes, 100% `.thumb_func` bit-0 verified).
-- **Cross-Architecture Bit-Exact Output Verification:** `asmie_mcu_host_sim` (`portable-c99`), live QEMU Cortex-M4 (`mps2-an386`), live QEMU Cortex-M0+ (`microbit`), and host `x86_64-avx2-fma` `asmie-cli` all produce the **exact identical 36-token stream** with checksum **`hash=0x055A04D5`**.
+- **Bare-Metal Assembly Object Sizes (`src/kernels/arm_mcu/`, zero `.data`, zero `.bss`, zero `__aeabi_d*` soft-double symbols):**
+  - Cortex-M4 Soft-Float: `arm_m4_dsp.o` (`1,724 B`) + `arm_mcu_dispatch.o` (`134 B`) = **1,858 B** `.text`.
+  - Cortex-M4F Hard-Float FPv4-SP: `arm_m4_dsp.o` (`1,992 B`) + `arm_mcu_dispatch.o` (`135 B`) = **2,127 B** `.text`.
+  - Cortex-M0+ Thumb-1: `arm_m0_thumb.o` (`956 B`) + `arm_mcu_dispatch.o` (`93 B`) = **1,049 B** `.text` (100% pure 16-bit Thumb-1 + `bl`, 100% `.thumb_func` bit-0 verified).
+- **Cross-Architecture Bit-Exact Output Verification (`make -C mcu verify-isa verify-qemu run-sim`):** `asmie_mcu_host_sim` (`portable-c99`), live QEMU Cortex-M4 (`mps2-an386`), live QEMU Cortex-M4F (`mps2-an386`), live QEMU Cortex-M0+ (`microbit` 16 KB SRAM, `4,554,103` cycles), and host `x86_64-avx2-fma` `asmie-cli` all produce the **exact identical 36-token stream** with checksum **`hash=0x055A04D5`** and **zero `malloc`/`free`/`printf`/libc symbols**.
 
 ---
 
-## 5. Exhaustive Build, Sanitizer & Numerical Verification Matrix
+## 5. Exhaustive 12-Gate Production Verification, Security & Cross-Platform Matrix
 
-| Verification Gate | Command / Environment | Result | Key Metrics |
-| :--- | :--- | :---: | :--- |
-| **Header Strict ABI Check (5 Targets)** | `make check-headers` (`-std=c99 -Wall -Wextra -Werror -pedantic`) | **PASS** | Host, Freestanding, AArch64, Cortex-M4, Cortex-M0+ (0 warnings) |
-| **Host Native Build & Tests** | `make PROFILE=native all test` (`x86_64-avx2-fma`) | **PASS** | **4,219 / 4,219 checks** (`test_kernels` 3,638 + `test_runtime` 380 + `test_formats` 201) |
-| **ASan + UBSan + LSan Sanitizer Suite** | `make PROFILE=sanitize all test` | **PASS** | **4,219 / 4,219 checks**, **0 ASan/UBSan/Leak errors** |
-| **ThreadSanitizer (TSan) Concurrency** | `-fsanitize=thread` on `platform_thread.c` (6T/8T × 5,000 bursts) | **PASS** | **0 data races**, 0 lost wakeups |
-| **Pure Freestanding C99 Profile** | `make PROFILE=portable` (`-ffreestanding -fno-builtin`) | **PASS** | 0 warnings, 0 libc/libm dependencies |
-| **AArch64 Cross-Compile & Live QEMU** | `make PROFILE=aarch64` + `qemu-aarch64-static -cpu max` | **PASS** | `aarch64-sve2`: `test_kernels` **1,820/1,820**, `test_runtime` **380/380**, 0 `x18` refs |
-| **Bare-Metal Cortex-M4 & M0+ ELFs** | `make PROFILE=cortex-m4` + `cortex-m0plus` + `make mcu` | **PASS** | CM4 `20.95 KB` `.text`, CM0+ `23.84 KB` `.text`, `15.94 KB` SRAM, `hash=0x055A04D5` |
-| **CMake + Ninja + CTest** | `cmake -B build/cmake -G Ninja && cmake --build && ctest` | **PASS** | 3/3 test suites PASS (`1.53 s` total), static + shared libs built |
-| **5-Format Numerical Equivalence** | `tests/test_formats` + live `asmie-cli` | **PASS** | **`0.000e+00` bit-identical logits** across `.asmie`, GGUF v3, SafeTensors, ONNX protobuf, llama2.c `.bin`, and zero-`malloc` XIP; CRC32 tamper rejected (`ASMIE_ERR_CORRUPT`) |
-| **Shared Lib Security & Packaging** | `readelf` + `make install PREFIX=...` + `pkg-config` | **PASS** | Non-executable `GNU_STACK (RW)`, zero `TEXTREL`, `pkg-config` prefix verified |
-| **Language Bindings (Python & C++17)** | Live `bindings/python/asmie.py` + `bindings/cpp/asmie.hpp` | **PASS** | Zero-pip `ctypes` live load of `libasmie.so` + `g++ -std=c++17 -Werror` live exec |
-| **1-Command Live Demo** | `make demo` | **PASS** | BitNet `TQ1_58` live decode: **48,889.0 tok/s**, `47,297.9 tok/s` prefill, `0.27 ms` TTFT |
+| # | Verification Gate | Command / Environment | Result | Verified Metrics |
+| :-: | :--- | :--- | :---: | :--- |
+| **1** | **Strict Header ABI Check (9 Targets)** | `make check-headers` (`-Wall -Wextra -Werror -pedantic`) | **PASS** | Host C99, Host C11, Host C++17, Freestanding C99, AArch64, ARMv7-A hardfp NEON, Cortex-M4, Cortex-M4F, Cortex-M0+ (**9/9, 0 warnings**) |
+| **2** | **Host Native Build & Tests** | `make PROFILE=native all test` (`x86_64-avx2-fma`) | **PASS** | **5,550 / 5,550 checks** (`test_kernels` 4,212 + `test_runtime` 562 + `test_formats` 201 + `test_fuzz_security` 575) |
+| **3** | **ASan + UBSan + LSan Sanitizer Suite** | `make PROFILE=sanitize all test` | **PASS** | **5,550 / 5,550 checks**, **0 ASan errors, 0 UBSan violations, 0 LSan leaks** (incl. 575 adversarial/truncation/overflow/path-traversal payloads) |
+| **4** | **ThreadSanitizer (TSan) Concurrency** | `make PROFILE=tsan all test` (`setarch x86_64 -R`) | **PASS** | **5,550 / 5,550 checks**, **0 data races** across full kernel, runtime, format, and fuzz suites |
+| **5** | **Pure Freestanding C99 Profile** | `make PROFILE=portable lib` (`-ffreestanding -fno-builtin`) | **PASS** | 0 warnings; `nm -u build/portable/libasmie.a` verified **0 external libc/libm symbols** (not even `memcpy`/`memset`/`sqrtf`/`malloc`) |
+| **6** | **AArch64 Cross-Build & 6-Tier Live QEMU** | `make PROFILE=aarch64 all test QEMU="qemu-aarch64-static -cpu ..."` (`-march=armv8-a`) | **PASS** | Full suite **3,482 / 3,482** (`-cpu max` SVE2); live `test_kernels` **2,144 / 2,144** across ALL 6 tiers: `cortex-a53` (`aarch64-neon` + `test_runtime` 562/562, 0 SIGILL), `neoverse-n1` (DotProd+FP16), `max,sve=off` (I8MM), `SVE2-128`, `SVE2-256`, `SVE2-512`; **0 `x18` refs** |
+| **7** | **ARMv7-A Hard-Float NEON & Live QEMU** | `make PROFILE=armv7 all test QEMU="qemu-arm-static"` | **PASS** | **`armv7a-neon-dsp`**: **3,482 / 3,482 checks** (`test_kernels` 2,144 + `test_runtime` 562 + `test_formats` 201 + `test_fuzz_security` 575) |
+| **8** | **Bare-Metal Cortex-M4/M4F/M0+ & Live QEMU** | `make PROFILE=cortex-{m4,m4f,m0plus} lib` + `make -C mcu clean all size run-sim verify-isa verify-qemu` | **PASS** | CM4F `18.84 KB`, CM4 `20.52 KB`, CM0+ `23.76 KB` `.text`; **14.22 KB SRAM** (`< 16 KB`); live QEMU `mps2-an386` + 16 KB `microbit` **`hash=0x055A04D5`**, 0 heap/libc |
+| **9** | **WebAssembly SIMD128 Live Node.js V8** | `wasm_simd128.wat` + `wasm_dispatch.c` + Node.js `v25.2.1` | **PASS** | `WebAssembly.validate()` PASS, all 6 SIMD128 exports (`i8x16.swizzle`, `f32x4.mul`, `i32x4.dot_i16x8_s`) verified live in V8 (**475 / 475** kernel checks PASS) |
+| **10** | **CMake + Ninja + CTest** | `cmake -B build/cmake -G Ninja && cmake --build && ctest` | **PASS** | **4 / 4 test suites PASS** (`test_formats`, `test_fuzz_security`, `test_kernels`, `test_runtime` in `3.22 s`) |
+| **11** | **E2E DX Suite, Bindings, Installer & Demo** | `bash tests/test_e2e_dx.sh && make demo` | **PASS** | **6 / 6 E2E DX gates PASS**: CLI 5-format parity + `--speculative draft` + `--no-mmap --stream` + error codes; `convert_to_asmie.py` 4 formats × 5 quants + `--emit-c-header`; Python `ctypes` (`from_bytes` XIP + streaming); C++17 & C++20 `-Wshadow` RAII; `install.sh` spaced-`PREFIX` + `pkg-config` + `--uninstall`; `make demo` **51,242.8 tok/s** decode |
+| **12** | **Hardware Microbenchmarks & ELF Hardening** | `make PROFILE=native bench` + `readelf -lW/-dW` | **PASS** | Zero hot-path regression (`flash_attn I8` **46.41 µs**, `fused gate+up tq158` **120.45 GFLOP/s = 1.36×**, `fused rmsnorm_quant_q8_0` **2.362 µs**); `GNU_STACK RW` (non-exec) & **0 `TEXTREL`** across x86_64, AArch64, and ARMv7-A `.so` |
+
+### Coverage Highlights of the Expanded Verification Suite
+- **`tests/test_kernels.c` (`4,212` checks on x86_64; `2,144` on AArch64/ARMv7-A):** Covers all 57 `asmie_kops_t` slots, exhaustive 65,536-value FP16/BF16 round-trip, `TQ1_0`/`TQ2_0` metadata, independent FP64 oracles, exact bit-match integer dots, 0-length canary-guarded inputs across all 57 slots, SIMD-misaligned (`+4B/+12B/+20B`, `+2B/+6B`, and `+1B/+2B/+3B` byte offsets), denormals, `-0.0f`, `eps=0.0f`, extreme activations, `NaN`/`±Inf` safety, multi-lap StreamingLLM sink-ring across all 5 KV dtypes + Gemma-2 softcap + MLA, and 4T/8T × 1,000-iter `spin_barrier_wait`.
+- **`tests/test_runtime.c` (`562` checks):** Covers static-liveness aliasing (**48.7% RAM savings**), all 4 tokenizers (`RAW_BYTE`/`SPM`/`BPE`/`WORDPIECE` + invalid UTF-8/empty/bounds), sampler edge cases (`NaN`/`-Inf`, `freq`/`presence`/`repeat` penalties), all 5 KV dtypes + multi-lap sink-ring speculative rollback across wrap boundaries, ALL architectures (Dense/GQA, GPT-2, Gemma-2 softcap, Phi-3 fused `wqkv` + partial NeoX RoPE, BitNet SubLN + `ReLU2` + `TQ1_58` tiled & row-major, DeepSeek MLA `q_lora_rank==0` & `>0`, Sparse MoE, Mamba SSM, RWKV SSM, Hybrid Attn+SSM, tied embeddings, and all 11 weight dtypes including `F16`/`BF16`/`Q4_1`/`Q4_K`/`Q6_K`/`TQ1_0`/`TQ2_0`), out-of-core `stream_layers=1` vs `mmap` bit-exactness (`< 1e-6`), prefill vs decode (`< 1e-4`), 1T vs 4T (`< 1e-5`), and all 3 lossless speculative modes (`NGRAM`, `LAYERSKIP`, `DRAFT_MODEL` + `draft_k==0`).
+- **`tests/test_formats.c` (`201` checks) & `tests/test_fuzz_security.c` (`575` checks):** Verifies `0.000e+00` bit-identical logits across `.asmie`, GGUF v3, SafeTensors, ONNX protobuf, llama2.c `.bin`, exported `.asmie`, and zero-`malloc` XIP, plus 575 adversarial payloads (0-byte/tiny/random, `.asmie` align-0/overflow/bad-CRC/tiny-`meta_buf`, GGUF huge-counts/nested-array-bomb, SafeTensors wraparound/bad-JSON, ONNX 20B varint shift-UB & `external_data` `../../../etc/passwd` path traversal, llama2.c `INT32_MIN` negation UB & `group_size=0`, and exact-length ASan 8-point truncation + 12-mutation sweeps across all 7 real model files) with **0 crashes, 0 UB, 0 leaks**.

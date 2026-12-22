@@ -108,13 +108,12 @@ static asmie_status_t parse_safetensors_header(const char *json, size_t json_len
                     fmt_json_skip_ws(&c);
                     while (c.p < c.end && *c.p != ']') {
                         int64_t dv = 0;
-                        if (!fmt_json_read_i64(&c, &dv) || dv < 0) {
+                        if (!fmt_json_read_i64(&c, &dv) || dv <= 0 ||
+                            dv > (int64_t)UINT32_MAX || raw_nd >= 4U) {
                             free(entries);
                             return ASMIE_ERR_FORMAT;
                         }
-                        if (raw_nd < 4U) {
-                            raw_shape[raw_nd++] = (uint32_t)dv;
-                        }
+                        raw_shape[raw_nd++] = (uint32_t)dv;
                         fmt_json_skip_ws(&c);
                         if (c.p < c.end && *c.p == ',') ++c.p;
                         fmt_json_skip_ws(&c);
@@ -166,9 +165,19 @@ static asmie_status_t parse_safetensors_header(const char *json, size_t json_len
                 for (d = rec.n_dims; d < 4U; ++d) {
                     rec.ne[d] = 1U;
                 }
+                if (count >= (size_t)FMT_MAX_TENSORS) {
+                    free(entries);
+                    return ASMIE_ERR_FORMAT;
+                }
                 if (count == cap) {
                     size_t ncap = (cap == 0U) ? 64U : (cap * 2U);
-                    st_entry_t *ne = (st_entry_t *)realloc(entries, ncap * sizeof(st_entry_t));
+                    size_t nbytes = 0U;
+                    st_entry_t *ne;
+                    if (ncap < cap || !fmt_size_mul_checked(ncap, sizeof(st_entry_t), &nbytes)) {
+                        free(entries);
+                        return ASMIE_ERR_OVERFLOW;
+                    }
+                    ne = (st_entry_t *)realloc(entries, nbytes);
                     if (!ne) {
                         free(entries);
                         return ASMIE_ERR_OOM;
@@ -183,6 +192,11 @@ static asmie_status_t parse_safetensors_header(const char *json, size_t json_len
         fmt_json_skip_ws(&c);
         if (c.p < c.end && *c.p == ',') ++c.p;
         fmt_json_skip_ws(&c);
+    }
+
+    if (!fmt_json_expect_char(&c, '}')) {
+        free(entries);
+        return ASMIE_ERR_FORMAT;
     }
 
     *entries_out = entries;
@@ -226,18 +240,27 @@ asmie_status_t asmie_load_safetensors(asmie_model_t *model_out,
     }
     data_base = 8U + hdr_len;
 
-    json_ptr = (const char *)fmt_io_map_or_null(io, 8U, (size_t)hdr_len);
-    if (!json_ptr) {
-        json_heap = (char *)malloc((size_t)hdr_len + 1U);
-        if (!json_heap) return ASMIE_ERR_OOM;
-        st = fmt_io_read_exact(io, 8U, json_heap, (size_t)hdr_len);
+    {
+        size_t hdr_sz = 0U;
+        if (!fmt_u64_to_size(hdr_len, &hdr_sz) || hdr_sz == SIZE_MAX) {
+            return ASMIE_ERR_OVERFLOW;
+        }
+        json_ptr = (const char *)fmt_io_map_or_null(io, 8U, hdr_sz);
+        if (!json_ptr) {
+            json_heap = (char *)malloc(hdr_sz + 1U);
+            if (!json_heap) return ASMIE_ERR_OOM;
+            st = fmt_io_read_exact(io, 8U, json_heap, hdr_sz);
+            if (st != ASMIE_OK) goto cleanup;
+            json_heap[hdr_sz] = '\0';
+            json_ptr = json_heap;
+        }
+        st = parse_safetensors_header(json_ptr, hdr_sz, &entries, &n_entries);
         if (st != ASMIE_OK) goto cleanup;
-        json_heap[hdr_len] = '\0';
-        json_ptr = json_heap;
     }
-
-    st = parse_safetensors_header(json_ptr, (size_t)hdr_len, &entries, &n_entries);
-    if (st != ASMIE_OK) goto cleanup;
+    if (n_entries == 0U) {
+        st = ASMIE_ERR_FORMAT;
+        goto cleanup;
+    }
 
     /* Load companion HuggingFace config.json if provided */
     if (opts && opts->config_json_path != NULL && opts->config_json_path[0] != '\0') {
@@ -246,18 +269,48 @@ asmie_status_t asmie_load_safetensors(asmie_model_t *model_out,
         if (st != ASMIE_OK) goto cleanup;
     }
 
-    /* Infer missing layer / expert dimensions from tensor names */
+    /* Validate every tensor's offsets & exact byte size and infer layer/expert dims */
     for (i = 0U; i < n_entries; ++i) {
         uint16_t lidx = ASMIE_LAYER_NONE, eidx = ASMIE_EXPERT_NONE;
         int is_sh = 0;
+        uint64_t tbytes = entries[i].end_off - entries[i].start_off;
+        uint64_t abs_off, expected_b = 0U;
+
+        if (entries[i].start_off > io->size - data_base) {
+            st = ASMIE_ERR_BOUNDS;
+            goto cleanup;
+        }
+        abs_off = data_base + entries[i].start_off;
+        if (tbytes > io->size - abs_off) {
+            st = ASMIE_ERR_BOUNDS;
+            goto cleanup;
+        }
+        if (!fmt_tensor_nbytes_checked(entries[i].dtype, entries[i].n_dims, entries[i].ne, &expected_b) ||
+            tbytes != expected_b) {
+            st = ASMIE_ERR_CORRUPT;
+            goto cleanup;
+        }
+
         fmt_map_tensor_name_to_role(entries[i].name, &lidx, &eidx, &is_sh);
-        if (lidx != ASMIE_LAYER_NONE && (uint32_t)lidx + 1U > model_out->cfg.n_layers) {
-            model_out->cfg.n_layers = (uint32_t)lidx + 1U;
+        if (lidx != ASMIE_LAYER_NONE) {
+            if ((uint32_t)lidx >= FMT_MAX_LAYERS) {
+                st = ASMIE_ERR_FORMAT;
+                goto cleanup;
+            }
+            if ((uint32_t)lidx + 1U > model_out->cfg.n_layers) {
+                model_out->cfg.n_layers = (uint32_t)lidx + 1U;
+            }
         }
         if (is_sh && model_out->cfg.n_shared_experts == 0U) {
             model_out->cfg.n_shared_experts = 1U;
-        } else if (eidx != ASMIE_EXPERT_NONE && (uint32_t)eidx + 1U > model_out->cfg.n_experts) {
-            model_out->cfg.n_experts = (uint32_t)eidx + 1U;
+        } else if (eidx != ASMIE_EXPERT_NONE) {
+            if ((uint32_t)eidx >= FMT_MAX_EXPERTS) {
+                st = ASMIE_ERR_FORMAT;
+                goto cleanup;
+            }
+            if ((uint32_t)eidx + 1U > model_out->cfg.n_experts) {
+                model_out->cfg.n_experts = (uint32_t)eidx + 1U;
+            }
         }
     }
 
@@ -275,12 +328,27 @@ asmie_status_t asmie_load_safetensors(asmie_model_t *model_out,
     stream_mode = (opts && opts->stream_layers != 0U) ? 1 : 0;
     copy_payloads = (!can_mmap && !stream_mode) ? 1 : 0;
 
-    needed_arena = fmt_calc_layers_arena_bytes(&model_out->cfg) +
-                   fmt_parsed_vocab_arena_bytes(&pvocab) + 256U;
+    if (!fmt_calc_layers_arena_bytes_checked(&model_out->cfg, &needed_arena) ||
+        !fmt_size_add_checked(needed_arena, fmt_parsed_vocab_arena_bytes(&pvocab), &needed_arena) ||
+        !fmt_size_add_checked(needed_arena, 256U, &needed_arena)) {
+        st = ASMIE_ERR_OVERFLOW;
+        goto cleanup;
+    }
     if (copy_payloads) {
+        uint64_t payload_sum = 0U;
         for (i = 0U; i < n_entries; ++i) {
             uint64_t sz = entries[i].end_off - entries[i].start_off;
-            needed_arena += (size_t)fmt_align_up_u64(sz, 64U) + 64U;
+            uint64_t aligned_sz = 0U;
+            size_t add_sz = 0U;
+            if (!fmt_u64_add_checked(payload_sum, sz, &payload_sum) ||
+                payload_sum > io->size ||
+                !fmt_align_up_u64_checked(sz, 64U, &aligned_sz) ||
+                !fmt_u64_add_checked(aligned_sz, 64U, &aligned_sz) ||
+                !fmt_u64_to_size(aligned_sz, &add_sz) ||
+                !fmt_size_add_checked(needed_arena, add_sz, &needed_arena)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto cleanup;
+            }
         }
     }
 
@@ -316,29 +384,36 @@ asmie_status_t asmie_load_safetensors(asmie_model_t *model_out,
         uint32_t tflags = 0U;
         void *ptr = NULL;
 
-        if (tbytes > io->size || abs_off > io->size - tbytes) {
-            st = ASMIE_ERR_BOUNDS;
-            goto fail_model;
-        }
         role = fmt_map_tensor_name_to_role(entries[i].name, &lidx, &eidx, &is_sh);
         if (role == ASMIE_ROLE_UNKNOWN) {
             continue;
         }
 
         if (can_mmap && !stream_mode) {
-            const void *p = fmt_io_map_or_null(io, abs_off, (size_t)tbytes);
+            size_t map_sz = 0U;
+            const void *p;
+            if (!fmt_u64_to_size(tbytes, &map_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto fail_model;
+            }
+            p = fmt_io_map_or_null(io, abs_off, map_sz);
             if (!p) {
                 st = ASMIE_ERR_IO;
                 goto fail_model;
             }
             ptr = (void *)(uintptr_t)p;
         } else if (copy_payloads) {
-            ptr = fmt_arena_alloc(&model_out->meta_arena, (size_t)tbytes, 64U);
+            size_t cp_sz = 0U;
+            if (!fmt_u64_to_size(tbytes, &cp_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto fail_model;
+            }
+            ptr = fmt_arena_alloc(&model_out->meta_arena, cp_sz, 64U);
             if (!ptr) {
                 st = ASMIE_ERR_OOM;
                 goto fail_model;
             }
-            if ((st = fmt_io_read_exact(io, abs_off, ptr, (size_t)tbytes)) != ASMIE_OK) {
+            if ((st = fmt_io_read_exact(io, abs_off, ptr, cp_sz)) != ASMIE_OK) {
                 goto fail_model;
             }
         } else {
@@ -357,6 +432,9 @@ asmie_status_t asmie_load_safetensors(asmie_model_t *model_out,
         model_out->cfg.flags |= ASMIE_MODEL_FLAG_STREAM_LAYERS;
     }
     fmt_finalize_model_config(model_out);
+    if ((st = fmt_validate_model_config(model_out)) != ASMIE_OK) {
+        goto fail_model;
+    }
     fmt_parsed_vocab_free(&pvocab);
     free(entries);
     free(json_heap);

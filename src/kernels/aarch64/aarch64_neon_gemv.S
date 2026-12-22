@@ -10,9 +10,9 @@
  * .arch_extension dotprod follow so a single binary supports runtime dispatch.
  * ============================================================================ */
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-
 #include "../common/asm_macros.inc"
+
+#if defined(__aarch64__) || defined(_M_ARM64)
 
 ASMIE_FILE_HEADER
 
@@ -2354,6 +2354,6 @@ ASMIE_L(fguq4d_exit):
     ret
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q4_0_a64_dotprod
 
-ASMIE_FILE_FOOTER
-
 #endif /* __aarch64__ || _M_ARM64 */
+
+ASMIE_FILE_FOOTER

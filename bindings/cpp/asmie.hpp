@@ -1,6 +1,6 @@
 /*
  * ASMIE - Assembly Inference Engine
- * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17 RAII Wrapper
+ * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17/C++20 RAII Wrapper
  *
  * Usage:
  *   #include "asmie.hpp"
@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -85,6 +86,9 @@ inline std::string_view format_name(asmie_format_t fmt) noexcept {
     return s ? std::string_view(s) : std::string_view("unknown");
 }
 
+/* Forward declaration for ContextParams::speculative_draft_model */
+class Model;
+
 /* ============================================================================
  * 2. Fluent Parameter Builders Over Frozen C Structs
  * ============================================================================ */
@@ -130,6 +134,7 @@ public:
         raw_.spec.draft_k          = draft_k;
         return *this;
     }
+    inline ContextParams &speculative_draft_model(Model &draft, uint32_t draft_k = 4U) noexcept;
 
     const asmie_ctx_params_t &raw() const noexcept { return raw_; }
     asmie_ctx_params_t &raw() noexcept { return raw_; }
@@ -201,6 +206,10 @@ public:
     }
 #endif
 
+    /*
+     * Zero-copy in-memory / XIP load. Caller must keep `data` alive for the
+     * lifetime of the returned `Model` and any `Context` referencing it.
+     */
     static Model load_memory(const void *data, size_t size,
                              const LoadOptions &opts = LoadOptions(),
                              uint32_t io_flags = ASMIE_IO_FLAG_READONLY | ASMIE_IO_FLAG_XIP) {
@@ -257,22 +266,24 @@ public:
         if (cap < 64U) {
             cap = 64U;
         }
-        std::vector<int32_t> ids(cap);
-        size_t count = 0U;
-        asmie_status_t st = asmie_tokenize(&model_->tokenizer,
-                                           text.data(), text.size(),
-                                           ids.data(), ids.size(),
-                                           &count, add_bos);
-        if (st == ASMIE_ERR_BOUNDS || st == ASMIE_ERR_OOM) {
-            ids.resize(text.size() * 4U + 32U);
-            st = asmie_tokenize(&model_->tokenizer,
-                                text.data(), text.size(),
-                                ids.data(), ids.size(),
-                                &count, add_bos);
+        const char *ptr = text.empty() ? "" : text.data();
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::vector<int32_t> ids(cap);
+            size_t count = 0U;
+            asmie_status_t st = asmie_tokenize(&model_->tokenizer,
+                                               ptr, text.size(),
+                                               ids.data(), ids.size(),
+                                               &count, add_bos);
+            if (st == ASMIE_OK) {
+                ids.resize(count);
+                return ids;
+            }
+            if (st != ASMIE_ERR_BOUNDS && st != ASMIE_ERR_OOM) {
+                check_status(st, "asmie_tokenize");
+            }
+            cap = (count > cap) ? (count + 16U) : (cap * 2U + 32U);
         }
-        check_status(st, "asmie_tokenize");
-        ids.resize(count);
-        return ids;
+        throw Error(ASMIE_ERR_BOUNDS, "asmie_tokenize: output buffer exceeded limit");
     }
 
     std::string detokenize(int32_t token_id) const {
@@ -285,7 +296,7 @@ public:
             return std::string(buf, len);
         }
         if (st == ASMIE_ERR_BOUNDS && len > sizeof(buf)) {
-            std::string out(len, '\0');
+            std::string out(len + 1U, '\0');
             check_status(asmie_detokenize(&model_->tokenizer, token_id,
                                           &out[0], out.size(), &len),
                          "asmie_detokenize");
@@ -319,6 +330,13 @@ private:
     std::unique_ptr<asmie_model_t> model_;
     bool loaded_ = false;
 };
+
+inline ContextParams &ContextParams::speculative_draft_model(Model &draft, uint32_t draft_k) noexcept {
+    raw_.spec.mode        = ASMIE_SPEC_DRAFT_MODEL;
+    raw_.spec.draft_k     = draft_k;
+    raw_.spec.draft_model = draft.raw();
+    return *this;
+}
 
 /* ============================================================================
  * 4. RAII Execution Context (Move-Only)
@@ -409,6 +427,9 @@ public:
 
     float *eval_batch(const std::vector<int32_t> &tokens, uint32_t pos0) {
         ensure_valid();
+        if (tokens.empty()) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Context::eval_batch: empty token list");
+        }
         float *logits = nullptr;
         check_status(asmie_eval_batch(ctx_, tokens.data(),
                                       static_cast<uint32_t>(tokens.size()),
@@ -422,20 +443,28 @@ public:
                                          TokenCallback on_token = {}) {
         ensure_valid();
         asmie_gen_params_t gp = params.raw();
-        CallbackBridge bridge{&on_token, nullptr};
+        if (gp.max_new_tokens == 0U) {
+            return {};
+        }
+        CallbackBridge bridge{on_token ? &on_token : nullptr, nullptr, nullptr};
         if (on_token) {
             gp.on_token = &Context::trampoline;
             gp.user_ctx = &bridge;
         }
         std::vector<int32_t> out(gp.max_new_tokens);
         uint32_t n_gen = 0U;
-        check_status(asmie_generate_tokens(ctx_,
-                                           prompt_tokens.data(),
-                                           static_cast<uint32_t>(prompt_tokens.size()),
-                                           &gp,
-                                           out.empty() ? nullptr : out.data(),
-                                           &n_gen),
-                     "asmie_generate_tokens");
+        const int32_t dummy_tok = 0;
+        const int32_t *prompt_ptr = prompt_tokens.empty() ? &dummy_tok : prompt_tokens.data();
+        asmie_status_t st = asmie_generate_tokens(ctx_,
+                                                  prompt_ptr,
+                                                  static_cast<uint32_t>(prompt_tokens.size()),
+                                                  &gp,
+                                                  out.data(),
+                                                  &n_gen);
+        if (bridge.exc) {
+            std::rethrow_exception(bridge.exc);
+        }
+        check_status(st, "asmie_generate_tokens");
         out.resize(n_gen);
         return out;
     }
@@ -444,33 +473,50 @@ public:
                               const GenParams &params = GenParams(),
                               TokenCallback on_token = {}) {
         ensure_valid();
-        std::string collected;
         asmie_gen_params_t gp = params.raw();
-        CallbackBridge bridge{on_token ? &on_token : nullptr, &collected};
+        if (gp.max_new_tokens == 0U) {
+            return {};
+        }
+        std::string collected;
+        CallbackBridge bridge{on_token ? &on_token : nullptr, &collected, nullptr};
         gp.on_token = &Context::trampoline;
         gp.user_ctx = &bridge;
-        check_status(asmie_generate_text(ctx_, prompt.data(), prompt.size(), &gp),
-                     "asmie_generate_text");
+        const char *prompt_ptr = prompt.empty() ? "" : prompt.data();
+        asmie_status_t st = asmie_generate_text(ctx_, prompt_ptr, prompt.size(), &gp);
+        if (bridge.exc) {
+            std::rethrow_exception(bridge.exc);
+        }
+        check_status(st, "asmie_generate_text");
         return collected;
     }
 
 private:
     struct CallbackBridge {
-        TokenCallback *user_cb;
-        std::string   *collector;
+        TokenCallback     *user_cb;
+        std::string       *collector;
+        std::exception_ptr exc;
     };
 
+    /* Never unwind C++ exceptions through extern "C" stack frames! */
     static int trampoline(int32_t token_id, const char *piece,
-                          size_t piece_len, void *user_ctx) {
+                          size_t piece_len, void *user_ctx) noexcept {
         auto *b = static_cast<CallbackBridge *>(user_ctx);
-        std::string_view sv(piece ? piece : "", piece ? piece_len : 0U);
-        if (b && b->collector) {
-            b->collector->append(sv.data(), sv.size());
+        if (!b) {
+            return 0;
         }
-        if (b && b->user_cb && *b->user_cb) {
-            return (*b->user_cb)(token_id, sv) ? 0 : 1;
+        try {
+            std::string_view sv(piece ? piece : "", piece ? piece_len : 0U);
+            if (b->collector) {
+                b->collector->append(sv.data(), sv.size());
+            }
+            if (b->user_cb && *b->user_cb) {
+                return (*b->user_cb)(token_id, sv) ? 0 : 1;
+            }
+            return 0;
+        } catch (...) {
+            b->exc = std::current_exception();
+            return 1; /* Halt C generation cleanly and rethrow in C++ caller */
         }
-        return 0;
     }
 
     void ensure_valid() const {

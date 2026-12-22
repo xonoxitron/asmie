@@ -14,6 +14,9 @@
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
 #  endif
+#  if !defined(_WIN32) && !defined(_FILE_OFFSET_BITS)
+#    define _FILE_OFFSET_BITS 64
+#  endif
 #  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #    define _DARWIN_C_SOURCE
 #  endif
@@ -82,23 +85,53 @@ static uint32_t asmie_ptr_alignment(const void *p) {
 
 static int64_t asmie_mem_read_at(void *ctx, uint64_t offset, void *dst, size_t len) {
     const uint8_t *base = (const uint8_t *)ctx;
+    uintptr_t base_addr;
+    size_t off_sz;
+
     if (len == 0U) {
         return 0;
     }
     if (base == NULL || dst == NULL) {
         return (int64_t)ASMIE_ERR_INVALID_ARG;
     }
-    asmie_io_memcpy((uint8_t *)dst, base + (size_t)offset, len);
+    if (offset > (uint64_t)(~(size_t)0U)) {
+        return (int64_t)ASMIE_ERR_BOUNDS;
+    }
+#if ASMIE_PTR_SIZE >= 8
+    if ((uint64_t)len > (uint64_t)INT64_MAX) {
+        return (int64_t)ASMIE_ERR_BOUNDS;
+    }
+#endif
+    off_sz = (size_t)offset;
+    base_addr = (uintptr_t)base;
+    if (off_sz > (~(size_t)0U) - len ||
+        (uintptr_t)off_sz > (~(uintptr_t)0U) - base_addr ||
+        (uintptr_t)len > (~(uintptr_t)0U) - (base_addr + (uintptr_t)off_sz)) {
+        return (int64_t)ASMIE_ERR_BOUNDS;
+    }
+    asmie_io_memcpy((uint8_t *)dst, base + off_sz, len);
     return (int64_t)len;
 }
 
 static const void *asmie_mem_map_ptr(void *ctx, uint64_t offset, size_t len) {
     const uint8_t *base = (const uint8_t *)ctx;
-    ASMIE_UNUSED(len);
+    uintptr_t base_addr;
+    size_t off_sz;
+
     if (base == NULL) {
         return NULL;
     }
-    return (const void *)(base + (size_t)offset);
+    if (offset > (uint64_t)(~(size_t)0U)) {
+        return NULL;
+    }
+    off_sz = (size_t)offset;
+    base_addr = (uintptr_t)base;
+    if (off_sz > (~(size_t)0U) - len ||
+        (uintptr_t)off_sz > (~(uintptr_t)0U) - base_addr ||
+        (uintptr_t)len > (~(uintptr_t)0U) - (base_addr + (uintptr_t)off_sz)) {
+        return NULL;
+    }
+    return (const void *)(base + off_sz);
 }
 
 static asmie_status_t asmie_mem_advise(void *ctx, uint64_t offset, size_t len,
@@ -110,9 +143,24 @@ static asmie_status_t asmie_mem_advise(void *ctx, uint64_t offset, size_t len,
     return ASMIE_OK;
 }
 
+static void asmie_io_reset_fields(asmie_io_t *io) {
+    io->ctx             = NULL;
+    io->size            = 0U;
+    io->flags           = 0U;
+    io->align_guarantee = 0U;
+    io->read_at         = NULL;
+    io->map_ptr         = NULL;
+    io->advise          = NULL;
+    io->close           = NULL;
+}
+
 asmie_status_t asmie_io_from_memory(asmie_io_t *io, const void *base,
                                     size_t size, uint32_t flags) {
-    if (io == NULL || (base == NULL && size > 0U)) {
+    if (io == NULL) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    if (base == NULL && size > 0U) {
+        asmie_io_reset_fields(io);
         return ASMIE_ERR_INVALID_ARG;
     }
     /* ctx stores base pointer directly so shallow struct copies remain valid. */
@@ -134,14 +182,7 @@ void asmie_io_close(asmie_io_t *io) {
     if (io->close != NULL) {
         io->close(io->ctx);
     }
-    io->ctx             = NULL;
-    io->size            = 0U;
-    io->flags           = 0U;
-    io->align_guarantee = 0U;
-    io->read_at         = NULL;
-    io->map_ptr         = NULL;
-    io->advise          = NULL;
-    io->close           = NULL;
+    asmie_io_reset_fields(io);
 }
 
 /* ============================================================================
@@ -172,10 +213,16 @@ static int64_t asmie_win_read_at(void *ctx, uint64_t offset, void *dst, size_t l
     if ((uint64_t)to_read > wctx->size - offset) {
         to_read = (size_t)(wctx->size - offset);
     }
+#if ASMIE_PTR_SIZE >= 8
+    if ((uint64_t)to_read > (uint64_t)INT64_MAX) {
+        to_read = (size_t)INT64_MAX;
+    }
+#endif
     if (to_read == 0U) {
         return 0;
     }
-    if (wctx->map_base != NULL) {
+    if (wctx->map_base != NULL && offset <= (uint64_t)(~(size_t)0U) &&
+        (size_t)offset <= (~(size_t)0U) - to_read) {
         memcpy(dst, (const uint8_t *)wctx->map_base + (size_t)offset, to_read);
         return (int64_t)to_read;
     }
@@ -246,7 +293,11 @@ asmie_status_t asmie_io_open_file(asmie_io_t *io, const char *path) {
     LARGE_INTEGER fsz;
     asmie_win_io_ctx_t *wctx;
 
-    if (io == NULL || path == NULL) {
+    if (io == NULL) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    asmie_io_reset_fields(io);
+    if (path == NULL) {
         return ASMIE_ERR_INVALID_ARG;
     }
     fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
@@ -335,10 +386,17 @@ static int64_t asmie_posix_read_at(void *ctx, uint64_t offset, void *dst, size_t
     if ((uint64_t)to_read > pctx->size - offset) {
         to_read = (size_t)(pctx->size - offset);
     }
+#if ASMIE_PTR_SIZE >= 8
+    if ((uint64_t)to_read > (uint64_t)INT64_MAX) {
+        to_read = (size_t)INT64_MAX;
+    }
+#endif
     if (to_read == 0U) {
         return 0;
     }
-    if (pctx->map_base != NULL) {
+    if (pctx->map_base != NULL &&
+        offset <= (uint64_t)pctx->map_len &&
+        (uint64_t)to_read <= (uint64_t)pctx->map_len - offset) {
         memcpy(dst, (const uint8_t *)pctx->map_base + (size_t)offset, to_read);
         return (int64_t)to_read;
     }
@@ -365,7 +423,8 @@ static const void *asmie_posix_map_ptr(void *ctx, uint64_t offset, size_t len) {
     if (pctx == NULL || pctx->map_base == NULL) {
         return NULL;
     }
-    if (offset > pctx->size || (uint64_t)len > pctx->size - offset) {
+    if (offset > (uint64_t)pctx->map_len ||
+        (uint64_t)len > (uint64_t)pctx->map_len - offset) {
         return NULL;
     }
     return (const void *)((const uint8_t *)pctx->map_base + (size_t)offset);
@@ -385,12 +444,14 @@ static asmie_status_t asmie_posix_advise(void *ctx, uint64_t offset, size_t len,
     }
 
 #if !ASMIE_NO_MMAP
-    if (pctx->map_base != NULL) {
+    if (pctx->map_base != NULL &&
+        offset <= (uint64_t)pctx->map_len &&
+        (uint64_t)len <= (uint64_t)pctx->map_len - offset) {
         int mad = MADV_NORMAL;
         size_t ps = (pctx->page_size != 0U) ? pctx->page_size : 4096U;
-        size_t off_aligned = ((size_t)offset / ps) * ps;
-        size_t end_off = (size_t)offset + len;
-        size_t adv_len = end_off - off_aligned;
+        size_t off_sz = (size_t)offset;
+        size_t off_aligned = (off_sz / ps) * ps;
+        size_t adv_len = (off_sz - off_aligned) + len;
 
         switch (advice) {
             case ASMIE_IO_ADVICE_SEQUENTIAL: mad = MADV_SEQUENTIAL; break;
@@ -446,14 +507,19 @@ asmie_status_t asmie_io_open_file(asmie_io_t *io, const char *path) {
     asmie_posix_io_ctx_t *pctx;
     long ps;
 
-    if (io == NULL || path == NULL) {
+    if (io == NULL) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    asmie_io_reset_fields(io);
+    if (path == NULL) {
         return ASMIE_ERR_INVALID_ARG;
     }
     fd = open(path, O_RDONLY);
     if (fd < 0) {
         return ASMIE_ERR_IO;
     }
-    if (fstat(fd, &st) != 0 || st.st_size < 0) {
+    if (fstat(fd, &st) != 0 || st.st_size < 0 ||
+        S_ISDIR(st.st_mode) || S_ISFIFO(st.st_mode) || S_ISSOCK(st.st_mode)) {
         (void)close(fd);
         return ASMIE_ERR_IO;
     }

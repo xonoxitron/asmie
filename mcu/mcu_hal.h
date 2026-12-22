@@ -33,4 +33,11 @@ void mcu_put_hex32(uint32_t value);
 void     mcu_cycles_reset(void);
 uint32_t mcu_cycles_read(void);
 
+/* Clean exit hook for semihosting QEMU verification (0 bytes on bare-metal HW). */
+#if defined(ASMIE_MCU_OUT_SEMIHOST) && (ASMIE_MCU_OUT_SEMIHOST == 1)
+void mcu_halt(int exit_code);
+#else
+#  define mcu_halt(exit_code) ((void)(exit_code))
+#endif
+
 #endif /* ASMIE_MCU_HAL_H */

@@ -12,19 +12,24 @@
 #   make demo                    Zero-stress 1-command build + live model demo
 #   make PROFILE=portable        Pure freestanding ISO C99 fallback (no asm)
 #   make PROFILE=sanitize        Host build with ASan + UBSan + debug symbols
+#   make PROFILE=tsan            Host build with ThreadSanitizer (-fsanitize=thread)
 #   make PROFILE=aarch64         Cross-build for AArch64 (NEON/DotProd/I8MM/SVE2)
-#   make PROFILE=cortex-m4       Bare-metal ARM Cortex-M4F MCU static library
-#   make PROFILE=cortex-m0plus   Bare-metal ARM Cortex-M0+ MCU static library
+#   make PROFILE=armv7           Cross-build for ARMv7-A Linux hard-float (NEON/DSP)
+#   make PROFILE=cortex-m4       Bare-metal ARM Cortex-M4 soft-float MCU static lib
+#   make PROFILE=cortex-m4f      Bare-metal ARM Cortex-M4F hard-float MCU static lib
+#   make PROFILE=cortex-m0plus   Bare-metal ARM Cortex-M0+ Thumb-1 MCU static lib
 #   make check-headers           Verify all headers with -Wall -Wextra -Werror -pedantic
-#                                across all 5 targets (host, freestanding, aarch64, m4, m0+)
-#   make test                    Build and run unit/numerical test suite
-#   make bench                   Build and run performance benchmarks
+#                                across all 9 targets (C99/C11/C++17/freestanding/
+#                                aarch64/armv7/cortex-m4/cortex-m4f/cortex-m0plus)
+#   make test [QEMU=...]         Build and run unit/numerical test suite (optional QEMU)
+#   make bench [QEMU=...]        Build and run performance benchmarks
 #   make clean                   Remove build artifacts
 
 ASMIE_VERSION := 0.1.0
 PROFILE       ?= native
 PREFIX        ?= $(HOME)/.local
 DESTDIR       ?=
+QEMU          ?=
 BUILD_DIR     := build/$(PROFILE)
 
 # Host OS detection for shared library & pkg-config conventions
@@ -49,6 +54,7 @@ endif
 # Helper: allow explicit CC/AR overrides while replacing GNU Make's built-in defaults
 CC_IS_DEFAULT := $(filter default,$(origin CC))
 AR_IS_DEFAULT := $(filter default,$(origin AR))
+QEMU_SYSROOT  :=
 
 # Toolchain defaults per profile
 ifeq ($(PROFILE),native)
@@ -68,6 +74,8 @@ ifeq ($(PROFILE),native)
     ASM_ARCH := aarch64
   else ifeq ($(HOST_ARCH),arm64)
     ASM_ARCH := aarch64
+  else ifeq ($(HOST_ARCH),armv7l)
+    ASM_ARCH := armv7
   else ifeq ($(HOST_ARCH),riscv64)
     ASM_ARCH := riscv
   else
@@ -112,6 +120,28 @@ else ifeq ($(PROFILE),sanitize)
   LDFLAGS_PROF := -fsanitize=address,undefined $(PC_LIBS_PRIV)
   BUILD_CLI    := 1
   BUILD_SHARED := 1
+else ifeq ($(PROFILE),tsan)
+  ifneq ($(CC_IS_DEFAULT),)
+    CC := gcc
+  endif
+  ifneq ($(AR_IS_DEFAULT),)
+    AR := ar
+  endif
+  HOST_ARCH := $(shell uname -m 2>/dev/null || echo unknown)
+  ifeq ($(HOST_ARCH),x86_64)
+    ASM_ARCH := x86_64
+  else ifeq ($(HOST_ARCH),aarch64)
+    ASM_ARCH := aarch64
+  else ifeq ($(HOST_ARCH),arm64)
+    ASM_ARCH := aarch64
+  else
+    ASM_ARCH := portable
+  endif
+  CFLAGS_OPT   := -O1 -g3 -fsanitize=thread -fno-omit-frame-pointer
+  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  LDFLAGS_PROF := -fsanitize=thread $(PC_LIBS_PRIV)
+  BUILD_CLI    := 1
+  BUILD_SHARED := 1
 else ifeq ($(PROFILE),aarch64)
   ifneq ($(CC_IS_DEFAULT),)
     CC := aarch64-linux-gnu-gcc
@@ -119,16 +149,35 @@ else ifeq ($(PROFILE),aarch64)
   ifneq ($(AR_IS_DEFAULT),)
     AR := aarch64-linux-gnu-ar
   endif
-  ASM_ARCH := aarch64
+  ASM_ARCH      := aarch64
+  QEMU_SYSROOT  := /usr/aarch64-linux-gnu
   SHLIB_EXT     := so
   SHLIB_CFLAGS  := -fPIC -DASMIE_SHARED_BUILD=1
   SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so
   PC_LIBS_PRIV  := -lm -lpthread
-  CFLAGS_OPT   := -O3 -march=armv8.2-a+dotprod+fp16
-  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
-  LDFLAGS_PROF := -lm -lpthread
-  BUILD_CLI    := 1
-  BUILD_SHARED := 1
+  CFLAGS_OPT    := -O3 -march=armv8-a
+  CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  LDFLAGS_PROF  := -lm -lpthread
+  BUILD_CLI     := 1
+  BUILD_SHARED  := 1
+else ifeq ($(PROFILE),armv7)
+  ifneq ($(CC_IS_DEFAULT),)
+    CC := arm-linux-gnueabihf-gcc
+  endif
+  ifneq ($(AR_IS_DEFAULT),)
+    AR := arm-linux-gnueabihf-ar
+  endif
+  ASM_ARCH      := armv7
+  QEMU_SYSROOT  := /usr/arm-linux-gnueabihf
+  SHLIB_EXT     := so
+  SHLIB_CFLAGS  := -fPIC -DASMIE_SHARED_BUILD=1
+  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so
+  PC_LIBS_PRIV  := -lm -lpthread
+  CFLAGS_OPT    := -O3 -march=armv7-a -mfpu=neon -mfloat-abi=hard
+  CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  LDFLAGS_PROF  := -lm -lpthread
+  BUILD_CLI     := 1
+  BUILD_SHARED  := 1
 else ifeq ($(PROFILE),cortex-m4)
   ifneq ($(CC_IS_DEFAULT),)
     CC := arm-none-eabi-gcc
@@ -136,8 +185,21 @@ else ifeq ($(PROFILE),cortex-m4)
   ifneq ($(AR_IS_DEFAULT),)
     AR := arm-none-eabi-ar
   endif
-  ASM_ARCH := arm_mcu
+  ASM_ARCH     := arm_mcu
   CFLAGS_OPT   := -Os -mcpu=cortex-m4 -mthumb -ffunction-sections -fdata-sections -ffreestanding
+  CFLAGS_PROF  := -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -DASMIE_USE_ASM=1
+  LDFLAGS_PROF := -nostdlib -Wl,--gc-sections
+  BUILD_CLI    := 0
+  BUILD_SHARED := 0
+else ifeq ($(PROFILE),cortex-m4f)
+  ifneq ($(CC_IS_DEFAULT),)
+    CC := arm-none-eabi-gcc
+  endif
+  ifneq ($(AR_IS_DEFAULT),)
+    AR := arm-none-eabi-ar
+  endif
+  ASM_ARCH     := arm_mcu
+  CFLAGS_OPT   := -Os -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffunction-sections -fdata-sections -ffreestanding
   CFLAGS_PROF  := -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -DASMIE_USE_ASM=1
   LDFLAGS_PROF := -nostdlib -Wl,--gc-sections
   BUILD_CLI    := 0
@@ -149,14 +211,33 @@ else ifeq ($(PROFILE),cortex-m0plus)
   ifneq ($(AR_IS_DEFAULT),)
     AR := arm-none-eabi-ar
   endif
-  ASM_ARCH := arm_mcu
+  ASM_ARCH     := arm_mcu
   CFLAGS_OPT   := -Os -mcpu=cortex-m0plus -mthumb -ffunction-sections -fdata-sections -ffreestanding
   CFLAGS_PROF  := -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -DASMIE_USE_ASM=1
   LDFLAGS_PROF := -nostdlib -Wl,--gc-sections
   BUILD_CLI    := 0
   BUILD_SHARED := 0
 else
-  $(error Unknown PROFILE '$(PROFILE)'. Expected: native, portable, sanitize, aarch64, cortex-m4, cortex-m0plus)
+  $(error Unknown PROFILE '$(PROFILE)'. Expected: native, portable, sanitize, tsan, aarch64, armv7, cortex-m4, cortex-m4f, cortex-m0plus)
+endif
+
+# Automatically pass cross sysroot via QEMU_LD_PREFIX when QEMU is set on cross profiles,
+# and disable high-entropy ASLR via setarch -R for Linux TSan runs (kernel 6.6+ libtsan fix).
+QEMU_RUN := $(QEMU)
+ifneq ($(strip $(QEMU)),)
+  ifneq ($(strip $(QEMU_SYSROOT)),)
+    ifeq ($(strip $(QEMU_LD_PREFIX)),)
+      ifneq ($(wildcard $(QEMU_SYSROOT)/lib),)
+        QEMU_RUN := QEMU_LD_PREFIX=$(QEMU_SYSROOT) $(QEMU)
+      endif
+    endif
+  endif
+else ifeq ($(PROFILE),tsan)
+  ifeq ($(UNAME_S),Linux)
+    ifneq ($(shell command -v setarch 2>/dev/null),)
+      QEMU_RUN := setarch $(HOST_ARCH) -R
+    endif
+  endif
 endif
 
 CPPFLAGS := -Iinclude -Isrc/kernels/common
@@ -180,6 +261,9 @@ else ifeq ($(ASM_ARCH),aarch64)
 else ifeq ($(ASM_ARCH),arm_mcu)
   ARCH_C_SRCS := $(wildcard src/kernels/arm_mcu/*.c)
   ARCH_S_SRCS := $(wildcard src/kernels/arm_mcu/*.S)
+else ifeq ($(ASM_ARCH),armv7)
+  ARCH_C_SRCS := $(wildcard src/kernels/arm_mcu/*.c) $(wildcard src/kernels/armv7/*.c)
+  ARCH_S_SRCS := $(wildcard src/kernels/arm_mcu/*.S) $(wildcard src/kernels/armv7/*.S)
 else ifeq ($(ASM_ARCH),riscv)
   ARCH_C_SRCS := $(wildcard src/kernels/riscv/*.c)
   ARCH_S_SRCS := $(wildcard src/kernels/riscv/*.S)
@@ -342,8 +426,8 @@ test: $(TEST_BINS)
 		echo "[INFO] No test sources yet."; \
 	else \
 		for t in $(TEST_BINS); do \
-			echo "[RUN] $$t"; \
-			$$t || exit 1; \
+			echo "[RUN] $(QEMU_RUN) $$t"; \
+			$(QEMU_RUN) $$t || exit 1; \
 		done; \
 	fi
 
@@ -352,36 +436,44 @@ bench: $(BENCH_BINS)
 		echo "[INFO] No benchmark sources yet."; \
 	else \
 		for b in $(BENCH_BINS); do \
-			echo "[BENCH] $$b"; \
-			$$b || exit 1; \
+			echo "[BENCH] $(QEMU_RUN) $$b"; \
+			$(QEMU_RUN) $$b || exit 1; \
 		done; \
 	fi
 
-# Strict multi-target ABI & header verification (zero temp files left in repo)
+# Strict multi-target ABI & header verification across 9 language/ISA targets (zero repo clutter)
 check-headers:
 	@set -e; \
 	TMP_C=$$(mktemp /tmp/asmie_hdr_check_XXXXXX.c); \
 	TMP_O=$$(mktemp /tmp/asmie_hdr_check_XXXXXX.o); \
 	trap 'rm -f "$$TMP_C" "$$TMP_O"' EXIT; \
-	printf '#include "asmie/asmie.h"\nint asmie_hdr_ok(void) { return ASMIE_VERSION_MAJOR + (int)sizeof(asmie_kops_t); }\n' > "$$TMP_C"; \
-	echo "[HDR] Host gcc -std=c99"; \
+	printf '#include "asmie/asmie.h"\nint asmie_hdr_ok(void) { return ASMIE_VERSION_MAJOR + (int)sizeof(asmie_kops_t) + (int)asmie_align_up(33U, 64U); }\n' > "$$TMP_C"; \
+	echo "[HDR 1/9] Host gcc -std=c99"; \
 	gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
-	echo "[HDR] Freestanding gcc -std=c99 -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1"; \
+	echo "[HDR 2/9] Host gcc -std=c11"; \
+	gcc -std=c11 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
+	echo "[HDR 3/9] Host g++ -std=c++17"; \
+	g++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -x c++ -c "$$TMP_C" -o "$$TMP_O"; \
+	echo "[HDR 4/9] Freestanding gcc -std=c99 -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1"; \
 	gcc -std=c99 -Wall -Wextra -Werror -pedantic -ffreestanding -nostdlib -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
-	echo "[HDR] Cross aarch64-linux-gnu-gcc -std=c99"; \
+	echo "[HDR 5/9] Cross aarch64-linux-gnu-gcc -std=c99"; \
 	aarch64-linux-gnu-gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
-	echo "[HDR] Bare-metal MCU arm-none-eabi-gcc (cortex-m4)"; \
+	echo "[HDR 6/9] Cross arm-linux-gnueabihf-gcc -std=c99 (armv7-a NEON hard-float)"; \
+	arm-linux-gnueabihf-gcc -std=c99 -Wall -Wextra -Werror -pedantic -march=armv7-a -mfpu=neon -mfloat-abi=hard -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
+	echo "[HDR 7/9] Bare-metal MCU arm-none-eabi-gcc (cortex-m4 soft-float)"; \
 	arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m4 -mthumb -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
-	echo "[HDR] Bare-metal MCU arm-none-eabi-gcc (cortex-m0plus)"; \
+	echo "[HDR 8/9] Bare-metal MCU arm-none-eabi-gcc (cortex-m4f hard-float FPv4-SP)"; \
+	arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
+	echo "[HDR 9/9] Bare-metal MCU arm-none-eabi-gcc (cortex-m0plus Thumb-1)"; \
 	arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m0plus -mthumb -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$TMP_C" -o "$$TMP_O"; \
-	echo "[HDR] ALL 5 TARGETS PASSED WITH ZERO WARNINGS!"
+	echo "[HDR] ALL 9 TARGETS PASSED WITH ZERO WARNINGS!"
 
 clean:
 	rm -rf build
 
 help:
 	@echo "ASMIE v$(ASMIE_VERSION) Build Targets:"
-	@echo "  make [PROFILE=native|portable|sanitize|aarch64|cortex-m4|cortex-m0plus]"
+	@echo "  make [PROFILE=native|portable|sanitize|tsan|aarch64|armv7|cortex-m4|cortex-m4f|cortex-m0plus]"
 	@echo "  make lib             Static library (libasmie.a)"
 	@echo "  make shared          Shared library (libasmie.$(SHLIB_EXT))"
 	@echo "  make cli             Standalone CLI (asmie-cli)"
@@ -389,9 +481,9 @@ help:
 	@echo "  make uninstall       Uninstall from PREFIX"
 	@echo "  make mcu             Build Cortex-M4/M0+ firmware & report Flash/SRAM"
 	@echo "  make demo            1-command build + live micro-LLM inference demo"
-	@echo "  make check-headers   Verify headers across all 5 targets"
-	@echo "  make test            Build & run test suite"
-	@echo "  make bench           Build & run benchmarks"
+	@echo "  make check-headers   Verify headers across all 9 language/ISA targets"
+	@echo "  make test [QEMU=...] Build & run test suite (supports QEMU runner)"
+	@echo "  make bench [QEMU=..] Build & run benchmarks"
 	@echo "  make clean           Remove build/"
 
 -include $(LIB_OBJS:.o=.d) $(SHLIB_OBJS:.o=.d)

@@ -159,9 +159,13 @@ static void sampler_apply_penalties(const asmie_sampler_state_t *st,
         st->cfg.repeat_last_n == 0U) {
         return;
     }
-    int has_rep  = (st->cfg.repeat_penalty > 0.0f && st->cfg.repeat_penalty != 1.0f);
-    int has_freq = (st->cfg.freq_penalty != 0.0f);
-    int has_pres = (st->cfg.presence_penalty != 0.0f);
+    int has_rep  = (asmie_fs_isfinitef(st->cfg.repeat_penalty) &&
+                    st->cfg.repeat_penalty > 0.0f &&
+                    st->cfg.repeat_penalty != 1.0f);
+    int has_freq = (asmie_fs_isfinitef(st->cfg.freq_penalty) &&
+                    st->cfg.freq_penalty != 0.0f);
+    int has_pres = (asmie_fs_isfinitef(st->cfg.presence_penalty) &&
+                    st->cfg.presence_penalty != 0.0f);
     if (!has_rep && !has_freq && !has_pres) {
         return;
     }
@@ -194,6 +198,9 @@ static void sampler_apply_penalties(const asmie_sampler_state_t *st,
         }
 
         float v = logits[tok];
+        if (!asmie_fs_isfinitef(v)) {
+            continue;
+        }
         if (has_rep) {
             v = (v > 0.0f) ? (v / st->cfg.repeat_penalty) : (v * st->cfg.repeat_penalty);
         }
@@ -222,46 +229,81 @@ void asmie_sampler_build_probs(const asmie_sampler_state_t *st,
     sampler_apply_penalties(st, logits, vocab_size);
 
     /* Greedy / degenerate temperature -> exact one-hot distribution on argmax */
-    if (st->cfg.temperature <= 0.0f || st->cfg.top_k == 1U) {
+    if (asmie_fs_isnanf(st->cfg.temperature) ||
+        st->cfg.temperature <= 1e-7f ||
+        st->cfg.top_k == 1U) {
         int32_t best = asmie_sampler_greedy(logits, vocab_size);
         asmie_fs_memzero(logits, (size_t)vocab_size * sizeof(float));
         logits[best] = 1.0f;
         return;
     }
 
-    float    inv_temp  = 1.0f / st->cfg.temperature;
-    float    max_logit = -3.402823466e+38f;
+    float    inv_temp    = asmie_fs_isfinitef(st->cfg.temperature)
+                               ? (1.0f / st->cfg.temperature)
+                               : 0.0f;
+    float    raw_max     = 0.0f;
+    int      have_finite = 0;
+    uint32_t n_pos_inf   = 0U;
     uint32_t i;
 
     for (i = 0U; i < vocab_size; i++) {
         float v = logits[i];
         if (asmie_fs_isnanf(v)) {
-            v = -3.402823466e+38f;
-        } else {
-            v *= inv_temp;
+            continue;
         }
-        logits[i] = v;
-        if (v > max_logit) {
-            max_logit = v;
+        if (!asmie_fs_isfinitef(v)) {
+            if (v > 0.0f) {
+                n_pos_inf++;
+            }
+            continue;
+        }
+        if (!have_finite || v > raw_max) {
+            raw_max     = v;
+            have_finite = 1;
         }
     }
 
-    /* Numerically stable softmax in-place */
+    /* Numerically stable softmax: subtract raw_max BEFORE scaling by inv_temp! */
     float    sum_p    = 0.0f;
     float    max_prob = 0.0f;
     uint32_t max_idx  = 0U;
 
-    for (i = 0U; i < vocab_size; i++) {
-        float p = asmie_fs_expf(logits[i] - max_logit);
-        logits[i] = p;
-        sum_p += p;
-        if (p > max_prob) {
-            max_prob = p;
-            max_idx  = i;
+    if (n_pos_inf > 0U) {
+        /* Exact limit when one or more logits are +Inf: uniform across +Inf entries */
+        for (i = 0U; i < vocab_size; i++) {
+            float v = logits[i];
+            float p = (!asmie_fs_isnanf(v) && !asmie_fs_isfinitef(v) && v > 0.0f) ? 1.0f : 0.0f;
+            logits[i] = p;
+            sum_p += p;
+            if (p > max_prob) {
+                max_prob = p;
+                max_idx  = i;
+            }
+        }
+    } else if (!have_finite) {
+        /* All logits were NaN or -Inf -> deterministic fallback to token 0 */
+        asmie_fs_memzero(logits, (size_t)vocab_size * sizeof(float));
+        logits[0] = 1.0f;
+        return;
+    } else {
+        for (i = 0U; i < vocab_size; i++) {
+            float v = logits[i];
+            float p = 0.0f;
+            if (asmie_fs_isfinitef(v)) {
+                float diff   = v - raw_max;
+                float scaled = (inv_temp > 0.0f) ? (diff * inv_temp) : 0.0f;
+                p = asmie_fs_expf(scaled);
+            }
+            logits[i] = p;
+            sum_p += p;
+            if (p > max_prob) {
+                max_prob = p;
+                max_idx  = i;
+            }
         }
     }
 
-    if (sum_p <= 0.0f) {
+    if (!(sum_p > 0.0f) || !asmie_fs_isfinitef(sum_p)) {
         asmie_fs_memzero(logits, (size_t)vocab_size * sizeof(float));
         logits[max_idx] = 1.0f;
         return;
@@ -274,8 +316,9 @@ void asmie_sampler_build_probs(const asmie_sampler_state_t *st,
     max_prob *= inv_sum;
 
     /* Min-P filter */
-    if (st->cfg.min_p > 0.0f && st->cfg.min_p < 1.0f) {
-        float thresh = st->cfg.min_p * max_prob;
+    if (asmie_fs_isfinitef(st->cfg.min_p) && st->cfg.min_p > 0.0f) {
+        float mp = (st->cfg.min_p > 1.0f) ? 1.0f : st->cfg.min_p;
+        float thresh = mp * max_prob;
         float kept_sum = 0.0f;
         for (i = 0U; i < vocab_size; i++) {
             if (logits[i] < thresh && i != max_idx) {
@@ -293,7 +336,8 @@ void asmie_sampler_build_probs(const asmie_sampler_state_t *st,
     }
 
     int need_topk = (st->cfg.top_k > 0U && st->cfg.top_k < vocab_size);
-    int need_topp = (st->cfg.top_p > 0.0f && st->cfg.top_p < 1.0f);
+    int need_topp = (asmie_fs_isfinitef(st->cfg.top_p) &&
+                     st->cfg.top_p > 0.0f && st->cfg.top_p < 1.0f);
 
     if (!need_topk && !need_topp) {
         return;
@@ -426,7 +470,9 @@ int32_t asmie_sampler_sample(asmie_sampler_state_t *st,
     }
 
     /* Fast path: greedy without sorting/softmax */
-    if (st->cfg.temperature <= 0.0f || st->cfg.top_k == 1U) {
+    if (asmie_fs_isnanf(st->cfg.temperature) ||
+        st->cfg.temperature <= 1e-7f ||
+        st->cfg.top_k == 1U) {
         sampler_apply_penalties(st, logits, vocab_size);
         int32_t best = asmie_sampler_greedy(logits, vocab_size);
         asmie_sampler_record_token(st, best);

@@ -183,10 +183,14 @@ static asmie_status_t gr_skip_value(gguf_reader_t *r, uint32_t vtype, int depth)
         if (st != ASMIE_OK) return st;
         sz = gguf_scalar_size(elem_type);
         if (sz > 0U) {
-            if (count > (r->io->size / (uint64_t)sz)) {
+            if (count > ((r->io->size - r->pos) / (uint64_t)sz)) {
                 return ASMIE_ERR_BOUNDS;
             }
             return gr_skip(r, count * (uint64_t)sz);
+        }
+        /* Non-scalar elements (STRING >= 8B, ARRAY >= 12B) each consume >= 8B */
+        if (count > ((r->io->size - r->pos) / 8U)) {
+            return ASMIE_ERR_BOUNDS;
         }
         {
             uint64_t i;
@@ -335,8 +339,13 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
     }
     if ((st = gr_u64(&r, &n_tensors)) != ASMIE_OK) return st;
     if ((st = gr_u64(&r, &n_kv)) != ASMIE_OK) return st;
-    if (n_tensors > UINT64_C(1000000) || n_kv > UINT64_C(1000000)) {
+    if (n_tensors == 0U || n_tensors > (uint64_t)FMT_MAX_TENSORS ||
+        n_kv > (uint64_t)FMT_MAX_KV_COUNT) {
         return ASMIE_ERR_FORMAT;
+    }
+    /* Every KV takes >= 12B and every tensor info takes >= 32B on disk */
+    if (n_kv > ((io->size - r.pos) / 12U) || n_tensors > ((io->size - r.pos) / 32U)) {
+        return ASMIE_ERR_BOUNDS;
     }
 
     /* ---- 1. Parse All GGUF KV Metadata Entries ---- */
@@ -392,8 +401,12 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             uint64_t total_str = 0U;
             if ((st = gr_u32(&r, &et)) != ASMIE_OK) goto cleanup;
             if ((st = gr_u64(&r, &cnt)) != ASMIE_OK) goto cleanup;
-            if (et != GGUF_TYPE_STRING || cnt > UINT64_C(2000000)) {
+            if (et != GGUF_TYPE_STRING || cnt > (uint64_t)FMT_MAX_VOCAB_SIZE) {
                 st = ASMIE_ERR_FORMAT;
+                goto cleanup;
+            }
+            if (cnt > ((io->size - r.pos) / 8U)) {
+                st = ASMIE_ERR_BOUNDS;
                 goto cleanup;
             }
             tmeta.tokens_arr_off = r.pos;
@@ -401,6 +414,14 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             for (k = 0U; k < cnt; ++k) {
                 uint64_t sl = 0U;
                 if ((st = gr_string_buf(&r, NULL, 0U, &sl)) != ASMIE_OK) goto cleanup;
+                if (sl > (uint64_t)FMT_MAX_TOKEN_LEN) {
+                    st = ASMIE_ERR_FORMAT;
+                    goto cleanup;
+                }
+                if (sl + 1U > (uint64_t)(UINT32_MAX - 1U) - total_str) {
+                    st = ASMIE_ERR_OVERFLOW;
+                    goto cleanup;
+                }
                 total_str += sl + 1U;
             }
             tmeta.tokens_str_bytes = (uint32_t)total_str;
@@ -412,14 +433,35 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             uint64_t cnt = 0U;
             if ((st = gr_u32(&r, &et)) != ASMIE_OK) goto cleanup;
             if ((st = gr_u64(&r, &cnt)) != ASMIE_OK) goto cleanup;
-            if (et == GGUF_TYPE_FLOAT32 && cnt <= UINT64_C(2000000)) {
+            if (et == GGUF_TYPE_FLOAT32) {
+                if (cnt > (uint64_t)FMT_MAX_VOCAB_SIZE) {
+                    st = ASMIE_ERR_FORMAT;
+                    goto cleanup;
+                }
+                if (cnt > ((io->size - r.pos) / 4U)) {
+                    st = ASMIE_ERR_BOUNDS;
+                    goto cleanup;
+                }
                 tmeta.scores_arr_off = r.pos;
                 tmeta.scores_count = (uint32_t)cnt;
                 if ((st = gr_skip(&r, cnt * 4U)) != ASMIE_OK) goto cleanup;
             } else {
-                uint64_t k;
-                for (k = 0U; k < cnt; ++k) {
-                    if ((st = gr_skip_value(&r, et, 1)) != ASMIE_OK) goto cleanup;
+                size_t esz = gguf_scalar_size(et);
+                if (esz > 0U) {
+                    if (cnt > ((io->size - r.pos) / (uint64_t)esz)) {
+                        st = ASMIE_ERR_BOUNDS;
+                        goto cleanup;
+                    }
+                    if ((st = gr_skip(&r, cnt * (uint64_t)esz)) != ASMIE_OK) goto cleanup;
+                } else {
+                    uint64_t k;
+                    if (cnt > ((io->size - r.pos) / 8U)) {
+                        st = ASMIE_ERR_BOUNDS;
+                        goto cleanup;
+                    }
+                    for (k = 0U; k < cnt; ++k) {
+                        if ((st = gr_skip_value(&r, et, 1)) != ASMIE_OK) goto cleanup;
+                    }
                 }
             }
         } else if (fmt_strcmp(key, "tokenizer.ggml.merges") == 0 && vtype == GGUF_TYPE_ARRAY) {
@@ -428,18 +470,47 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             uint64_t total_m = 0U;
             if ((st = gr_u32(&r, &et)) != ASMIE_OK) goto cleanup;
             if ((st = gr_u64(&r, &cnt)) != ASMIE_OK) goto cleanup;
-            if (et == GGUF_TYPE_STRING && cnt <= UINT64_C(2000000)) {
+            if (et == GGUF_TYPE_STRING) {
+                if (cnt > (uint64_t)FMT_MAX_VOCAB_SIZE) {
+                    st = ASMIE_ERR_FORMAT;
+                    goto cleanup;
+                }
+                if (cnt > ((io->size - r.pos) / 8U)) {
+                    st = ASMIE_ERR_BOUNDS;
+                    goto cleanup;
+                }
                 tmeta.merges_arr_off = r.pos;
                 tmeta.merges_count = (uint32_t)cnt;
                 for (k = 0U; k < cnt; ++k) {
                     uint64_t sl = 0U;
                     if ((st = gr_string_buf(&r, NULL, 0U, &sl)) != ASMIE_OK) goto cleanup;
+                    if (sl > (uint64_t)FMT_MAX_TOKEN_LEN) {
+                        st = ASMIE_ERR_FORMAT;
+                        goto cleanup;
+                    }
+                    if (sl + 1U > (uint64_t)(UINT32_MAX - 1U) - total_m) {
+                        st = ASMIE_ERR_OVERFLOW;
+                        goto cleanup;
+                    }
                     total_m += sl + 1U;
                 }
                 tmeta.merges_str_bytes = (uint32_t)total_m;
             } else {
-                for (k = 0U; k < cnt; ++k) {
-                    if ((st = gr_skip_value(&r, et, 1)) != ASMIE_OK) goto cleanup;
+                size_t esz = gguf_scalar_size(et);
+                if (esz > 0U) {
+                    if (cnt > ((io->size - r.pos) / (uint64_t)esz)) {
+                        st = ASMIE_ERR_BOUNDS;
+                        goto cleanup;
+                    }
+                    if ((st = gr_skip(&r, cnt * (uint64_t)esz)) != ASMIE_OK) goto cleanup;
+                } else {
+                    if (cnt > ((io->size - r.pos) / 8U)) {
+                        st = ASMIE_ERR_BOUNDS;
+                        goto cleanup;
+                    }
+                    for (k = 0U; k < cnt; ++k) {
+                        if ((st = gr_skip_value(&r, et, 1)) != ASMIE_OK) goto cleanup;
+                    }
                 }
             }
         } else if (!fmt_str_has_prefix(key, "general.") && !fmt_str_has_prefix(key, "tokenizer.")) {
@@ -450,80 +521,105 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
                 const char *suf = dot + 1;
                 if (fmt_strcmp(suf, "block_count") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_LAYERS) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.n_layers = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "embedding_length") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.hidden_size = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "feed_forward_length") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_INTERMEDIATE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.intermediate_size = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "context_length") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_SEQ_LEN) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.max_seq_len = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "vocab_size") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_VOCAB_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.vocab_size = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.head_count") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HEADS) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.n_heads = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.head_count_kv") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HEADS) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.n_kv_heads = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.key_length") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.head_dim = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.value_length") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.v_head_dim = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.layer_norm_rms_epsilon") == 0 ||
                            fmt_strcmp(suf, "attention.layer_norm_epsilon") == 0) {
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
+                    if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.norm_eps = fval;
                 } else if (fmt_strcmp(suf, "attention.sliding_window") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_SEQ_LEN) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.sliding_window = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.logit_softcapping") == 0 ||
                            fmt_strcmp(suf, "attn_logit_softcapping") == 0) {
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
+                    if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.attn_logit_softcap = fval;
                 } else if (fmt_strcmp(suf, "final_logit_softcapping") == 0) {
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
+                    if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.final_logit_softcap = fval;
                 } else if (fmt_strcmp(suf, "attention.kv_lora_rank") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.kv_lora_rank = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "attention.q_lora_rank") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.q_lora_rank = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "rope.dimension_count") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.rope_dim = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "rope.freq_base") == 0) {
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
+                    if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.rope_freq_base = fval;
                 } else if (fmt_strcmp(suf, "rope.scaling.factor") == 0) {
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
+                    if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.rope_freq_scale = fval;
                 } else if (fmt_strcmp(suf, "expert_count") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_EXPERTS) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.n_experts = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "expert_used_count") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_EXPERTS) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.n_experts_used = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "expert_feed_forward_length") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_INTERMEDIATE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.expert_ffn_dim = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "expert_shared_count") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_SHARED_EXPERTS) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.n_shared_experts = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "ssm.state_size") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.ssm_d_state = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "ssm.conv_kernel") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.ssm_d_conv = (uint32_t)uval;
                 } else if (fmt_strcmp(suf, "ssm.time_step_rank") == 0) {
                     if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval > (uint64_t)FMT_MAX_HIDDEN_SIZE) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.ssm_dt_rank = (uint32_t)uval;
                 } else {
                     if ((st = gr_skip_value(&r, vtype, 0)) != ASMIE_OK) goto cleanup;
@@ -541,8 +637,14 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
     }
 
     /* ---- 2. Parse Tensor Info Directory ---- */
-    if (n_tensors > 0U) {
-        trecs = (gguf_tensor_rec_t *)calloc((size_t)n_tensors, sizeof(gguf_tensor_rec_t));
+    {
+        size_t nt_sz = 0U, alloc_bytes = 0U;
+        if (!fmt_u64_to_size(n_tensors, &nt_sz) ||
+            !fmt_size_mul_checked(nt_sz, sizeof(gguf_tensor_rec_t), &alloc_bytes)) {
+            st = ASMIE_ERR_OVERFLOW;
+            goto cleanup;
+        }
+        trecs = (gguf_tensor_rec_t *)calloc(nt_sz, sizeof(gguf_tensor_rec_t));
         if (!trecs) {
             st = ASMIE_ERR_OOM;
             goto cleanup;
@@ -565,6 +667,10 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             if (d < nd) {
                 uint64_t dv = 0U;
                 if ((st = gr_u64(&r, &dv)) != ASMIE_OK) goto cleanup;
+                if (dv == 0U || dv > (uint64_t)UINT32_MAX) {
+                    st = ASMIE_ERR_FORMAT;
+                    goto cleanup;
+                }
                 trecs[i].ne[d] = (uint32_t)dv;
             } else {
                 trecs[i].ne[d] = 1U;
@@ -578,40 +684,101 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             st = ASMIE_ERR_UNSUPPORTED;
             goto cleanup;
         }
-        trecs[i].nbytes = fmt_tensor_nbytes(trecs[i].dtype, nd, trecs[i].ne);
+        if (!fmt_tensor_nbytes_checked(trecs[i].dtype, nd, trecs[i].ne, &trecs[i].nbytes)) {
+            st = ASMIE_ERR_OVERFLOW;
+            goto cleanup;
+        }
 
         /* Infer layer/expert counts if absent from KV metadata */
         fmt_map_tensor_name_to_role(trecs[i].name, &lidx, &eidx, &is_sh);
-        if (lidx != ASMIE_LAYER_NONE && (uint32_t)lidx + 1U > model_out->cfg.n_layers) {
-            model_out->cfg.n_layers = (uint32_t)lidx + 1U;
+        if (lidx != ASMIE_LAYER_NONE) {
+            if ((uint32_t)lidx >= FMT_MAX_LAYERS) {
+                st = ASMIE_ERR_FORMAT;
+                goto cleanup;
+            }
+            if ((uint32_t)lidx + 1U > model_out->cfg.n_layers) {
+                model_out->cfg.n_layers = (uint32_t)lidx + 1U;
+            }
         }
         if (is_sh && model_out->cfg.n_shared_experts == 0U) {
             model_out->cfg.n_shared_experts = 1U;
-        } else if (eidx != ASMIE_EXPERT_NONE && (uint32_t)eidx + 1U > model_out->cfg.n_experts) {
-            model_out->cfg.n_experts = (uint32_t)eidx + 1U;
+        } else if (eidx != ASMIE_EXPERT_NONE) {
+            if ((uint32_t)eidx >= FMT_MAX_EXPERTS) {
+                st = ASMIE_ERR_FORMAT;
+                goto cleanup;
+            }
+            if ((uint32_t)eidx + 1U > model_out->cfg.n_experts) {
+                model_out->cfg.n_experts = (uint32_t)eidx + 1U;
+            }
         }
     }
 
-    data_start = fmt_align_up_u64(r.pos, (uint64_t)alignment);
+    if (!fmt_align_up_u64_checked(r.pos, (uint64_t)alignment, &data_start) ||
+        data_start > io->size) {
+        st = ASMIE_ERR_BOUNDS;
+        goto cleanup;
+    }
+
+    /* Pre-validate every tensor's file range before allocating meta_arena */
+    for (i = 0U; i < n_tensors; ++i) {
+        uint64_t abs_off;
+        if (trecs[i].rel_offset > io->size - data_start) {
+            st = ASMIE_ERR_BOUNDS;
+            goto cleanup;
+        }
+        abs_off = data_start + trecs[i].rel_offset;
+        if (trecs[i].nbytes > io->size - abs_off) {
+            st = ASMIE_ERR_BOUNDS;
+            goto cleanup;
+        }
+    }
 
     /* ---- 3. Size & Allocate Single meta_arena ---- */
     can_mmap = (io->map_ptr != NULL);
     stream_mode = (opts && opts->stream_layers != 0U) ? 1 : 0;
     copy_payloads = (!can_mmap && !stream_mode) ? 1 : 0;
 
-    needed_arena = fmt_calc_layers_arena_bytes(&model_out->cfg) + 256U;
+    if (!fmt_calc_layers_arena_bytes_checked(&model_out->cfg, &needed_arena) ||
+        !fmt_size_add_checked(needed_arena, 256U, &needed_arena)) {
+        st = ASMIE_ERR_OVERFLOW;
+        goto cleanup;
+    }
     if (tmeta.tokens_count > 0U) {
-        needed_arena += asmie_align_up((size_t)tmeta.tokens_count * sizeof(uint32_t), 8U) + 8U;
-        needed_arena += asmie_align_up((size_t)tmeta.tokens_count * sizeof(float), 8U) + 8U;
-        needed_arena += asmie_align_up((size_t)tmeta.tokens_count * sizeof(uint16_t), 8U) + 8U;
-        needed_arena += asmie_align_up((size_t)tmeta.tokens_str_bytes + 1U, 8U) + 8U;
+        size_t tc = (size_t)tmeta.tokens_count;
+        size_t b_off, b_sc, b_len, b_str, b_mrg;
+        if (!fmt_size_mul_checked(tc, sizeof(uint32_t), &b_off) ||
+            !fmt_size_mul_checked(tc, sizeof(float), &b_sc) ||
+            !fmt_size_mul_checked(tc, sizeof(uint16_t), &b_len) ||
+            !fmt_size_add_checked((size_t)tmeta.tokens_str_bytes, 16U, &b_str) ||
+            !fmt_size_add_checked(needed_arena, b_off + 16U, &needed_arena) ||
+            !fmt_size_add_checked(needed_arena, b_sc + 16U, &needed_arena) ||
+            !fmt_size_add_checked(needed_arena, b_len + 16U, &needed_arena) ||
+            !fmt_size_add_checked(needed_arena, b_str, &needed_arena)) {
+            st = ASMIE_ERR_OVERFLOW;
+            goto cleanup;
+        }
         if (tmeta.merges_count > 0U) {
-            needed_arena += asmie_align_up((size_t)tmeta.merges_str_bytes + 1U, 8U) + 8U;
+            if (!fmt_size_add_checked((size_t)tmeta.merges_str_bytes, 16U, &b_mrg) ||
+                !fmt_size_add_checked(needed_arena, b_mrg, &needed_arena)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto cleanup;
+            }
         }
     }
     if (copy_payloads) {
+        uint64_t payload_sum = 0U;
         for (i = 0U; i < n_tensors; ++i) {
-            needed_arena += (size_t)fmt_align_up_u64(trecs[i].nbytes, 64U) + 64U;
+            uint64_t aligned_nb = 0U;
+            size_t add_sz = 0U;
+            if (!fmt_u64_add_checked(payload_sum, trecs[i].nbytes, &payload_sum) ||
+                payload_sum > io->size ||
+                !fmt_align_up_u64_checked(trecs[i].nbytes, 64U, &aligned_nb) ||
+                !fmt_u64_add_checked(aligned_nb, 64U, &aligned_nb) ||
+                !fmt_u64_to_size(aligned_nb, &add_sz) ||
+                !fmt_size_add_checked(needed_arena, add_sz, &needed_arena)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto cleanup;
+            }
         }
     }
 
@@ -650,7 +817,8 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         for (k = 0U; k < V; ++k) {
             uint64_t sl = 0U;
             if ((st = gr_u64(&tr, &sl)) != ASMIE_OK) goto fail_model;
-            if (sl > 65535U || cur_off + (uint32_t)sl >= tmeta.tokens_str_bytes + 1U) {
+            if (sl > (uint64_t)FMT_MAX_TOKEN_LEN ||
+                sl >= (uint64_t)(tmeta.tokens_str_bytes + 1U - cur_off)) {
                 st = ASMIE_ERR_BOUNDS;
                 goto fail_model;
             }
@@ -682,7 +850,8 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
             for (k = 0U; k < tmeta.merges_count; ++k) {
                 uint64_t sl = 0U;
                 if ((st = gr_u64(&tr, &sl)) != ASMIE_OK) goto fail_model;
-                if (mcur + (uint32_t)sl >= tmeta.merges_str_bytes + 1U) {
+                if (sl > (uint64_t)FMT_MAX_TOKEN_LEN ||
+                    sl >= (uint64_t)(tmeta.merges_str_bytes + 1U - mcur)) {
                     st = ASMIE_ERR_BOUNDS;
                     goto fail_model;
                 }
@@ -713,7 +882,7 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
 
     /* ---- 5. Map & Bind All Tensors Zero-Copy ---- */
     for (i = 0U; i < n_tensors; ++i) {
-        uint64_t abs_off = data_start + trecs[i].rel_offset;
+        uint64_t abs_off;
         uint64_t nbytes = trecs[i].nbytes;
         uint16_t lidx = ASMIE_LAYER_NONE, eidx = ASMIE_EXPERT_NONE;
         int is_sh = 0;
@@ -722,7 +891,12 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         uint32_t tflags = 0U;
         void *ptr = NULL;
 
-        if (nbytes > io->size || abs_off > io->size - nbytes) {
+        if (trecs[i].rel_offset > io->size - data_start) {
+            st = ASMIE_ERR_BOUNDS;
+            goto fail_model;
+        }
+        abs_off = data_start + trecs[i].rel_offset;
+        if (nbytes > io->size - abs_off) {
             st = ASMIE_ERR_BOUNDS;
             goto fail_model;
         }
@@ -733,19 +907,30 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         }
 
         if (can_mmap && !stream_mode) {
-            const void *p = fmt_io_map_or_null(io, abs_off, (size_t)nbytes);
+            size_t map_sz = 0U;
+            const void *p;
+            if (!fmt_u64_to_size(nbytes, &map_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto fail_model;
+            }
+            p = fmt_io_map_or_null(io, abs_off, map_sz);
             if (!p) {
                 st = ASMIE_ERR_IO;
                 goto fail_model;
             }
             ptr = (void *)(uintptr_t)p;
         } else if (copy_payloads) {
-            ptr = fmt_arena_alloc(&model_out->meta_arena, (size_t)nbytes, 64U);
+            size_t cp_sz = 0U;
+            if (!fmt_u64_to_size(nbytes, &cp_sz)) {
+                st = ASMIE_ERR_OVERFLOW;
+                goto fail_model;
+            }
+            ptr = fmt_arena_alloc(&model_out->meta_arena, cp_sz, 64U);
             if (!ptr) {
                 st = ASMIE_ERR_OOM;
                 goto fail_model;
             }
-            if ((st = fmt_io_read_exact(io, abs_off, ptr, (size_t)nbytes)) != ASMIE_OK) {
+            if ((st = fmt_io_read_exact(io, abs_off, ptr, cp_sz)) != ASMIE_OK) {
                 goto fail_model;
             }
         } else {
@@ -764,6 +949,9 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         model_out->cfg.flags |= ASMIE_MODEL_FLAG_STREAM_LAYERS;
     }
     fmt_finalize_model_config(model_out);
+    if ((st = fmt_validate_model_config(model_out)) != ASMIE_OK) {
+        goto fail_model;
+    }
     free(trecs);
     return ASMIE_OK;
 

@@ -75,7 +75,8 @@ ASMIE_EXTERN_C_BEGIN
 #if defined(__arm__) || defined(_M_ARM) || defined(__thumb__)
 #  if defined(__ARM_ARCH_6M__) || defined(__ARM_ARCH_7M__) || \
       defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_8M_BASE__) || \
-      defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__)
+      defined(__ARM_ARCH_8M_MAIN__) || defined(__ARM_ARCH_8_1M_MAIN__) || \
+      (defined(__ARM_ARCH_PROFILE) && (__ARM_ARCH_PROFILE == 'M'))
 #    define ASMIE_ARCH_ARM_CORTEX_M 1
 #    define ASMIE_ARCH_ARM32        1
 #  else
@@ -119,8 +120,13 @@ ASMIE_EXTERN_C_BEGIN
 #  define ASMIE_ARCH_GENERIC      0
 #endif
 
-#if ASMIE_ARCH_X86_64 || ASMIE_ARCH_AARCH64 || ASMIE_ARCH_RISCV64 || \
-    ASMIE_ARCH_WASM64 || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8)
+#if defined(__SIZEOF_POINTER__)
+#  if __SIZEOF_POINTER__ == 8
+#    define ASMIE_PTR_SIZE 8
+#  else
+#    define ASMIE_PTR_SIZE 4
+#  endif
+#elif ASMIE_ARCH_X86_64 || ASMIE_ARCH_AARCH64 || ASMIE_ARCH_RISCV64 || ASMIE_ARCH_WASM64
 #  define ASMIE_PTR_SIZE 8
 #else
 #  define ASMIE_PTR_SIZE 4
@@ -231,11 +237,11 @@ ASMIE_EXTERN_C_BEGIN
  * ============================================================================ */
 
 #ifndef ASMIE_API
-#  if ASMIE_OS_WINDOWS && defined(ASMIE_SHARED_BUILD)
+#  if ASMIE_OS_WINDOWS && defined(ASMIE_SHARED_BUILD) && (ASMIE_SHARED_BUILD)
 #    define ASMIE_API __declspec(dllexport)
-#  elif ASMIE_OS_WINDOWS && defined(ASMIE_SHARED_USE)
+#  elif ASMIE_OS_WINDOWS && defined(ASMIE_SHARED_USE) && (ASMIE_SHARED_USE)
 #    define ASMIE_API __declspec(dllimport)
-#  elif (ASMIE_CC_GCC || ASMIE_CC_CLANG) && defined(ASMIE_SHARED_BUILD)
+#  elif (ASMIE_CC_GCC || ASMIE_CC_CLANG) && defined(ASMIE_SHARED_BUILD) && (ASMIE_SHARED_BUILD)
 #    define ASMIE_API __attribute__((visibility("default")))
 #  else
 #    define ASMIE_API
@@ -276,8 +282,8 @@ ASMIE_EXTERN_C_BEGIN
 #  define ASMIE_PREFETCH_R(p) __builtin_prefetch((const void *)(p), 0, 3)
 #  define ASMIE_PREFETCH_W(p) __builtin_prefetch((const void *)(p), 1, 3)
 #else
-#  define ASMIE_LIKELY(x)     (x)
-#  define ASMIE_UNLIKELY(x)   (x)
+#  define ASMIE_LIKELY(x)     (!!(x))
+#  define ASMIE_UNLIKELY(x)   (!!(x))
 #  define ASMIE_PREFETCH_R(p) ((void)(p))
 #  define ASMIE_PREFETCH_W(p) ((void)(p))
 #endif
@@ -296,6 +302,8 @@ ASMIE_EXTERN_C_BEGIN
 #  define ASMIE_STATIC_ASSERT(cond, id) \
      extern int asmie_static_assert_##id[(cond) ? 1 : -1]
 #endif
+
+ASMIE_STATIC_ASSERT(sizeof(void *) == ASMIE_PTR_SIZE, ptr_size_matches);
 
 /* ============================================================================
  * 6. ISA Capability Bitmask (uint64_t)

@@ -90,22 +90,30 @@
   ;; Exact IEEE-754 constants from docs/RESEARCH.md §5.1
   ;; --------------------------------------------------------------------------
   (func $fast_expf_v128 (param $x v128) (result v128)
+    (local $lo v128)
     (local $xc v128)
     (local $kf v128)
     (local $ki v128)
     (local $r  v128)
     (local $p  v128)
     (local $scale v128)
+    (local $under v128)
 
+    (local.set $lo (v128.const i32x4 0xC2AEAC50 0xC2AEAC50 0xC2AEAC50 0xC2AEAC50))
+    (local.set $under (f32x4.lt (local.get $x) (local.get $lo)))
     (local.set $xc
       (f32x4.pmin
-        (f32x4.pmax (local.get $x) (v128.const i32x4 0xC2AEAC50 0xC2AEAC50 0xC2AEAC50 0xC2AEAC50))
+        (f32x4.pmax (local.get $x) (local.get $lo))
         (v128.const i32x4 0x42B0C0A5 0x42B0C0A5 0x42B0C0A5 0x42B0C0A5)))
     (local.set $kf
       (f32x4.nearest
         (f32x4.mul (local.get $xc)
           (v128.const i32x4 0x3FB8AA3B 0x3FB8AA3B 0x3FB8AA3B 0x3FB8AA3B))))
-    (local.set $ki (i32x4.trunc_sat_f32x4_s (local.get $kf)))
+    (local.set $ki
+      (i32x4.min_s
+        (i32x4.max_s (i32x4.trunc_sat_f32x4_s (local.get $kf))
+          (v128.const i32x4 -126 -126 -126 -126))
+        (v128.const i32x4 127 127 127 127)))
 
     ;; Cody-Waite split range reduction r = (xc - kf*LN2_HI) - kf*LN2_LO
     (local.set $r
@@ -144,11 +152,12 @@
         (v128.const f32x4 1.0 1.0 1.0 1.0)))
 
     ;; Scale by 2^k via IEEE-754 exponent bit injection ((ki + 127) << 23)
+    ;; and flush x < -87.33654475f cleanly to exact +0.0f (NaN passes through!)
     (local.set $scale
       (i32x4.shl
         (i32x4.add (local.get $ki) (v128.const i32x4 127 127 127 127))
         (i32.const 23)))
-    (f32x4.mul (local.get $p) (local.get $scale))
+    (v128.andnot (f32x4.mul (local.get $p) (local.get $scale)) (local.get $under))
   )
 
   ;; --------------------------------------------------------------------------
@@ -560,6 +569,7 @@
     (local $xv v128)
     (local $v_inv v128)
     (local $ss f32)
+    (local $ms f32)
     (local $inv_rms f32)
     (local $xf f32)
 
@@ -587,9 +597,11 @@
       )
     )
 
-    (local.set $inv_rms
-      (f32.div (f32.const 1.0)
-        (f32.sqrt (f32.add (f32.div (local.get $ss) (f32.convert_i32_u (local.get $n))) (local.get $eps)))))
+    (local.set $ms (f32.add (f32.div (local.get $ss) (f32.convert_i32_u (local.get $n))) (local.get $eps)))
+    (if (f32.le (local.get $ms) (f32.const 0.0))
+      (then (local.set $inv_rms (f32.const 0.0)))
+      (else (local.set $inv_rms (f32.div (f32.const 1.0) (f32.sqrt (local.get $ms)))))
+    )
     (local.set $v_inv (f32x4.splat (local.get $inv_rms)))
 
     ;; Pass 2: normalize and scale
@@ -657,9 +669,11 @@
     (local $gv v128)
     (local $uv v128)
     (local $ev v128)
+    (local $siluv v128)
     (local $gf f32)
     (local $uf f32)
     (local $ef f32)
+    (local $siluf f32)
 
     (block $sv_done
       (loop $sv_loop
@@ -668,10 +682,12 @@
         (local.set $gv (v128.load (i32.add (local.get $gate) (local.get $off))))
         (local.set $uv (v128.load (i32.add (local.get $up)   (local.get $off))))
         (local.set $ev (call $fast_expf_v128 (f32x4.neg (local.get $gv))))
+        (local.set $siluv
+          (v128.andnot
+            (f32x4.div (local.get $gv) (f32x4.add (v128.const f32x4 1.0 1.0 1.0 1.0) (local.get $ev)))
+            (f32x4.lt (local.get $gv) (v128.const f32x4 -88.0 -88.0 -88.0 -88.0))))
         (v128.store (i32.add (local.get $out) (local.get $off))
-          (f32x4.div
-            (f32x4.mul (local.get $gv) (local.get $uv))
-            (f32x4.add (v128.const f32x4 1.0 1.0 1.0 1.0) (local.get $ev))))
+          (f32x4.mul (local.get $siluv) (local.get $uv)))
         (local.set $i (i32.add (local.get $i) (i32.const 4)))
         (br $sv_loop)
       )
@@ -683,11 +699,14 @@
         (local.set $off (i32.shl (local.get $i) (i32.const 2)))
         (local.set $gf (f32.load (i32.add (local.get $gate) (local.get $off))))
         (local.set $uf (f32.load (i32.add (local.get $up)   (local.get $off))))
-        (local.set $ef (f32x4.extract_lane 0 (call $fast_expf_v128 (f32x4.splat (f32.neg (local.get $gf))))))
+        (if (f32.lt (local.get $gf) (f32.const -88.0))
+          (then (local.set $siluf (f32.const 0.0)))
+          (else
+            (local.set $ef (f32x4.extract_lane 0 (call $fast_expf_v128 (f32x4.splat (f32.neg (local.get $gf))))))
+            (local.set $siluf (f32.div (local.get $gf) (f32.add (f32.const 1.0) (local.get $ef)))))
+        )
         (f32.store (i32.add (local.get $out) (local.get $off))
-          (f32.mul
-            (f32.div (local.get $gf) (f32.add (f32.const 1.0) (local.get $ef)))
-            (local.get $uf)))
+          (f32.mul (local.get $siluf) (local.get $uf)))
         (local.set $i (i32.add (local.get $i) (i32.const 1)))
         (br $st_loop)
       )

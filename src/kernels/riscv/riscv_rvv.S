@@ -26,6 +26,7 @@ ASMIE_FILE_HEADER
  * ---------------------------------------------------------------------------- */
 #if defined(__riscv_atomic)
 ASMIE_FUNC_BEGIN asmie_spin_barrier_wait_rv
+    beqz    a0, .L_rv_bar_done
     li      t0, 1
     bleu    a1, t0, .L_rv_bar_done
 
@@ -121,7 +122,10 @@ ASMIE_FUNC_END asmie_rv_f16_to_f32
  *      a0 = out, a1 = w, a2 = x, a3 = n
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_vec_dot_f32_rvv
+    beqz    a0, .L_vdf32_ret
     beqz    a3, .L_vdf32_zero
+    beqz    a1, .L_vdf32_zero
+    beqz    a2, .L_vdf32_zero
 
     mv      t4, a3                      /* save original n for reduction vl */
     vsetvli t0, zero, e32, m4, ta, ma   /* VLMAX for e32,m4 */
@@ -149,6 +153,7 @@ ASMIE_ALIGN_LOOP
 
 .L_vdf32_zero:
     sw      zero, 0(a0)
+.L_vdf32_ret:
     ret
 ASMIE_FUNC_END asmie_vec_dot_f32_rvv
 
@@ -159,7 +164,13 @@ ASMIE_FUNC_END asmie_vec_dot_f32_rvv
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_gemv_f32_rvv
     ASMIE_RV_PROLOGUE 6, 0, 0
+    beqz    a0, .L_gf32_done
     beqz    a3, .L_gf32_done
+    beqz    a1, .L_gf32_null_in
+    bnez    a2, .L_gf32_start
+.L_gf32_null_in:
+    li      a4, 0
+.L_gf32_start:
 
     slli    s0, a4, 2                   /* s0 = row_bytes = k * 4 */
     li      t6, 4
@@ -206,14 +217,14 @@ ASMIE_ALIGN_LOOP
 
     vsetvli t0, a4, e32, m4, ta, ma
     vmv.s.x v28, zero
-    vfredusum.vs v20, v0,  v28
-    vfredusum.vs v21, v4,  v28
-    vfredusum.vs v22, v8,  v28
-    vfredusum.vs v23, v12, v28
-    vfmv.f.s ft0, v20
-    vfmv.f.s ft1, v21
-    vfmv.f.s ft2, v22
-    vfmv.f.s ft3, v23
+    vfredusum.vs v16, v0,  v28
+    vfredusum.vs v20, v4,  v28
+    vfredusum.vs v24, v8,  v28
+    vfredusum.vs v28, v12, v28
+    vfmv.f.s ft0, v16
+    vfmv.f.s ft1, v20
+    vfmv.f.s ft2, v24
+    vfmv.f.s ft3, v28
     fsw     ft0,  0(a0)
     fsw     ft1,  4(a0)
     fsw     ft2,  8(a0)
@@ -282,9 +293,12 @@ ASMIE_FUNC_END asmie_gemv_f32_rvv
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_rvv
     ASMIE_RV_PROLOGUE 4, 1, 0
+    beqz    a0, .L_vdq8_ret
     srli    s0, a3, 5                   /* nb = n / 32 */
     fmv.w.x ft5, zero                   /* float accumulator = 0.0f */
     beqz    s0, .L_vdq8_store
+    beqz    a1, .L_vdq8_store
+    beqz    a2, .L_vdq8_store
 
     mv      s1, a1                      /* w block ptr */
     mv      s2, a2                      /* x block ptr */
@@ -318,6 +332,9 @@ ASMIE_ALIGN_LOOP
     sub     s3, s3, t0
     bnez    s3, .L_vdq8_inner
 
+    /* Restore SEW=32 before vmv.x.s so all 32 bits of v0[0] are extracted! */
+    li      t0, 1
+    vsetvli zero, t0, e32, m1, ta, ma
     vmv.x.s t2, v0
     fcvt.s.w ft2, t2
     fmadd.s ft5, ft2, ft1, ft5
@@ -329,6 +346,7 @@ ASMIE_ALIGN_LOOP
 
 .L_vdq8_store:
     fsw     ft5, 0(a0)
+.L_vdq8_ret:
     ASMIE_RV_EPILOGUE 4, 1, 0
 ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_rvv
 
@@ -339,9 +357,12 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_rvv
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_rvv
     ASMIE_RV_PROLOGUE 4, 1, 0
+    beqz    a0, .L_vdq4_ret
     srli    s0, a3, 5                   /* nb = n / 32 */
     fmv.w.x ft5, zero
     beqz    s0, .L_vdq4_store
+    beqz    a1, .L_vdq4_store
+    beqz    a2, .L_vdq4_store
 
     mv      s1, a1
     mv      s2, a2
@@ -381,6 +402,9 @@ ASMIE_ALIGN_LOOP
     sub     s3, s3, t0
     bnez    s3, .L_vdq4_inner
 
+    /* Restore SEW=32 before vmv.x.s so all 32 bits of v0[0] are extracted! */
+    li      t0, 1
+    vsetvli zero, t0, e32, m1, ta, ma
     vmv.x.s t2, v0
     fcvt.s.w ft2, t2
     fmadd.s ft5, ft2, ft1, ft5
@@ -392,6 +416,7 @@ ASMIE_ALIGN_LOOP
 
 .L_vdq4_store:
     fsw     ft5, 0(a0)
+.L_vdq4_ret:
     ASMIE_RV_EPILOGUE 4, 1, 0
 ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_rvv
 
@@ -407,9 +432,12 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_rvv
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_rvv
     ASMIE_RV_PROLOGUE 8, 1, 64
+    beqz    a0, .L_tq_done
     beqz    a3, .L_tq_done
     srli    s0, a4, 7                   /* s0 = nb = k / 128 */
-    beqz    s0, .L_tq_done
+    beqz    s0, .L_tq_zero_y
+    beqz    a1, .L_tq_zero_y
+    beqz    a2, .L_tq_zero_y
 
     mv      s1, a0                      /* cur y ptr */
     mv      s2, a1                      /* cur tile ptr */
@@ -518,6 +546,16 @@ ASMIE_ALIGN_LOOP
     add     s1, s1, t1
     sub     s4, s4, s5
     bnez    s4, .L_tq_strip
+    j       .L_tq_done
+
+.L_tq_zero_y:
+    mv      t2, a0
+    mv      t3, a3
+.L_tq_zero_loop:
+    sw      zero, 0(t2)
+    addi    t2, t2, 4
+    addi    t3, t3, -1
+    bnez    t3, .L_tq_zero_loop
 
 .L_tq_done:
     ASMIE_RV_EPILOGUE 8, 1, 64
@@ -530,6 +568,8 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_rvv
  *      a0 = out, a1 = x, a2 = w, a3 = n, fa0 (or a4) = eps
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_rvv
+    beqz    a0, .L_rms_done
+    beqz    a1, .L_rms_done
     beqz    a3, .L_rms_done
     ASMIE_RV_LOAD_F32_ARG5 ft1          /* ft1 = eps */
 
@@ -554,13 +594,24 @@ ASMIE_ALIGN_LOOP
     vfredusum.vs v8, v0, v8
     vfmv.f.s ft0, v8                    /* ss */
 
-    fcvt.s.lu ft2, a3                   /* (float)n */
+#if ASMIE_HAVE_RV64
+    fcvt.s.lu ft2, a3                   /* (float)n (RV64) */
+#else
+    fcvt.s.wu ft2, a3                   /* (float)n (RV32) */
+#endif
     fdiv.s  ft0, ft0, ft2               /* ss / n */
-    fadd.s  ft0, ft0, ft1               /* ss / n + eps */
+    fadd.s  ft0, ft0, ft1               /* mean_sq + eps */
+    fmv.w.x ft3, zero                   /* 0.0f */
+    fle.s   t4, ft0, ft3                /* mean_sq + eps <= 0.0f? (false for NaN) */
+    bnez    t4, .L_rms_zero_inv
     fsqrt.s ft0, ft0
     li      t4, 0x3F800000
     fmv.w.x ft3, t4                     /* 1.0f */
     fdiv.s  ft0, ft3, ft0               /* inv_rms = 1.0f / sqrt(mean_sq + eps) */
+    j       .L_rms_p2_start
+.L_rms_zero_inv:
+    fmv.w.x ft0, zero                   /* inv_rms = 0.0f when mean_sq + eps <= 0 */
+.L_rms_p2_start:
 
     /* Pass 2: out[i] = x[i] * inv_rms * (w ? w[i] : 1.0f) */
     mv      t2, a1
@@ -607,6 +658,9 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_rvv
  *      a0 = dst, a1 = a, a2 = b, a3 = n
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_BEGIN asmie_vec_add_f32_rvv
+    beqz    a0, .L_va_done
+    beqz    a1, .L_va_done
+    beqz    a2, .L_va_done
     beqz    a3, .L_va_done
 
 ASMIE_ALIGN_LOOP

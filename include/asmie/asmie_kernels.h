@@ -101,8 +101,8 @@ typedef struct asmie_attn_params_s {
     uint32_t     kv_stride_bytes; /* Byte stride between consecutive token slots */
     uint32_t     kv_dtype;        /* asmie_dtype_t (F32, F16, I8, Q8_0, Q4_0) */
     uint32_t     sink_len;        /* StreamingLLM pinned sink tokens [0, sink_len) */
-    uint32_t     ring_start;      /* Ring start index in [sink_len, ring_cap) */
-    uint32_t     ring_cap;        /* Total KV slots allocated (0 = linear, no wrap) */
+    uint32_t     ring_start;      /* Ring offset in [0, ring_cap) */
+    uint32_t     ring_cap;        /* Ring window capacity (max_seq - sink_len; 0 = linear) */
     float        scale;           /* Attention scale (typically 1.0f / sqrt(head_dim)) */
     float        softcap;         /* Gemma-2 logit softcap (0.0f = disabled) */
 } asmie_attn_params_t;
@@ -132,6 +132,9 @@ typedef struct asmie_ssm_params_s {
 } asmie_ssm_params_t;
 
 ASMIE_STATIC_ASSERT(sizeof(asmie_ssm_params_t) == (7U * ASMIE_PTR_SIZE + 16U), ssm_params_size);
+ASMIE_STATIC_ASSERT(offsetof(asmie_ssm_params_t, d_inner) == (7U * ASMIE_PTR_SIZE), ssm_params_dinner_off);
+ASMIE_STATIC_ASSERT(offsetof(asmie_ssm_params_t, d_state) == (7U * ASMIE_PTR_SIZE + 4U), ssm_params_dstate_off);
+ASMIE_STATIC_ASSERT(offsetof(asmie_ssm_params_t, mode) == (7U * ASMIE_PTR_SIZE + 8U), ssm_params_mode_off);
 
 /* ============================================================================
  * 2. Kernel Operations Dispatch VTable (`asmie_kops_t`)

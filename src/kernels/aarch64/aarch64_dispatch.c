@@ -190,15 +190,20 @@ static void a64_rope_sincos_f64(double angle, float *s_out, float *c_out) {
 }
 
 void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p) {
-    if (x == NULL || p == NULL || p->n_heads == 0U || p->rot_dim < 2U) {
+    if (x == NULL || p == NULL || p->n_heads == 0U) {
         return;
     }
-    uint32_t half = p->rot_dim >> 1;
+    uint32_t rot_dim     = (p->rot_dim != 0U) ? p->rot_dim : p->head_dim;
+    uint32_t head_stride = (p->head_stride != 0U) ? p->head_stride : p->head_dim;
+    uint32_t half        = rot_dim >> 1;
+    if (half == 0U) {
+        return;
+    }
     double base = (p->freq_base > 0.0f) ? (double)p->freq_base : 10000.0;
     double scale = (p->freq_scale > 0.0f) ? (double)p->freq_scale : 1.0;
     double log_base = a64_rope_log_f64(base);
     double pos_d = (double)p->pos * scale;
-    double inv_rot = 1.0 / (double)p->rot_dim;
+    double inv_rot = 1.0 / (double)rot_dim;
 
     for (uint32_t i = 0U; i < half; ++i) {
         double exponent = -2.0 * (double)i * inv_rot * log_base;
@@ -207,7 +212,7 @@ void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p) {
         a64_rope_sincos_f64(theta, &s, &c);
 
         for (uint32_t h = 0U; h < p->n_heads; ++h) {
-            float *xh = x + (size_t)h * (size_t)p->head_stride;
+            float *xh = x + (size_t)h * (size_t)head_stride;
             if (p->mode == 0U) {
                 float x0 = xh[2U * i];
                 float x1 = xh[2U * i + 1U];
@@ -270,7 +275,9 @@ void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
 
         kops->vec_add_f32          = asmie_vec_add_f32_a64_neon;
         kops->vec_fma_scale_f32    = asmie_vec_fma_scale_f32_a64_neon;
+#if !defined(__SANITIZE_THREAD__)
         kops->spin_barrier_wait    = asmie_aarch64_spin_barrier_wait;
+#endif
     }
 
     /* Tier 2: ARMv8.2 FP16 Vector Arithmetic
@@ -307,16 +314,19 @@ void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
         kops->backend_name         = "aarch64-neon-i8mm";
     }
 
-    /* Tier 5: ARMv9 SVE2 (Vector-Length-Agnostic 128b..2048b) */
+    /* Tier 5: ARMv9 SVE2 (Vector-Length-Agnostic 128b..2048b)
+     * Require BOTH SVE and SVE2 capability flags (QEMU -cpu max,sve=off clears
+     * HWCAP_SVE while leaving HWCAP2_SVE2 visible). */
 #if !defined(__APPLE__)
-    if ((isa_flags & ASMIE_ISA_ARM64_SVE2) != 0U) {
+    if (((isa_flags & ASMIE_ISA_ARM64_SVE) != 0U) &&
+        ((isa_flags & ASMIE_ISA_ARM64_SVE2) != 0U)) {
         kops->vec_dot_f32       = asmie_vec_dot_f32_sve;
         kops->gemv_f32          = asmie_gemv_f32_sve;
         kops->vec_dot_q8_0_q8_0 = asmie_vec_dot_q8_0_q8_0_sve;
         kops->gemv_tq1_58_lut   = asmie_gemv_tq1_58_lut_sve;
         kops->rmsnorm_f32       = asmie_rmsnorm_f32_sve;
         kops->vec_add_f32       = asmie_vec_add_f32_sve;
-        kops->active_isa       |= ASMIE_ISA_ARM64_SVE2;
+        kops->active_isa       |= (ASMIE_ISA_ARM64_SVE | ASMIE_ISA_ARM64_SVE2);
         kops->backend_name      = "aarch64-sve2";
     }
 #endif

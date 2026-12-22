@@ -240,15 +240,15 @@ ASMIE_INLINE void asmie_tp_run_slice(const asmie_tp_job_t *job, uint32_t tid) {
     size_t t     = (size_t)tid;
     size_t c0    = t * base + (t < rem ? t : rem);
     size_t c1    = c0 + base + (t < rem ? 1U : 0U);
-    size_t start = c0 * grain;
-    size_t end   = c1 * grain;
+    size_t max_c = total / grain;
+    size_t start;
+    size_t end;
 
-    if (start > total) {
-        start = total;
+    if (c0 > max_c) {
+        return;
     }
-    if (end > total) {
-        end = total;
-    }
+    start = c0 * grain;
+    end   = (c1 > max_c) ? total : (c1 * grain);
     if (start < end) {
         job->fn(tid, job->n_threads, start, end, job->user_ctx);
     }
@@ -346,6 +346,10 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
 
     if (nt <= 1U) {
         return tp;
+    }
+    if (nt > 4096U) {
+        free(raw);
+        return NULL;
     }
 
     tp->done_raw = malloc(sizeof(asmie_tp_done_slot_t) * (size_t)(nt - 1U) +
@@ -491,7 +495,7 @@ void asmie_parallel_for(asmie_threadpool_t *tp, size_t total_items,
     }
 
     nt           = tp->n_threads;
-    total_chunks = (total_items + eff_grain - 1U) / eff_grain;
+    total_chunks = (total_items - 1U) / eff_grain + 1U;
     next_gen     = tp->hot.job.job_gen + 1U;
 
     /* Populate single 64B job cacheline (zero contention while workers wait) */

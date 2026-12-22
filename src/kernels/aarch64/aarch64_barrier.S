@@ -7,9 +7,9 @@
  * Strictly avoids x18 for Apple Silicon / Windows ARM64 compatibility.
  * ============================================================================ */
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-
 #include "../common/asm_macros.inc"
+
+#if defined(__aarch64__) || defined(_M_ARM64)
 
 ASMIE_FILE_HEADER
 
@@ -19,6 +19,7 @@ ASMIE_FILE_HEADER
  *   w1 : n_threads
  */
 ASMIE_FUNC_BEGIN asmie_aarch64_spin_barrier_wait
+    cbz     x0, ASMIE_L(a64_bar_done)
     cmp     w1, #1
     b.ls    ASMIE_L(a64_bar_done)
 
@@ -58,6 +59,6 @@ ASMIE_L(a64_bar_done):
     ret
 ASMIE_FUNC_END asmie_aarch64_spin_barrier_wait
 
-ASMIE_FILE_FOOTER
-
 #endif /* __aarch64__ || _M_ARM64 */
+
+ASMIE_FILE_FOOTER

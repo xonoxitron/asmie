@@ -5,13 +5,13 @@
  * Ultra-fast x86-64 AVX2 + FMA + F16C Elementwise, Normalization, Activation,
  * RoPE, Online-Tiled FlashAttention, and Quant/Dequant microkernels:
  *
- *   - asmie_rmsnorm_f32_avx2         : vrsqrtss + 1 NR (<1 ULP), 32 floats/iter
- *   - asmie_rmsnorm_quant_q8_0_avx2  : Fused norm + Q8_0 quant (vpermq 0xD8 fix!)
+ *   - asmie_rmsnorm_f32_avx2         : Exact IEEE-754 inv_rms, weight==NULL safe, 32 floats/iter
+ *   - asmie_rmsnorm_quant_q8_0_avx2  : Fused norm + Q8_0 quant (vpermq 0xD8, weight==NULL & tail safe!)
  *   - asmie_swiglu_f32_avx2          : Vectorized degree-6 Cody-Waite expf (<=2 ULP)
  *   - asmie_silu_f32_avx2            : Vectorized degree-6 Cody-Waite SiLU
  *   - asmie_softmax_f32_avx2         : Safe 3-pass AVX2 softmax with Cody-Waite expf
  *   - asmie_rope_f32_avx2            : LLaMA interleaved (vfmaddsub231ps) & NeoX split-half
- *   - asmie_flash_attn_head_f32_avx2 : Online-tiled B_c=8 FlashAttention (F32, F16, I8 KV,
+ *   - asmie_flash_attn_head_f32_avx2 : Online-tiled B_c=32 FlashAttention (F32, F16, I8 KV,
  *                                      StreamingLLM sink-ring, Gemma-2 softcap, MLA d_qk!=d_v)
  *   - asmie_quantize_row_q8_0_avx2   : Dynamic Q8_0 quant with vpermq 0xD8 lane fix
  *   - asmie_dequantize_row_q4_0_avx2 : Split-half Q4_0 -> F32
@@ -158,17 +158,27 @@ ASMIE_L(rms_inv):
     vdivss      xmm0, xmm0, xmm1
     vaddss      xmm0, xmm0, xmm8            /* mean_sq */
 
-    /* inv_rms = vrsqrtss(mean_sq) + 1 Newton-Raphson step (< 1 ULP) */
-    vrsqrtss    xmm1, xmm0, xmm0            /* y */
-    vmulss      xmm2, xmm1, xmm1            /* y*y */
-    vmulss      xmm2, xmm2, dword ptr [rip + ASMIE_L(m_half)] /* 0.5*y*y */
-    vmovss      xmm3, dword ptr [rip + ASMIE_L(m_one_half)]
-    vfnmadd231ss xmm3, xmm0, xmm2           /* 1.5 - 0.5*x*y*y */
-    vmulss      xmm1, xmm1, xmm3            /* refined inv_rms */
+    /* Exact IEEE-754 inv_rms = (mean_sq > 0) ? (1.0f / sqrtf(mean_sq)) : 0.0f
+     * Safe on x==0 && eps==0, +Inf (1/+Inf = 0), subnormals, and NaN! */
+    vxorps      xmm2, xmm2, xmm2
+    vucomiss    xmm0, xmm2
+    jp          ASMIE_L(rms_sqrt)           /* preserve NaN */
+    jbe         ASMIE_L(rms_zero_inv)       /* <= 0.0f -> 0.0f */
+ASMIE_L(rms_sqrt):
+    vsqrtss     xmm0, xmm0, xmm0
+    vmovss      xmm1, dword ptr [rip + ASMIE_L(m_exp_one)]
+    vdivss      xmm1, xmm1, xmm0
+    jmp         ASMIE_L(rms_bcast)
+ASMIE_L(rms_zero_inv):
+    vxorps      xmm1, xmm1, xmm1
+ASMIE_L(rms_bcast):
     vbroadcastss ymm1, xmm1
 
-    /* Pass 2: out[i] = x[i] * inv_rms * w[i] */
+    /* Pass 2: out[i] = x[i] * inv_rms * (w ? w[i] : 1.0f) */
     xor         rax, rax
+    test        rdx, rdx
+    jz          ASMIE_L(rms_p2_nw_start)
+
     test        r8, r8
     jz          ASMIE_L(rms_p2_rem8)
 
@@ -214,6 +224,49 @@ ASMIE_L(rms_p2_tail):
     add         rax, 4
     cmp         rax, r10
     jb          ASMIE_L(rms_p2_tail)
+    jmp         ASMIE_L(rms_done)
+
+    /* Unit-weight path when weight == NULL */
+ASMIE_L(rms_p2_nw_start):
+    test        r8, r8
+    jz          ASMIE_L(rms_p2_nw_rem8)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(rms_p2_nw_32):
+    vmulps      ymm4, ymm1, ymmword ptr [rsi + rax +  0]
+    vmulps      ymm5, ymm1, ymmword ptr [rsi + rax + 32]
+    vmulps      ymm6, ymm1, ymmword ptr [rsi + rax + 64]
+    vmulps      ymm7, ymm1, ymmword ptr [rsi + rax + 96]
+    vmovups     ymmword ptr [rdi + rax +  0], ymm4
+    vmovups     ymmword ptr [rdi + rax + 32], ymm5
+    vmovups     ymmword ptr [rdi + rax + 64], ymm6
+    vmovups     ymmword ptr [rdi + rax + 96], ymm7
+    add         rax, 128
+    cmp         rax, r8
+    jb          ASMIE_L(rms_p2_nw_32)
+
+ASMIE_L(rms_p2_nw_rem8):
+    cmp         rax, r9
+    jae         ASMIE_L(rms_p2_nw_tail_chk)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(rms_p2_nw_8):
+    vmulps      ymm4, ymm1, ymmword ptr [rsi + rax]
+    vmovups     ymmword ptr [rdi + rax], ymm4
+    add         rax, 32
+    cmp         rax, r9
+    jb          ASMIE_L(rms_p2_nw_8)
+
+ASMIE_L(rms_p2_nw_tail_chk):
+    cmp         rax, r10
+    jae         ASMIE_L(rms_done)
+
+ASMIE_L(rms_p2_nw_tail):
+    vmulss      xmm4, xmm1, dword ptr [rsi + rax]
+    vmovss      dword ptr [rdi + rax], xmm4
+    add         rax, 4
+    cmp         rax, r10
+    jb          ASMIE_L(rms_p2_nw_tail)
 
 ASMIE_L(rms_done):
     ASMIE_X64_EPILOGUE 0, 3, 1, 0
@@ -224,14 +277,12 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_avx2
  *                                       const float *w, size_t n, float eps)
  *    Fused RMSNorm + dynamic Q8_0 quantization (zero intermediate F32 writes!)
  *    with exact AVX2 vpackssdw/vpacksswb + vpermq 0xD8 lane-order fix.
- *    Requires n % 32 == 0.
+ *    Handles arbitrary n (zero-padded final block on n % 32 != 0) & w == NULL!
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_rmsnorm_quant_q8_0_avx2
     ASMIE_X64_PROLOGUE_4P_1F 0, 6, 1, 0     /* xmm0..xmm11 */
 
-    mov         r8, rcx
-    shr         r8, 5                       /* nb = n / 32 */
-    test        r8, r8
+    test        rcx, rcx
     jz          ASMIE_L(rmsq_done)
 
     vmovss      xmm11, xmm0, xmm0           /* save eps */
@@ -240,10 +291,13 @@ ASMIE_FUNC_BEGIN asmie_rmsnorm_quant_q8_0_avx2
     vxorps      ymm2, ymm2, ymm2
     vxorps      ymm3, ymm3, ymm3
 
-    /* Pass 1: sum of squares over nb * 32 floats */
+    /* Pass 1: sum of squares over all n floats (32-wide + 8-wide + scalar tail) */
     xor         rax, rax
-    mov         r9, rcx
-    shl         r9, 2                       /* n * 4 */
+    mov         r8, rcx
+    and         r8, -32
+    shl         r8, 2                       /* (n & ~31) * 4 */
+    test        r8, r8
+    jz          ASMIE_L(rmsq_p1_rem8)
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(rmsq_p1):
@@ -256,34 +310,80 @@ ASMIE_L(rmsq_p1):
     vfmadd231ps ymm2, ymm6, ymm6
     vfmadd231ps ymm3, ymm7, ymm7
     add         rax, 128
-    cmp         rax, r9
+    cmp         rax, r8
     jb          ASMIE_L(rmsq_p1)
 
     vaddps      ymm0, ymm0, ymm1
     vaddps      ymm2, ymm2, ymm3
     vaddps      ymm0, ymm0, ymm2
+
+ASMIE_L(rmsq_p1_rem8):
+    mov         r9, rcx
+    and         r9, -8
+    shl         r9, 2
+    cmp         rax, r9
+    jae         ASMIE_L(rmsq_p1_hsum)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(rmsq_p1_8):
+    vmovups     ymm4, ymmword ptr [rsi + rax]
+    vfmadd231ps ymm0, ymm4, ymm4
+    add         rax, 32
+    cmp         rax, r9
+    jb          ASMIE_L(rmsq_p1_8)
+
+ASMIE_L(rmsq_p1_hsum):
     vextractf128 xmm1, ymm0, 1
     vaddps      xmm0, xmm0, xmm1
     vhaddps     xmm0, xmm0, xmm0
     vhaddps     xmm0, xmm0, xmm0
 
-    /* inv_rms = vrsqrtss(ss / n + eps) + 1 NR */
+    mov         r10, rcx
+    shl         r10, 2                      /* n * 4 */
+    cmp         rax, r10
+    jae         ASMIE_L(rmsq_inv)
+
+ASMIE_L(rmsq_p1_tail):
+    vmovss      xmm4, dword ptr [rsi + rax]
+    vfmadd231ss xmm0, xmm4, xmm4
+    add         rax, 4
+    cmp         rax, r10
+    jb          ASMIE_L(rmsq_p1_tail)
+
+ASMIE_L(rmsq_inv):
+    /* Exact IEEE-754 inv_rms = (mean_sq > 0) ? (1.0f / sqrtf(mean_sq)) : 0.0f */
     vcvtsi2ss   xmm1, xmm1, rcx
     vdivss      xmm0, xmm0, xmm1
     vaddss      xmm0, xmm0, xmm11
-    vrsqrtss    xmm1, xmm0, xmm0
-    vmulss      xmm2, xmm1, xmm1
-    vmulss      xmm2, xmm2, dword ptr [rip + ASMIE_L(m_half)]
-    vmovss      xmm3, dword ptr [rip + ASMIE_L(m_one_half)]
-    vfnmadd231ss xmm3, xmm0, xmm2
-    vmulss      xmm1, xmm1, xmm3
+    vxorps      xmm2, xmm2, xmm2
+    vucomiss    xmm0, xmm2
+    jp          ASMIE_L(rmsq_sqrt)          /* preserve NaN */
+    jbe         ASMIE_L(rmsq_zero_inv)
+ASMIE_L(rmsq_sqrt):
+    vsqrtss     xmm0, xmm0, xmm0
+    vmovss      xmm1, dword ptr [rip + ASMIE_L(m_exp_one)]
+    vdivss      xmm1, xmm1, xmm0
+    jmp         ASMIE_L(rmsq_bcast)
+ASMIE_L(rmsq_zero_inv):
+    vxorps      xmm1, xmm1, xmm1
+ASMIE_L(rmsq_bcast):
     vbroadcastss ymm7, xmm1                 /* ymm7 = inv_rms */
 
     vmovdqa     ymm8,  ymmword ptr [rip + ASMIE_L(m_abs_mask)]
     vmovaps     ymm9,  ymmword ptr [rip + ASMIE_L(m_f127)]
     vmovaps     ymm10, ymmword ptr [rip + ASMIE_L(m_neg_f127)]
 
-    /* Pass 2: normalize + block absmax + quantize 32 floats -> 34B Q8_0 block */
+    mov         r8,  rcx
+    shr         r8,  5                      /* full 32-elem blocks */
+    mov         r11, rcx
+    and         r11, 31                     /* tail elems (0..31) */
+    test        r8,  r8
+    jz          ASMIE_L(rmsq_tail_chk)
+
+    test        rdx, rdx
+    jz          ASMIE_L(rmsq_blk_nw)
+
+    /* Pass 2a: full 32-elem blocks WITH weight */
 ASMIE_ALIGN_LOOP
 ASMIE_L(rmsq_blk):
     vmulps      ymm0, ymm7, ymmword ptr [rsi +  0]
@@ -356,6 +456,124 @@ ASMIE_L(rmsq_zero_id):
     add         rdi, ASMIE_SIZEOF_BLOCK_Q8_0
     dec         r8
     jnz         ASMIE_L(rmsq_blk)
+    jmp         ASMIE_L(rmsq_tail_chk)
+
+    /* Pass 2b: full 32-elem blocks WITHOUT weight (weight == NULL) */
+ASMIE_ALIGN_LOOP
+ASMIE_L(rmsq_blk_nw):
+    vmulps      ymm0, ymm7, ymmword ptr [rsi +  0]
+    vmulps      ymm1, ymm7, ymmword ptr [rsi + 32]
+    vmulps      ymm2, ymm7, ymmword ptr [rsi + 64]
+    vmulps      ymm3, ymm7, ymmword ptr [rsi + 96]
+
+    vandps      ymm4, ymm0, ymm8
+    vandps      ymm5, ymm1, ymm8
+    vmaxps      ymm4, ymm4, ymm5
+    vandps      ymm5, ymm2, ymm8
+    vandps      ymm6, ymm3, ymm8
+    vmaxps      ymm5, ymm5, ymm6
+    vmaxps      ymm4, ymm4, ymm5
+    vextractf128 xmm5, ymm4, 1
+    vmaxps      xmm4, xmm4, xmm5
+    vshufps     xmm5, xmm4, xmm4, 0x4E
+    vmaxps      xmm4, xmm4, xmm5
+    vshufps     xmm5, xmm4, xmm4, 0xB1
+    vmaxps      xmm4, xmm4, xmm5
+
+    vdivss      xmm5, xmm4, xmm9
+    vcvtps2ph   xmm5, xmm5, 0
+    vmovd       eax,  xmm5
+    mov         word ptr [rdi + ASMIE_OFF_Q8_0_D], ax
+
+    vxorps      xmm6, xmm6, xmm6
+    vucomiss    xmm4, xmm6
+    jbe         ASMIE_L(rmsq_nw_zero_id)
+    vdivss      xmm6, xmm9, xmm4
+ASMIE_L(rmsq_nw_zero_id):
+    vbroadcastss ymm6, xmm6
+
+    vmulps      ymm0, ymm0, ymm6
+    vmulps      ymm1, ymm1, ymm6
+    vmulps      ymm2, ymm2, ymm6
+    vmulps      ymm3, ymm3, ymm6
+    vmaxps      ymm0, ymm0, ymm10
+    vminps      ymm0, ymm0, ymm9
+    vmaxps      ymm1, ymm1, ymm10
+    vminps      ymm1, ymm1, ymm9
+    vmaxps      ymm2, ymm2, ymm10
+    vminps      ymm2, ymm2, ymm9
+    vmaxps      ymm3, ymm3, ymm10
+    vminps      ymm3, ymm3, ymm9
+
+    vcvtps2dq   ymm0, ymm0
+    vcvtps2dq   ymm1, ymm1
+    vcvtps2dq   ymm2, ymm2
+    vcvtps2dq   ymm3, ymm3
+
+    vpackssdw   ymm0, ymm0, ymm1
+    vpermq      ymm0, ymm0, 0xD8
+    vpackssdw   ymm2, ymm2, ymm3
+    vpermq      ymm2, ymm2, 0xD8
+    vpacksswb   ymm0, ymm0, ymm2
+    vpermq      ymm0, ymm0, 0xD8
+    vmovdqu     ymmword ptr [rdi + ASMIE_OFF_Q8_0_QS], ymm0
+
+    add         rsi, 128
+    add         rdi, ASMIE_SIZEOF_BLOCK_Q8_0
+    dec         r8
+    jnz         ASMIE_L(rmsq_blk_nw)
+
+    /* Pass 2c: Zero-padded final Q8_0 tail block for non-multiple-of-32 n */
+ASMIE_L(rmsq_tail_chk):
+    test        r11, r11
+    jz          ASMIE_L(rmsq_done)
+
+    vxorps      xmm4, xmm4, xmm4            /* absmax */
+    xor         rax, rax
+ASMIE_L(rmsq_t_max):
+    vmulss      xmm0, xmm7, dword ptr [rsi + rax*4]
+    test        rdx, rdx
+    jz          ASMIE_L(rmsq_t_max_nw)
+    vmulss      xmm0, xmm0, dword ptr [rdx + rax*4]
+ASMIE_L(rmsq_t_max_nw):
+    vandps      xmm0, xmm0, xmm8
+    vmaxss      xmm4, xmm4, xmm0
+    inc         rax
+    cmp         rax, r11
+    jb          ASMIE_L(rmsq_t_max)
+
+    vdivss      xmm5, xmm4, xmm9
+    vcvtps2ph   xmm5, xmm5, 0
+    vmovd       eax,  xmm5
+    mov         word ptr [rdi + ASMIE_OFF_Q8_0_D], ax
+
+    vxorps      xmm6, xmm6, xmm6
+    vucomiss    xmm4, xmm6
+    jbe         ASMIE_L(rmsq_t_zid)
+    vdivss      xmm6, xmm9, xmm4
+ASMIE_L(rmsq_t_zid):
+    xor         rax, rax
+ASMIE_L(rmsq_t_q):
+    vmulss      xmm0, xmm7, dword ptr [rsi + rax*4]
+    test        rdx, rdx
+    jz          ASMIE_L(rmsq_t_q_nw)
+    vmulss      xmm0, xmm0, dword ptr [rdx + rax*4]
+ASMIE_L(rmsq_t_q_nw):
+    vmulss      xmm0, xmm0, xmm6
+    vmaxss      xmm0, xmm0, xmm10
+    vminss      xmm0, xmm0, xmm9
+    vcvtss2si   r9d, xmm0
+    mov         byte ptr [rdi + ASMIE_OFF_Q8_0_QS + rax], r9b
+    inc         rax
+    cmp         rax, r11
+    jb          ASMIE_L(rmsq_t_q)
+
+ASMIE_L(rmsq_t_zpad):
+    cmp         rax, 32
+    jae         ASMIE_L(rmsq_done)
+    mov         byte ptr [rdi + ASMIE_OFF_Q8_0_QS + rax], 0
+    inc         rax
+    jmp         ASMIE_L(rmsq_t_zpad)
 
 ASMIE_L(rmsq_done):
     ASMIE_X64_EPILOGUE 0, 6, 1, 0
@@ -572,9 +790,15 @@ ASMIE_L(sm_p2_tail):
     jb          ASMIE_L(sm_p2_tail)
 
 ASMIE_L(sm_p3_start):
-    /* ---- Pass 3: out[i] *= (1.0f / sum) ---- */
+    /* ---- Pass 3: out[i] *= (sum > 0) ? (1.0f / sum) : 0.0f ---- */
+    vxorps      xmm0, xmm0, xmm0
+    vucomiss    xmm7, xmm0
+    jp          ASMIE_L(sm_p3_div)          /* preserve NaN */
+    jbe         ASMIE_L(sm_p3_bcast)        /* sum <= 0.0f -> inv_sum = 0.0f */
+ASMIE_L(sm_p3_div):
     vmovss      xmm0, dword ptr [rip + ASMIE_L(m_exp_one)]
     vdivss      xmm0, xmm0, xmm7
+ASMIE_L(sm_p3_bcast):
     vbroadcastss ymm0, xmm0
 
     xor         rax, rax
@@ -646,12 +870,17 @@ ASMIE_FUNC_BEGIN asmie_rope_f32_avx2
     test        r8d, r8d
     jz          ASMIE_L(rope_done)
 
+    mov         eax, dword ptr [rsi + ASMIE_OFF_ROPE_HEAD_DIM]
     mov         r9d, dword ptr [rsi + ASMIE_OFF_ROPE_ROT_DIM]
+    test        r9d, r9d
+    cmovz       r9d, eax                    /* rot_dim == 0 -> default head_dim */
     shr         r9d, 1                      /* half = rot_dim / 2 (number of pairs) */
     test        r9d, r9d
     jz          ASMIE_L(rope_done)
 
     mov         r10d, dword ptr [rsi + ASMIE_OFF_ROPE_HEAD_STRIDE]
+    test        r10d, r10d
+    cmovz       r10d, eax                   /* head_stride == 0 -> default head_dim */
     shl         r10, 2                      /* head_stride_bytes */
     mov         r11d, dword ptr [rsi + ASMIE_OFF_ROPE_MODE]
 
@@ -815,6 +1044,11 @@ ASMIE_FUNC_BEGIN asmie_flash_attn_head_f32_avx2
      */
     ASMIE_X64_PROLOGUE 3, 6, 10, 1, 496
 
+    test        rdi, rdi
+    jz          ASMIE_L(fa_done)
+    test        rdx, rdx
+    jz          ASMIE_L(fa_done)
+
     mov         [rsp + 384], rdi            /* out */
     mov         [rsp + 392], rsi            /* q */
     mov         [rsp + 400], rdx            /* p */
@@ -827,21 +1061,28 @@ ASMIE_FUNC_BEGIN asmie_flash_attn_head_f32_avx2
     test        r9d, r9d
     cmovz       r9d, r8d
     mov         [rsp + 424], r9
+    test        r9, r9
+    jz          ASMIE_L(fa_done)
     mov         r10d, dword ptr [rdx + ASMIE_OFF_ATTN_KV_STRIDE_BYTES]
     mov         [rsp + 432], r10
     mov         r11d, dword ptr [rdx + ASMIE_OFF_ATTN_KV_DTYPE]
     mov         dword ptr [rsp + 468], r11d
     mov         rcx, qword ptr [rdx + ASMIE_OFF_ATTN_K_CACHE]
     mov         [rsp + 472], rcx
-    mov         rcx, qword ptr [rdx + ASMIE_OFF_ATTN_V_CACHE]
-    mov         [rsp + 480], rcx
-    mov         ecx, dword ptr [rdx + ASMIE_OFF_ATTN_RING_CAP]
-    mov         dword ptr [rsp + 488], ecx
+    mov         r10, qword ptr [rdx + ASMIE_OFF_ATTN_V_CACHE]
+    mov         [rsp + 480], r10
+    mov         r11d, dword ptr [rdx + ASMIE_OFF_ATTN_RING_CAP]
+    mov         dword ptr [rsp + 488], r11d
 
     test        rax, rax                    /* kv_len == 0? */
+    jz          ASMIE_L(fa_zero_out)
+    test        rcx, rcx                    /* k_cache == NULL? */
+    jz          ASMIE_L(fa_zero_out)
+    test        r10, r10                    /* v_cache == NULL? */
     jnz         ASMIE_L(fa_init_run)
 
-    /* Zero out[0 .. v_head_dim-1] when kv_len == 0 */
+ASMIE_L(fa_zero_out):
+    /* Zero out[0 .. v_head_dim-1] when kv_len == 0 or caches NULL */
     vxorps      ymm0, ymm0, ymm0
     xor         rcx, rcx
     mov         r11, r9
@@ -1785,18 +2026,24 @@ ASMIE_FUNC_END asmie_flash_attn_head_f32_avx2
 
 /* ============================================================================
  * 8. void asmie_quantize_row_q8_0_avx2(void *dst_q8, const float *src, size_t n)
- *    Requires n % 32 == 0. Uses vpermq 0xD8 lane-order fix.
+ *    Uses vpermq 0xD8 lane-order fix. Handles arbitrary n (zero-padded final block).
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_quantize_row_q8_0_avx2
     ASMIE_X64_PROLOGUE 3, 0, 5, 1, 0        /* xmm0..xmm10 */
 
-    shr         rdx, 5                      /* nb = n / 32 */
     test        rdx, rdx
     jz          ASMIE_L(qq8_done)
 
     vmovdqa     ymm8,  ymmword ptr [rip + ASMIE_L(m_abs_mask)]
     vmovaps     ymm9,  ymmword ptr [rip + ASMIE_L(m_f127)]
     vmovaps     ymm10, ymmword ptr [rip + ASMIE_L(m_neg_f127)]
+
+    mov         r8, rdx
+    shr         r8, 5                       /* full 32-elem blocks */
+    mov         r9, rdx
+    and         r9, 31                      /* tail elems (0..31) */
+    test        r8, r8
+    jz          ASMIE_L(qq8_tail_chk)
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(qq8_blk):
@@ -1859,8 +2106,50 @@ ASMIE_L(qq8_zero_id):
 
     add         rsi, 128
     add         rdi, ASMIE_SIZEOF_BLOCK_Q8_0
-    dec         rdx
+    dec         r8
     jnz         ASMIE_L(qq8_blk)
+
+ASMIE_L(qq8_tail_chk):
+    test        r9, r9
+    jz          ASMIE_L(qq8_done)
+
+    vxorps      xmm4, xmm4, xmm4
+    xor         rax, rax
+ASMIE_L(qq8_t_max):
+    vmovss      xmm0, dword ptr [rsi + rax*4]
+    vandps      xmm0, xmm0, xmm8
+    vmaxss      xmm4, xmm4, xmm0
+    inc         rax
+    cmp         rax, r9
+    jb          ASMIE_L(qq8_t_max)
+
+    vdivss      xmm5, xmm4, xmm9
+    vcvtps2ph   xmm5, xmm5, 0
+    vmovd       eax,  xmm5
+    mov         word ptr [rdi + ASMIE_OFF_Q8_0_D], ax
+
+    vxorps      xmm6, xmm6, xmm6
+    vucomiss    xmm4, xmm6
+    jbe         ASMIE_L(qq8_t_zid)
+    vdivss      xmm6, xmm9, xmm4
+ASMIE_L(qq8_t_zid):
+    xor         rax, rax
+ASMIE_L(qq8_t_q):
+    vmulss      xmm0, xmm6, dword ptr [rsi + rax*4]
+    vmaxss      xmm0, xmm0, xmm10
+    vminss      xmm0, xmm0, xmm9
+    vcvtss2si   ecx, xmm0
+    mov         byte ptr [rdi + ASMIE_OFF_Q8_0_QS + rax], cl
+    inc         rax
+    cmp         rax, r9
+    jb          ASMIE_L(qq8_t_q)
+
+ASMIE_L(qq8_t_zpad):
+    cmp         rax, 32
+    jae         ASMIE_L(qq8_done)
+    mov         byte ptr [rdi + ASMIE_OFF_Q8_0_QS + rax], 0
+    inc         rax
+    jmp         ASMIE_L(qq8_t_zpad)
 
 ASMIE_L(qq8_done):
     ASMIE_X64_EPILOGUE 0, 5, 1, 0
@@ -2042,13 +2331,20 @@ ASMIE_FUNC_END asmie_quantize_row_q8_k_avx2
 
 /* ============================================================================
  * 9. void asmie_dequantize_row_q4_0_avx2(float *dst, const void *src_q4, size_t n)
+ *    Handles arbitrary n (exact tail without OOB writes on n % 32 != 0).
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_dequantize_row_q4_0_avx2
     ASMIE_X64_PROLOGUE 3, 0, 2, 1, 0        /* xmm0..xmm7 */
 
-    shr         rdx, 5                      /* nb = n / 32 */
     test        rdx, rdx
     jz          ASMIE_L(dq4_done)
+
+    mov         r8, rdx
+    shr         r8, 5                       /* full 32-elem blocks */
+    mov         r9, rdx
+    and         r9, 31                      /* tail elems (0..31) */
+    test        r8, r8
+    jz          ASMIE_L(dq4_tail_chk)
 
     vmovdqa     xmm6, xmmword ptr [rip + ASMIE_L(m_mask_0f)]
     vmovdqa     xmm7, xmmword ptr [rip + ASMIE_L(m_bias_8)]
@@ -2089,8 +2385,48 @@ ASMIE_L(dq4_blk):
 
     add         rsi, ASMIE_SIZEOF_BLOCK_Q4_0
     add         rdi, 128
-    dec         rdx
+    dec         r8
     jnz         ASMIE_L(dq4_blk)
+
+ASMIE_L(dq4_tail_chk):
+    test        r9, r9
+    jz          ASMIE_L(dq4_done)
+
+    movzx       eax, word ptr [rsi + ASMIE_OFF_Q4_0_D]
+    vmovd       xmm0, eax
+    vcvtph2ps   xmm0, xmm0                  /* d */
+
+    mov         r10, r9
+    cmp         r10, 16
+    jbe         ASMIE_L(dq4_t_lo_init)
+    mov         r10, 16
+ASMIE_L(dq4_t_lo_init):
+    xor         rax, rax
+ASMIE_L(dq4_t_lo):
+    movzx       ecx, byte ptr [rsi + ASMIE_OFF_Q4_0_QS + rax]
+    and         ecx, 0x0F
+    sub         ecx, 8
+    vcvtsi2ss   xmm1, xmm1, ecx
+    vmulss      xmm1, xmm1, xmm0
+    vmovss      dword ptr [rdi + rax*4], xmm1
+    inc         rax
+    cmp         rax, r10
+    jb          ASMIE_L(dq4_t_lo)
+
+    cmp         r9, 16
+    jbe         ASMIE_L(dq4_done)
+    xor         rax, rax                    /* j = 0 .. r9 - 17 */
+    sub         r9, 16
+ASMIE_L(dq4_t_hi):
+    movzx       ecx, byte ptr [rsi + ASMIE_OFF_Q4_0_QS + rax]
+    shr         ecx, 4
+    sub         ecx, 8
+    vcvtsi2ss   xmm1, xmm1, ecx
+    vmulss      xmm1, xmm1, xmm0
+    vmovss      dword ptr [rdi + rax*4 + 64], xmm1
+    inc         rax
+    cmp         rax, r9
+    jb          ASMIE_L(dq4_t_hi)
 
 ASMIE_L(dq4_done):
     ASMIE_X64_EPILOGUE 0, 2, 1, 0
@@ -2098,13 +2434,20 @@ ASMIE_FUNC_END asmie_dequantize_row_q4_0_avx2
 
 /* ============================================================================
  * 10. void asmie_dequantize_row_q8_0_avx2(float *dst, const void *src_q8, size_t n)
+ *     Handles arbitrary n (exact tail without OOB writes on n % 32 != 0).
  * ============================================================================ */
 ASMIE_FUNC_BEGIN asmie_dequantize_row_q8_0_avx2
     ASMIE_X64_PROLOGUE 3, 0, 0, 1, 0        /* xmm0..xmm4 */
 
-    shr         rdx, 5
     test        rdx, rdx
     jz          ASMIE_L(dq8_done)
+
+    mov         r8, rdx
+    shr         r8, 5                       /* full 32-elem blocks */
+    mov         r9, rdx
+    and         r9, 31                      /* tail elems (0..31) */
+    test        r8, r8
+    jz          ASMIE_L(dq8_tail_chk)
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(dq8_blk):
@@ -2132,8 +2475,25 @@ ASMIE_L(dq8_blk):
 
     add         rsi, ASMIE_SIZEOF_BLOCK_Q8_0
     add         rdi, 128
-    dec         rdx
+    dec         r8
     jnz         ASMIE_L(dq8_blk)
+
+ASMIE_L(dq8_tail_chk):
+    test        r9, r9
+    jz          ASMIE_L(dq8_done)
+
+    movzx       eax, word ptr [rsi + ASMIE_OFF_Q8_0_D]
+    vmovd       xmm0, eax
+    vcvtph2ps   xmm0, xmm0
+    xor         rax, rax
+ASMIE_L(dq8_t_lp):
+    movsx       ecx, byte ptr [rsi + ASMIE_OFF_Q8_0_QS + rax]
+    vcvtsi2ss   xmm1, xmm1, ecx
+    vmulss      xmm1, xmm1, xmm0
+    vmovss      dword ptr [rdi + rax*4], xmm1
+    inc         rax
+    cmp         rax, r9
+    jb          ASMIE_L(dq8_t_lp)
 
 ASMIE_L(dq8_done):
     ASMIE_X64_EPILOGUE 0, 0, 1, 0
@@ -2434,10 +2794,6 @@ ASMIE_L(m_mask_0f):
     .fill 16, 1, 0x0F
 ASMIE_L(m_bias_8):
     .fill 16, 1, 8
-ASMIE_L(m_half):
-    .long 0x3F000000                        /* 0.5f */
-ASMIE_L(m_one_half):
-    .long 0x3FC00000                        /* 1.5f */
 ASMIE_L(m_neg_two):
     .long 0xC0000000                        /* -2.0f */
 ASMIE_L(m_neg_fltmax):

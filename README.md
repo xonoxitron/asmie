@@ -3,31 +3,28 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/asmie-banner-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/asmie-banner-light.svg">
-  <img alt="ASMIE — Bare-Metal Assembly LLM Inference Everywhere" src="assets/asmie-banner-dark.svg" width="100%">
+  <img alt="ASMIE — Bare-metal LLM inference on every chip on Earth" src="assets/asmie-banner-dark.svg" width="100%">
 </picture>
 
-<br/>
+<br/><br/>
 
-[![Language](https://img.shields.io/badge/Language-C99%20%2B%20Pure%20Assembly-00B4D8?style=flat-square&logo=c&logoColor=white)](docs/ARCHITECTURE.md)
-[![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20(Freestanding)-10B981?style=flat-square)](docs/ARCHITECTURE.md)
-[![ISAs](https://img.shields.io/badge/ISAs-AVX2%2FAVX--512%20%E2%80%A2%20NEON%2FSVE2%20%E2%80%A2%20Thumb--2%20%E2%80%A2%20RVV%20%E2%80%A2%20WASM-2563EB?style=flat-square)](docs/ISA_MICROKERNELS.md)
-[![Formats](https://img.shields.io/badge/Formats-GGUF%20%E2%80%A2%20SafeTensors%20%E2%80%A2%20ONNX%20%E2%80%A2%20llama2.c%20%E2%80%A2%20.asmie-7C3AED?style=flat-square)](include/asmie/asmie_formats.h)
-[![Bare-Metal MCU](https://img.shields.io/badge/Bare--Metal%20MCU-%3C24KB%20Flash%20%E2%80%A2%20%3C32KB%20SRAM-F59E0B?style=flat-square)](mcu/README.md)
-[![License: MIT](https://img.shields.io/badge/License-MIT-0F172A?style=flat-square)](LICENSE)
-
-<h3>Unlock &amp; Unleash Bare-Metal AI on Every Chip on Earth</h3>
+[![Core](https://img.shields.io/badge/Core-Pure%20ASM%20%2B%20C99-FF541F?style=flat-square&labelColor=18181B)](docs/ARCHITECTURE.md)
+[![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20Freestanding-27272A?style=flat-square&labelColor=18181B)](docs/ARCHITECTURE.md)
+[![Bare-Metal MCU](https://img.shields.io/badge/MCU-%3C24KB%20Flash%20%C2%B7%2014KB%20SRAM-27272A?style=flat-square&labelColor=18181B)](mcu/README.md)
+[![Formats](https://img.shields.io/badge/Formats-GGUF%20%C2%B7%20SafeTensors%20%C2%B7%20ONNX%20%C2%B7%20.asmie-27272A?style=flat-square&labelColor=18181B)](include/asmie/asmie_formats.h)
+[![License: MIT](https://img.shields.io/badge/License-MIT-27272A?style=flat-square&labelColor=18181B)](LICENSE)
 
 <p>
   <strong>Zero external dependencies.</strong> <strong>Zero <code>malloc()</code> on the inference hot path.</strong><br/>
-  Pure hand-tuned assembly microkernels &amp; a freestanding ISO C99 runtime spanning <strong>&lt;24 KB Flash Cortex-M microcontrollers</strong> to <strong>671B+ Sparse MoE servers</strong>.
+  Pure hand-tuned assembly microkernels &amp; a freestanding ISO C99 runtime spanning <strong>19 KB Cortex-M4F microcontrollers</strong> to <strong>671B+ Sparse MoE servers</strong>.
 </p>
 
 <p>
-  <a href="#30-second-quickstart"><strong>30-Second Quickstart</strong></a> •
-  <a href="#six-arxiv-backed-breakthroughs"><strong>6 Breakthroughs</strong></a> •
-  <a href="#verified-benchmarks--bare-metal-footprint"><strong>Benchmarks</strong></a> •
-  <a href="#universal-model-formats"><strong>Formats</strong></a> •
-  <a href="#comparison"><strong>Comparison</strong></a> •
+  <a href="#30-second-quickstart"><strong>30-Second Quickstart</strong></a> ·
+  <a href="#six-arxiv-backed-breakthroughs"><strong>6 Breakthroughs</strong></a> ·
+  <a href="#verified-benchmarks--bare-metal-footprint"><strong>Benchmarks</strong></a> ·
+  <a href="#universal-model-formats"><strong>Formats</strong></a> ·
+  <a href="#comparison"><strong>Comparison</strong></a> ·
   <a href="#documentation"><strong>Docs</strong></a>
 </p>
 
@@ -41,7 +38,15 @@ Modern LLM inference stacks force an artificial choice: bloated multi-gigabyte C
 
 **ASMIE (Assembly Inference Engine)** breaks that trade-off with a single, strictly freestanding ISO C99 ABI (`include/asmie/*.h`) backed by hand-written assembly microkernels across **6 CPU architectures and 13 ISA dispatch tiers**:
 
-- **Zero Dependencies, Zero Bloat**: Compiles in seconds with a plain C99 compiler (`gcc`, `clang`, `arm-none-eabi-gcc`, `aarch64-linux-gnu-gcc`, or MSVC). Zero external libraries — even the ONNX protobuf decoder, SafeTensors JSON parser, GGUF v2/v3 loader, BPE/SentencePiece tokenizer, and Python `ctypes` bindings have **zero external dependencies**.
+<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/asmie-arch-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/asmie-arch-light.svg">
+  <img alt="ASMIE Layered System Architecture" src="assets/asmie-arch-dark.svg" width="100%">
+</picture>
+</div>
+
+- **Zero Dependencies, Zero Bloat**: Compiles in seconds with a plain C99 compiler (`gcc`, `clang`, `arm-none-eabi-gcc`, `aarch64-linux-gnu-gcc`, `arm-linux-gnueabihf-gcc`, or MSVC). Zero external libraries — even the ONNX protobuf decoder, SafeTensors JSON parser, GGUF v2/v3 loader, BPE/SentencePiece tokenizer, and Python `ctypes` bindings have **zero external dependencies**.
 - **Deterministic Zero-`malloc` Execution**: Peak activation RAM, KV cache, and LUT scratchpads are computed *before* execution starts via a formally verified **static-liveness interval-aliasing arena** (`asmie_liveness_plan()` / `asmie_liveness_verify()`).
 - **One Engine, Six Orders of Magnitude**: Executes a quantized micro-LLM straight out of **XIP Flash on a 32 KB SRAM ARM Cortex-M0+/M4** (`-nostdlib`, zero OS, zero libc) *and* streams **671B+ DeepSeek-V3 / Mixtral Sparse MoE** models over `mmap` + `madvise(WILLNEED/DONTNEED)` on multi-core AVX-512/SVE2 servers.
 - **Universal Model Compatibility**: Native zero-copy support for **GGUF v2/v3**, **SafeTensors**, **ONNX (`.onnx`)**, **llama2.c (`.bin`)**, and ASMIE's own Flash-XIP, pre-tiled **`.asmie` v1** micro-container.
@@ -100,32 +105,46 @@ cmake --build build\win --parallel
 ctest --test-dir build\win --output-on-failure
 ```
 
-### Raspberry Pi / ARM64 (Native & Cross-Compile)
+### Raspberry Pi / ARM64 / ARMv7 (Native & Cross-Compile)
 
 ```bash
 # Native on Raspberry Pi 4/5, Apple Silicon, Graviton, or Android/Termux
 make && make demo
 
-# Cross-compile for AArch64 (NEON + DotProd + I8MM + FP16 + SVE2 single binary) from x86_64 Linux
+# Cross-compile & live-test AArch64 (NEON + DotProd + I8MM + FP16 + SVE2) via QEMU
 make PROFILE=aarch64 all shared
+make PROFILE=aarch64 QEMU="qemu-aarch64-static -cpu max" test
+
+# Cross-compile & live-test 32-bit ARMv7-A hard-float Linux (Raspberry Pi 2/3, BeagleBone)
+make PROFILE=armv7 all shared
+make PROFILE=armv7 QEMU=qemu-arm-static test
 ```
 
-### Bare-Metal ARM Cortex-M4 & Cortex-M0+ Microcontrollers
+### Bare-Metal ARM Cortex-M4, Cortex-M4F & Cortex-M0+ Microcontrollers
 
 ```bash
-# Build both Cortex-M4 (Thumb-2 + DSP smlad) & Cortex-M0+ (Thumb-1 zero-mul LUT) bare-metal ELFs
+# Build Cortex-M4 (Thumb-2+DSP), Cortex-M4F (hard-float FPv4-SP), & Cortex-M0+ (Thumb-1) ELFs
 # and print exact Flash (.text vs XIP model .rodata) & SRAM (.data + .bss) breakdown:
 make mcu
 
-# Live-execute the exact zero-malloc freestanding MCU firmware on your host CPU:
-make -C mcu run-sim
+# Build standalone static libraries per MCU profile:
+make PROFILE=cortex-m4 lib      # Soft-float ARMv7E-M DSP
+make PROFILE=cortex-m4f lib     # Hard-float ARMv7E-M FPv4-SP + DSP
+make PROFILE=cortex-m0plus lib  # Pure 16-bit ARMv6-M Thumb-1
+
+# Live-execute the exact zero-malloc freestanding MCU firmware on host or real QEMU Cortex-M:
+make -C mcu run-sim verify-qemu
 ```
 
-### Pure Freestanding ISO C99 & WebAssembly SIMD128
+### Pure Freestanding ISO C99, ThreadSanitizer & WebAssembly SIMD128
 
 ```bash
 # Pure freestanding C99 build (zero libc, zero assembly, runs on any CPU architecture)
 make PROFILE=portable lib
+
+# Full sanitizer verification (ASan + UBSan + LSan, and ThreadSanitizer)
+make PROFILE=sanitize test
+make PROFILE=tsan test
 
 # WebAssembly SIMD128 microkernels: see src/kernels/wasm/wasm_simd128.wat & wasm_dispatch.c
 ```
@@ -258,7 +277,7 @@ ASMIE compiles multi-tier assembly microkernels into a **single portable binary*
 | :--- | :--- | :--- | :--- |
 | **x86_64** *(Linux, macOS, Windows Win64)* | `AVX-512F/BW/VL/VNNI` → `AVX2+FMA+F16C` → `SSE2` | `vpshufb`, `vpdpbusd`, `vpmaddubsw`, `vfmadd231ps`, `vcvtph2ps` | Xeon, EPYC, Zen4+, Core Desktop/Laptop |
 | **AArch64** *(Linux, Apple Silicon)* | `SVE2` → `NEON+DotProd+I8MM+FP16` → `NEON+DotProd` → `NEON` | `tbl`, `saddw`/`saddw2`, `sdot`, `smmla`, `fmla` | Apple M1–M4, Graviton, Neoverse, Raspberry Pi 4/5 |
-| **ARM Cortex-M** *(Bare-Metal `-nostdlib`)* | `ARMv8.1-M MVE (Helium)` → `ARMv7E-M DSP` → `ARMv6-M Thumb-1` | `vmladava.s8`, `smlad`, `sxtb16`, 0-mul `ldrsb` LUT | STM32F4/H7, nRF52/53, RP2040, Cortex-M0+/M4/M7/M55 |
+| **ARM32 & Cortex-M** *(ARMv7-A Linux & Bare-Metal `-nostdlib`)* | `ARMv7-A NEON` · `ARMv8.1-M MVE` · `Cortex-M4F/M4 DSP` · `Cortex-M0+ Thumb-1` | `vmladava.s8`, `vfma.f32`, `smlad`, `sxtb16`, 0-mul `ldrsb` LUT | Raspberry Pi 2/3, STM32F4/H7, nRF52/53, RP2040, Cortex-M0+/M4F/M7/M55 |
 | **RISC-V** | `RV64GC + RVV 1.0` (VLA `vsetvli`) → `RV64GC` / `RV32IM` | `vrgather.vv`, `vfmacc.vf`, `vwadd.wv` | SpacemiT, SiFive, Xuantie, ESP32-C3/C6 |
 | **WebAssembly** | `WASM SIMD128` (`.wat` + C bridge) | `i8x16.swizzle`, `i32x4.dot_i16x8_s`, `f32x4` | Browsers, Wasmtime, Edge Workers |
 | **Universal Fallback** | `ISO C99 Freestanding` (`-ffreestanding -fno-builtin`) | Bit-exact scalar reference oracle | Any C99 CPU on Earth |
@@ -297,11 +316,11 @@ An honest, engineering-grounded comparison against leading open-source inference
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **Core Language** | **Pure ASM + Freestanding C99** | C++17 / C | C++17 | C++17 | C++17 (fork) | Single-file C |
 | **External Dependencies** | **Zero** | Low (CMake/stdlib) | Heavy (Protobuf, Eigen, etc.) | Low (FlatBuffers) | Moderate (Python codegen) | Zero (`libc`/`libm`) |
-| **Bare-Metal `<24 KB` MCU Flash (Zero `malloc`, `-nostdlib`)** | **Yes (Cortex-M4 & M0+ verified)** | No | No | Yes (non-LLM focus) | No | Partial (no XIP/KV/quant) |
+| **Bare-Metal `<24 KB` MCU Flash (`<16 KB` SRAM, `-nostdlib`)** | **Yes (Cortex-M4F, M4 & M0+ verified)** | No | No | Yes (non-LLM focus) | No | Partial (no XIP/KV/quant) |
 | **Native 1.58-bit `TQ1_58` Register-LUT (`vpshufb`/`tbl`)** | **Yes (AVX2/AVX-512/NEON/RVV/WASM/MCU)** | Partial (TQ1/TQ2) | No | No | Yes (x86/ARM) | No |
 | **Universal 5-Format Native Loader** | **GGUF, SafeTensors, ONNX, llama2.c, `.asmie`** | GGUF only | ONNX only | `.tflite` only | GGUF only | `.bin` only |
 | **O(`head_dim`) FlashAttention + Sink-Ring Quantized KV** | **Yes (built-in)** | Yes (FlashAttn + Q-KV) | Partial | No | Inherited | No |
-| **Zero-Weight Speculative Decoding (N-Gram + LayerSkip)** | **Yes (built-in)** | Draft / Prompt-lookup | No | No | No | No |
+| **Lossless Speculative Decoding (N-Gram + LayerSkip + Draft)** | **Yes (built-in)** | Draft / Prompt-lookup | No | No | No | No |
 | **Multi-GPU / CUDA / Metal Backends** | CPU / Edge / MCU focus *(v0.1)* | **Yes (CUDA/Metal/Vulkan/SYCL)** | **Yes (CUDA/TRT/DML)** | NPU delegates | CPU focus | No |
 | **Zero-`pip` Python `ctypes` + Header-Only C++17 Bindings** | **Yes (included)** | Third-party wheels | Heavy wheel | C++ only | Python scripts | No |
 
@@ -352,28 +371,30 @@ All numbers below are **100% real hardware measurements** on an **Intel Core i7-
 
 *\* Layer-bench timed on representative layers with real weights and scaled linearly to full depth (`docs/BENCHMARKS.md`). Static-liveness arena aliasing cuts Transformer peak activation RAM by **48.7%** (`40,064 B -> 20,544 B`, formally verified zero overlap). Single-latch 6T threadpool dispatch latency: **271.4 ns** empty / **619.4 ns** short (**2.51×** faster, 0 TSan data races).*
 
-### Bare-Metal ARM Cortex-M4 & Cortex-M0+ Verified Footprint (`arm-none-eabi-size`)
+### Bare-Metal ARM Cortex-M4F, M4 & M0+ Verified Footprint (`arm-none-eabi-size`)
 
-Zero OS, zero `libc`, zero `malloc`/`free` symbols — executing a real 2-layer LLaMA/GQA `Q4_0` micro-LLM (`42,480 B` `.asmie` v1) directly out of XIP Flash with an `I8` StreamingLLM sink-ring KV cache (`max_seq=32, sink=4`, bit-exact `hash=0x055A04D5` across host sim, live QEMU Cortex-M4, live QEMU Cortex-M0+, and x86-64 AVX2 `asmie-cli`):
+Zero OS, zero `libc`, zero `malloc`/`free` symbols — executing a real 2-layer LLaMA/GQA `Q4_0` micro-LLM (`42,480 B` `.asmie` v1) directly out of XIP Flash with an `I8` StreamingLLM sink-ring KV cache (`max_seq=32, sink=4`, bit-exact `hash=0x055A04D5` across host sim, live QEMU Cortex-M4F/M4 `mps2-an386`, live QEMU 16 KB `microbit` Cortex-M0+, and x86-64 AVX2 `asmie-cli`):
 
 | Target MCU ELF | Active ASM Backend | Engine `.text` (Flash) | XIP Model Flash | Total Static SRAM (`.data+.bss`) | Runtime Arena Peak | Gate |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| **`asmie_cm4.elf`** (Cortex-M4, Thumb-2+DSP) | `arm-cortex-m4-dsp` | **21,448 B** (`20.95 KB`) | `42,480 B` | **16,320 B** (`15.94 KB`) | **7,456 B** | **PASS** (`<24 KB` / `<32 KB`) |
-| **`asmie_cm0plus.elf`** (Cortex-M0+, Thumb-1) | `arm-cortex-m0plus-thumb1` | **24,408 B** (`23.84 KB`) | `42,480 B` | **16,320 B** (`15.94 KB`) | **7,456 B** | **PASS** (`<24 KB` / `<32 KB`) |
+| **`asmie_cm4f.elf`** (Cortex-M4F, Hard-Float FPv4-SP) | `arm-cortex-m4f-dsp` | **19,288 B** (`18.84 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
+| **`asmie_cm4.elf`** (Cortex-M4, Thumb-2+DSP) | `arm-cortex-m4-dsp` | **21,012 B** (`20.52 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
+| **`asmie_cm0plus.elf`** (Cortex-M0+, Thumb-1) | `arm-cortex-m0plus-thumb1` | **24,332 B** (`23.76 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
 
-### Verification Audit Summary
+### 12-Gate Production Verification Audit Summary
 
-- **4,219 / 4,219** checks PASS on `make PROFILE=native test` AND `make PROFILE=sanitize test` (**0 ASan / UBSan / LSan errors**), plus **0 ThreadSanitizer (TSan) data races** on 6T/8T threadpool stress.
-- **1,820 / 1,820** kernel + **380 / 380** runtime checks PASS on live QEMU **`aarch64-sve2`** (`qemu-aarch64-static -cpu max`).
+- **5,550 / 5,550** checks PASS across `make PROFILE=native test`, `make PROFILE=sanitize test` (**0 ASan / UBSan / LSan errors**, including **575** adversarial fuzz/security/truncation/path-traversal payloads), AND `make PROFILE=tsan test` (**0 ThreadSanitizer data races**).
+- **3,482 / 3,482** checks PASS on live QEMU **AArch64** (`-cpu max` SVE2, plus **2,144 / 2,144** kernel checks across all 6 CPU tiers including `cortex-a53` ARMv8.0 NEON with 0 SIGILL) AND **3,482 / 3,482** checks PASS on live QEMU **ARMv7-A** (`armv7a-neon-dsp`).
+- **475 / 475** WebAssembly SIMD128 kernel checks (`i8x16.swizzle`) PASS live in **Node.js V8**; **9 / 9** strict `make check-headers` profiles PASS with 0 warnings; `PROFILE=portable` verified **0 external libc/libm symbols**; **0 `TEXTREL`** & non-executable `GNU_STACK RW` across x86_64, AArch64 & ARMv7 `.so`.
 - **`0.000e+00`** bit-identical logits verified across **all 5 formats** (`.asmie`, GGUF v3, SafeTensors, ONNX protobuf, `llama2.c`) and zero-`malloc` XIP load.
-- **1-command live `make demo`**: BitNet `TQ1_58` decodes at **48,889.0 tok/s** (`0.27 ms` TTFT).
+- **6 / 6** E2E DX gates (`tests/test_e2e_dx.sh`) PASS & 1-command `make demo`: BitNet `TQ1_58` decodes at **51,242.8 tok/s** (`46,985.5 tok/s` prefill, `0.28 ms` TTFT).
 
 Reproduce every measurement on your own machine:
 
 ```bash
 make bench                  # Microkernel GFLOP/s, GB/s & end-to-end tok/s (portable vs SSE2 vs AVX2)
-make mcu                    # Bare-metal Cortex-M4 & Cortex-M0+ ELFs + arm-none-eabi-size report
-make PROFILE=sanitize test  # Full 4,219-check ASan + UBSan numerical, format & runtime audit
+make mcu                    # Bare-metal Cortex-M4F, M4 & M0+ ELFs + arm-none-eabi-size report
+make PROFILE=sanitize test  # Full 5,550-check ASan + UBSan + LSan numerical, format, runtime & security audit
 ```
 
 ---
@@ -389,10 +410,11 @@ make PROFILE=sanitize test  # Full 4,219-check ASan + UBSan numerical, format & 
 | `--top-k <N>`, `--top-p <f>`, `--min-p <f>` | Top-K, nucleus Top-P, and Min-P filtering thresholds | `40`, `0.9`, `0.05` |
 | `--repeat-penalty <f>`, `--seed <u64>` | Repetition penalty & deterministic `xorshift64*` PRNG seed | `1.1`, `42` |
 | `-t, --threads <N>` | Worker thread count (`0` = auto-detect logical cores) | `0` |
-| `--isa <tier>` | Force kernel tier: `auto`, `portable`, `sse2`, `avx2`, `avx512`, `neon` | `auto` |
+| `--isa <tier>` | Force kernel tier: `auto`, `portable`, `sse2`, `avx2`, `avx512`, `neon`, `i8mm`, `sve2`, `armv7`, `rvv`, `wasm` | `auto` |
 | `--kv-dtype <dtype>` | KV cache precision: `f32`, `f16`, `i8`, `q8_0`, `q4_0` | `f32` |
 | `--sink-len <N>`, `--ring-cap <N>` | StreamingLLM attention-sink count & total KV cache capacity | `0` (linear), model max |
-| `--speculative <mode>` | Lossless speculative decoding: `off`, `ngram`, `layerskip` | `off` |
+| `--speculative <mode>` | Lossless speculative decoding: `off`, `ngram`, `layerskip`, `draft` | `off` |
+| `--draft-model <path>` | External draft model path (for `--speculative draft`) | *(off)* |
 | `--draft-k <N>`, `--draft-layer <N>` | Speculative draft length & LayerSkip early-exit layer | `4`, `auto` |
 | `--no-mmap`, `--stream`, `--no-fused` | Disable `mmap`, enable out-of-core layer streaming, or disable fused ops | *(off)* |
 | `--export-asmie <out.asmie>` | Pack loaded model into an XIP-ready `.asmie` v1 container | *(off)* |
@@ -427,7 +449,7 @@ asmie/
 ├── tools/                  # Zero-dep Python converter (convert_to_asmie.py) & model generator
 ├── scripts/                # Zero-stress installers (install.sh, install.ps1)
 ├── tests/ & benchmarks/    # FP64 oracle kernel tests, runtime/format tests & hardware benchmarks
-├── assets/                 # Dark/light vector SVG banners, logo & social preview assets
+├── assets/                 # Unified dark/light SVGs (logo, banners, arch) & lossless PNG previews
 └── docs/                   # Architecture, arXiv Research, ISA Spec, Benchmarks, Porting & Brand
 ```
 

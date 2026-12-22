@@ -30,7 +30,7 @@ asmie_status_t asmie_arena_init(asmie_arena_t *arena, void *buffer,
 }
 
 void *asmie_arena_alloc(asmie_arena_t *arena, size_t size_bytes, size_t align) {
-    if (!arena || (!arena->base && arena->capacity > 0U)) {
+    if (!arena || !arena->base) {
         return NULL;
     }
 
@@ -40,17 +40,21 @@ void *asmie_arena_alloc(asmie_arena_t *arena, size_t size_bytes, size_t align) {
     if (!asmie_is_pow2(align)) {
         return NULL;
     }
-
-    uintptr_t cur_addr     = (uintptr_t)arena->base + (uintptr_t)arena->offset;
-    uintptr_t aligned_addr = (cur_addr + (uintptr_t)(align - 1U)) & ~(uintptr_t)(align - 1U);
-    if (aligned_addr < cur_addr) {
-        return NULL; /* Address wrap overflow */
-    }
-
-    size_t pad = (size_t)(aligned_addr - cur_addr);
     if (arena->offset > arena->capacity) {
         return NULL;
     }
+
+    uintptr_t base_addr    = (uintptr_t)arena->base;
+    uintptr_t cur_addr     = base_addr + (uintptr_t)arena->offset;
+    if (cur_addr < base_addr) {
+        return NULL; /* Offset address wrap overflow */
+    }
+    uintptr_t aligned_addr = (cur_addr + (uintptr_t)(align - 1U)) & ~(uintptr_t)(align - 1U);
+    if (aligned_addr < cur_addr) {
+        return NULL; /* Alignment address wrap overflow */
+    }
+
+    size_t pad = (size_t)(aligned_addr - cur_addr);
     size_t rem = arena->capacity - arena->offset;
     if (pad > rem || size_bytes > (rem - pad)) {
         return NULL;
@@ -84,7 +88,8 @@ void asmie_arena_rewind(asmie_arena_t *arena, asmie_arena_mark_t mark) {
         return;
     }
     if (mark.offset <= arena->offset && mark.offset <= arena->capacity) {
-        if ((arena->flags & ASMIE_ARENA_FLAG_ZERO_ON_RESET) != 0U) {
+        if ((arena->flags & ASMIE_ARENA_FLAG_ZERO_ON_RESET) != 0U &&
+            arena->base && arena->offset > mark.offset) {
             asmie_fs_memzero(arena->base + mark.offset, arena->offset - mark.offset);
         }
         arena->offset = mark.offset;
@@ -204,8 +209,11 @@ asmie_status_t asmie_liveness_plan(asmie_liveness_buf_t *bufs,
                 if (liveness_ranges_overlap(cand, cur->size_bytes,
                                             bufs[i].offset_out, bufs[i].size_bytes)) {
                     size_t end_i = bufs[i].offset_out + bufs[i].size_bytes;
+                    if (end_i > (~(size_t)0U) - (align - 1U)) {
+                        return ASMIE_ERR_OVERFLOW;
+                    }
                     size_t aligned_end = asmie_align_up(end_i, align);
-                    if (aligned_end < end_i) {
+                    if (aligned_end < end_i || (aligned_end & (align - 1U)) != 0U) {
                         return ASMIE_ERR_OVERFLOW;
                     }
                     if (!conflict || aligned_end > next_off) {
