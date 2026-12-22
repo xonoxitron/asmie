@@ -1,0 +1,51 @@
+# Build outputs
+build/
+build-*/
+out/
+dist/
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+*.exe
+*.elf
+*.bin
+*.hex
+*.map
+*.wasm
+*.d
+
+# ASMIE compiled binaries & test runners (root-anchored so include/asmie/ is never ignored)
+/asmie
+/asmie-cli
+/asmie-bench
+/asmie-test*
+/test_*
+/bench_*
+
+# Temporary / generated files
+*.tmp
+*.bak
+*.swp
+*~
+.DS_Store
+compile_commands.json
+.cache/
+
+# Python / tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Downloaded model weights (never commit large weights)
+models/
+*.gguf
+*.onnx
+*.safetensors
+*.asmie
+!tests/fixtures/*.asmie
