@@ -20,7 +20,7 @@ jobs:
     name: Linux x86_64 (Native, Examples, Portable, ASan/UBSan, TSan, CMake, Bindings)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install toolchains, Ninja, shellcheck, Node.js & Python
         run: |
@@ -124,7 +124,7 @@ jobs:
     name: Linux AArch64 & ARMv7-A Cross-Compile + Live QEMU
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install ARM64/ARMv7 cross-toolchains & QEMU user-mode emulators
         run: |
@@ -151,7 +151,7 @@ jobs:
     name: Bare-Metal ARM Cortex-M4F/M4/M0+ (<24KB Flash, <16KB SRAM, QEMU)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install ARM bare-metal toolchain & QEMU system emulator
         run: |
@@ -186,7 +186,7 @@ jobs:
     name: macOS Apple Silicon (arm64)
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build native Mach-O static, shared (.dylib), CLI, examples & run tests
         run: |
@@ -221,7 +221,7 @@ jobs:
           - name: msvc-portable
             toolchain: msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build & test with MinGW-w64 (Win64 x86_64 Assembly + DLL)
         if: matrix.toolchain == 'mingw'
