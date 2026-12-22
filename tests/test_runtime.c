@@ -20,14 +20,13 @@
  *   8. Lossless Speculative Decoding (N-gram & LayerSkip bit-exact greedy parity + rollback)
  */
 
-#define _POSIX_C_SOURCE 200809L
+#include "test_compat.h"
 
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 #include "asmie/asmie.h"
 
@@ -74,12 +73,7 @@ static float rng_f32(float lo, float hi) {
 }
 
 static void *alloc_aligned(size_t align, size_t size) {
-    void *p = NULL;
-    size_t sz = (size == 0U) ? align : size;
-    if (align < sizeof(void *)) align = sizeof(void *);
-    if (posix_memalign(&p, align, sz) != 0) abort();
-    memset(p, 0, sz);
-    return p;
+    return asmie_test_aligned_alloc(align, size);
 }
 
 static float max_abs_diff(const float *a, const float *b, size_t n) {
@@ -150,7 +144,7 @@ static void test_arena_and_liveness(void) {
     CHECK_MSG(oom == NULL && asmie_arena_used(&arena) == off_pre, "arena OOM handling failed");
     asmie_arena_reset(&arena);
     CHECK_MSG(asmie_arena_used(&arena) == 0U, "arena_reset failed");
-    free(buf);
+    asmie_test_aligned_free(buf);
 
     /* Realistic Transformer layer liveness graph (mirrors ARCHITECTURE.md §3.3) */
     asmie_liveness_buf_t lbufs[] = {
@@ -486,7 +480,7 @@ static void *synth_alloc(synth_model_buf_t *sb, size_t size) {
 
 static void synth_free(synth_model_buf_t *sb) {
     for (size_t i = 0; i < sb->n_ptrs; i++) {
-        free(sb->ptrs[i]);
+        asmie_test_aligned_free(sb->ptrs[i]);
     }
     free(sb->ptrs);
     memset(sb, 0, sizeof(*sb));
@@ -721,7 +715,7 @@ static asmie_tensor_t make_2d_weight(synth_model_buf_t *sb, const asmie_kops_t *
         for (size_t rg = 0; rg < n_rg; rg++) {
             kops->pack_tile_tq1_58(tiles + rg * nb, rows + rg * 16U * nb, K);
         }
-        free(rows);
+        asmie_test_aligned_free(rows);
         t.flags    = ASMIE_TENSOR_FLAG_LUT_TILED;
         t.nb[0]    = sizeof(asmie_tile_tq1_58_t);
         t.nb[1]    = nb * sizeof(asmie_tile_tq1_58_t);
@@ -729,7 +723,7 @@ static asmie_tensor_t make_2d_weight(synth_model_buf_t *sb, const asmie_kops_t *
         t.io_bytes = bytes;
     }
 
-    free(tmp);
+    asmie_test_aligned_free(tmp);
     return t;
 }
 
@@ -838,7 +832,7 @@ static void test_kv_cache_and_sink_ring(const asmie_kops_t *kops) {
         }
 
         asmie_ctx_deinit(&ctx);
-        free(sram);
+        asmie_test_aligned_free(sram);
     }
 
     /* StreamingLLM Sink-Ring wraparound: max_seq_len=16, sink_len=4, stream 36 tokens! */
@@ -1588,10 +1582,9 @@ static void test_out_of_core_streaming(const asmie_kops_t *kops) {
         synth_model_buf_t sb;
         build_dense_llama(&sb, kops, sdts[di], 2U, 64U, 128U, 4U, 2U, 64U, 32U, 9100U + di);
 
-        char tmp_path[] = "/tmp/asmie_stream_test_XXXXXX";
-        int fd = mkstemp(tmp_path);
-        CHECK_COND(fd >= 0, "mkstemp failed (%d)", fd);
-        if (fd >= 0) close(fd);
+        char tmp_path[512];
+        int  mk_ok = asmie_test_mktemp_file(tmp_path, sizeof(tmp_path), "asmie_stream_test");
+        CHECK_COND(mk_ok != 0, "asmie_test_mktemp_file failed (%d)", mk_ok);
 
         asmie_status_t est = asmie_native_export_file(&sb.model, tmp_path, 64U,
                                                       ASMIE_FILE_FLAG_XIP_READY | ASMIE_FILE_FLAG_HAS_CRC32);
@@ -1633,7 +1626,7 @@ static void test_out_of_core_streaming(const asmie_kops_t *kops) {
         asmie_ctx_destroy(cs);
         asmie_model_free(&m_mmap);
         asmie_model_free(&m_stream);
-        unlink(tmp_path);
+        asmie_test_unlink(tmp_path);
         synth_free(&sb);
     }
 }
@@ -1798,13 +1791,14 @@ static void test_tokenizer_wordpiece_and_edges(void) {
                "Empty string tokenize(add_bos=true) expected [bos], got n=%zu id0=%d", n, ids[0]);
 
     /* Edge: invalid / truncated UTF-8 bytes must not crash or hang */
-    const char bad_utf8[6] = { (char)0xFF, (char)0xFE, (char)0xC3, (char)0x80, (char)0xE2, (char)0x82 };
-    CHECK_COND(asmie_tokenize(&tok, bad_utf8, sizeof(bad_utf8), ids, 32U, &n, false) == ASMIE_OK,
+    static const uint8_t bad_utf8_u8[6] = { 0xFFU, 0xFEU, 0xC3U, 0x80U, 0xE2U, 0x82U };
+    const char *bad_utf8 = (const char *)bad_utf8_u8;
+    CHECK_COND(asmie_tokenize(&tok, bad_utf8, sizeof(bad_utf8_u8), ids, 32U, &n, false) == ASMIE_OK,
                "WordPiece invalid UTF-8 tokenize failed (%zu)", n);
 
     asmie_tokenizer_t tok_bpe = tok;
     tok_bpe.type = ASMIE_TOK_BPE;
-    CHECK_COND(asmie_tokenize(&tok_bpe, bad_utf8, sizeof(bad_utf8), ids, 32U, &n, false) == ASMIE_OK,
+    CHECK_COND(asmie_tokenize(&tok_bpe, bad_utf8, sizeof(bad_utf8_u8), ids, 32U, &n, false) == ASMIE_OK,
                "BPE invalid UTF-8 tokenize failed (%zu)", n);
 
     /* Edge: max_ids = 0 / small buffer returns ASMIE_ERR_BOUNDS */

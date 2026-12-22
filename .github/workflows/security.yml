@@ -21,15 +21,15 @@ jobs:
     name: Static Analysis (-fanalyzer, cppcheck, shellcheck)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install static analysis & cross-header check tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc g++ make cppcheck shellcheck python3 \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross \
             gcc-arm-none-eabi binutils-arm-none-eabi
 
       - name: Run shellcheck on POSIX scripts & E2E DX suite
@@ -59,7 +59,7 @@ jobs:
     name: ASan + UBSan + LSan, TSan & Adversarial Fuzzing
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build tools & Python
         run: |
@@ -76,7 +76,7 @@ jobs:
     name: Valgrind Memcheck (x86_64 ASM) & ELF Hardening Gate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build tools, Valgrind & binutils
         run: |

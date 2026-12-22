@@ -30,9 +30,9 @@
 #define SIM_META_SRAM_CAP  (64U * 1024U)
 #define SIM_RUN_SRAM_CAP   (1024U * 1024U)
 
-static uint8_t       s_flash_rom[SIM_FLASH_ROM_CAP] ASMIE_ALIGN(64);
-static uint8_t       s_meta_sram[SIM_META_SRAM_CAP] ASMIE_ALIGN(64);
-static uint8_t       s_run_sram[SIM_RUN_SRAM_CAP]   ASMIE_ALIGN(64);
+static ASMIE_ALIGN(64) uint8_t s_flash_rom[SIM_FLASH_ROM_CAP];
+static ASMIE_ALIGN(64) uint8_t s_meta_sram[SIM_META_SRAM_CAP];
+static ASMIE_ALIGN(64) uint8_t s_run_sram[SIM_RUN_SRAM_CAP];
 static asmie_io_t    s_io;
 static asmie_model_t s_model;
 static asmie_ctx_t   s_ctx;

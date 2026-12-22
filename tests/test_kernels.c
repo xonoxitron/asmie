@@ -7,11 +7,10 @@
  * against independent FP64 mathematical oracles and exact integer-sum invariants.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#include "test_compat.h"
 
 #include <float.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -67,17 +66,7 @@ static int32_t rng_i32(int32_t lo, int32_t hi) {
 }
 
 static void *alloc_aligned(size_t align, size_t size) {
-    void *ptr = NULL;
-    size_t sz = (size == 0U) ? align : size;
-    if (align < sizeof(void *)) {
-        align = sizeof(void *);
-    }
-    if (posix_memalign(&ptr, align, sz) != 0) {
-        fprintf(stderr, "FATAL: posix_memalign(%zu, %zu) failed\n", align, sz);
-        abort();
-    }
-    memset(ptr, 0, sz);
-    return ptr;
+    return asmie_test_aligned_alloc(align, size);
 }
 
 static double vec_max_rel_err_scaled(const float *got, const double *ref, size_t n,
@@ -573,10 +562,10 @@ static void test_float_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
         CHECK_COND(e_bf  < 1e-5, "[%s] vec_dot_bf16 n=%zu rel_err=%.3e (got=%.6f ref=%.6f)",
                    tag, n, e_bf,  (double)out_bf,  ref_bf);
 
-        free(wf32);
-        free(x);
-        free(wf16);
-        free(wbf);
+        asmie_test_aligned_free(wf32);
+        asmie_test_aligned_free(x);
+        asmie_test_aligned_free(wf16);
+        asmie_test_aligned_free(wbf);
     }
 
     /* gemv_f32, gemv_f16, gemv_bf16 across all m x k edge combos */
@@ -630,9 +619,9 @@ static void test_float_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
             CHECK_COND(e16 < 1e-5, "[%s] gemv_f16 (%zux%zu) rel_err=%.3e", tag, m, n, e16);
             CHECK_COND(ebf < 1e-5, "[%s] gemv_bf16 (%zux%zu) rel_err=%.3e", tag, m, n, ebf);
 
-            free(wf32); free(wf16); free(wbf); free(x);
-            free(y32);  free(y16);  free(ybf);
-            free(r32);  free(r16);  free(rbf);
+            asmie_test_aligned_free(wf32); asmie_test_aligned_free(wf16); asmie_test_aligned_free(wbf); asmie_test_aligned_free(x);
+            asmie_test_aligned_free(y32);  asmie_test_aligned_free(y16);  asmie_test_aligned_free(ybf);
+            asmie_test_aligned_free(r32);  asmie_test_aligned_free(r16);  asmie_test_aligned_free(rbf);
         }
     }
 }
@@ -715,7 +704,7 @@ static void test_quant_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
         fill_rand_q8_0(xq8, nb, 0);
         ref_dequant_q8_0(xd, xq8, n);
 
-        free(wq8); free(wq4); free(wq41);
+        asmie_test_aligned_free(wq8); asmie_test_aligned_free(wq4); asmie_test_aligned_free(wq41);
 
         /* Multi-row GEMV across all m_sizes */
         for (size_t mi = 0; mi < sizeof(m_sizes) / sizeof(m_sizes[0]); mi++) {
@@ -770,12 +759,12 @@ static void test_quant_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
             CHECK_COND(re41 < 1e-5, "[%s] gemv_q4_1_q8_0 (%zux%zu) rel=%.3e abs=%.3e (y0=%.6f r0=%.6f)",
                        tag, m, n, re41, a41, (double)y41[0], ref41[0]);
 
-            free(mq8); free(mq4); free(mq41);
-            free(y8); free(y4); free(y41);
-            free(ref8); free(ref4); free(ref41);
+            asmie_test_aligned_free(mq8); asmie_test_aligned_free(mq4); asmie_test_aligned_free(mq41);
+            asmie_test_aligned_free(y8); asmie_test_aligned_free(y4); asmie_test_aligned_free(y41);
+            asmie_test_aligned_free(ref8); asmie_test_aligned_free(ref4); asmie_test_aligned_free(ref41);
         }
 
-        free(wd); free(xd); free(xq8);
+        asmie_test_aligned_free(wd); asmie_test_aligned_free(xd); asmie_test_aligned_free(xq8);
     }
 
     /* K-quants: Q4_K, Q6_K against BOTH Q8_0 and Q8_K (QK=256) */
@@ -827,7 +816,7 @@ static void test_quant_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
                    "[%s] vec_dot_q6_k_q8_0 n=%zu failed", tag, n);
         CHECK_COND(vec_max_rel_err_scaled(&o6kk, &r6kk, 1, l1_6kk, NULL) < 1e-5,
                    "[%s] vec_dot_q6_k_q8_k n=%zu failed", tag, n);
-        free(w4k); free(w6k);
+        asmie_test_aligned_free(w4k); asmie_test_aligned_free(w6k);
 
         /* gemv_q4_k / q6_k across edge m */
         for (size_t mi = 0; mi < sizeof(m_sizes) / sizeof(m_sizes[0]); mi++) {
@@ -883,12 +872,12 @@ static void test_quant_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
             CHECK_COND(vec_max_rel_err_scaled(y6kk, ref6kk, m, gl6kk, NULL) < 1e-5,
                        "[%s] gemv_q6_k_q8_k (%zux%zu) failed", tag, m, n);
 
-            free(m4k); free(m6k);
-            free(y4k8); free(y4kk); free(y6k8); free(y6kk);
-            free(ref4k8); free(ref4kk); free(ref6k8); free(ref6kk);
+            asmie_test_aligned_free(m4k); asmie_test_aligned_free(m6k);
+            asmie_test_aligned_free(y4k8); asmie_test_aligned_free(y4kk); asmie_test_aligned_free(y6k8); asmie_test_aligned_free(y6kk);
+            asmie_test_aligned_free(ref4k8); asmie_test_aligned_free(ref4kk); asmie_test_aligned_free(ref6k8); asmie_test_aligned_free(ref6kk);
         }
 
-        free(xq8); free(xq8k); free(xd8); free(xd8k); free(wd);
+        asmie_test_aligned_free(xq8); asmie_test_aligned_free(xq8k); asmie_test_aligned_free(xd8); asmie_test_aligned_free(xd8k); asmie_test_aligned_free(wd);
     }
 }
 
@@ -952,8 +941,8 @@ static void test_tq1_58_lut(const asmie_kops_t *k, const char *tag) {
             }
         }
         CHECK_COND(z_ok, "[%s] lut_build_tq1_58 zero-vector edge case failed (k=%zu)", tag, n);
-        free(x_zero);
-        free(lut_z);
+        asmie_test_aligned_free(x_zero);
+        asmie_test_aligned_free(lut_z);
 
         /* Row-major vec_dot_tq1_58_lut bit-exact integer dot */
         asmie_block_tq1_58_t *w_row = (asmie_block_tq1_58_t *)alloc_aligned(64, nb * sizeof(*w_row));
@@ -964,7 +953,7 @@ static void test_tq1_58_lut(const asmie_kops_t *k, const char *tag) {
         CHECK_COND((double)dot_got == dot_ref,
                    "[%s] vec_dot_tq1_58_lut exact int mismatch k=%zu (got=%.1f ref=%.1f)",
                    tag, n, (double)dot_got, dot_ref);
-        free(w_row);
+        asmie_test_aligned_free(w_row);
 
         /* pack_tile_tq1_58 bit-exact check + gemv_tq1_58_lut across all edge m */
         for (size_t mi = 0; mi < sizeof(m_sizes) / sizeof(m_sizes[0]); mi++) {
@@ -1018,12 +1007,12 @@ static void test_tq1_58_lut(const asmie_kops_t *k, const char *tag) {
             double rel = vec_max_rel_err(y_exact, r_exact, m, NULL);
             CHECK_COND(rel < 1e-5, "[%s] gemv_tq1_58_lut random (%zux%zu) rel_err=%.3e", tag, m, n, rel);
 
-            free(x_rand); free(lut_r);
-            free(y_exact); free(r_exact);
-            free(w_rows); free(tiles_got); free(tiles_ref);
+            asmie_test_aligned_free(x_rand); asmie_test_aligned_free(lut_r);
+            asmie_test_aligned_free(y_exact); asmie_test_aligned_free(r_exact);
+            asmie_test_aligned_free(w_rows); asmie_test_aligned_free(tiles_got); asmie_test_aligned_free(tiles_ref);
         }
 
-        free(x_exact); free(lut_got); free(lut_ref);
+        asmie_test_aligned_free(x_exact); asmie_test_aligned_free(lut_got); asmie_test_aligned_free(lut_ref);
     }
 }
 
@@ -1070,8 +1059,8 @@ static void test_fused_gate_up_swiglu(const asmie_kops_t *k, const char *tag) {
         CHECK_COND(e_ref < 1e-5, "[%s] fused_gate_up_swiglu_f32 m=%zu vs fp64 rel=%.3e", tag, m, e_ref);
         CHECK_COND(e_unf < 1e-5, "[%s] fused_gate_up_swiglu_f32 m=%zu vs unfused rel=%.3e", tag, m, e_unf);
 
-        free(wg); free(wu); free(x);
-        free(out_fused); free(g_buf); free(u_buf); free(out_unfus); free(ref);
+        asmie_test_aligned_free(wg); asmie_test_aligned_free(wu); asmie_test_aligned_free(x);
+        asmie_test_aligned_free(out_fused); asmie_test_aligned_free(g_buf); asmie_test_aligned_free(u_buf); asmie_test_aligned_free(out_unfus); asmie_test_aligned_free(ref);
     }
 
     /* q8_0 & q4_0 */
@@ -1124,8 +1113,8 @@ static void test_fused_gate_up_swiglu(const asmie_kops_t *k, const char *tag) {
         CHECK_COND(e8 < 1e-5, "[%s] fused_gate_up_swiglu_q8_0 m=%zu rel=%.3e", tag, m, e8);
         CHECK_COND(e4 < 1e-5, "[%s] fused_gate_up_swiglu_q4_0 m=%zu rel=%.3e", tag, m, e4);
 
-        free(xq8); free(wg8); free(wu8); free(wg4); free(wu4);
-        free(of8); free(of4); free(g); free(u); free(ou8); free(ou4);
+        asmie_test_aligned_free(xq8); asmie_test_aligned_free(wg8); asmie_test_aligned_free(wu8); asmie_test_aligned_free(wg4); asmie_test_aligned_free(wu4);
+        asmie_test_aligned_free(of8); asmie_test_aligned_free(of4); asmie_test_aligned_free(g); asmie_test_aligned_free(u); asmie_test_aligned_free(ou8); asmie_test_aligned_free(ou4);
     }
 
     /* tq1_58 */
@@ -1165,8 +1154,8 @@ static void test_fused_gate_up_swiglu(const asmie_kops_t *k, const char *tag) {
         double e = vec_f32_max_rel_err(of, ou, m);
         CHECK_COND(e < 1e-5, "[%s] fused_gate_up_swiglu_tq1_58 m=%zu rel=%.3e", tag, m, e);
 
-        free(x); free(lut); free(rg_rows); free(ru_rows);
-        free(tg); free(tu); free(of); free(g); free(u); free(ou);
+        asmie_test_aligned_free(x); asmie_test_aligned_free(lut); asmie_test_aligned_free(rg_rows); asmie_test_aligned_free(ru_rows);
+        asmie_test_aligned_free(tg); asmie_test_aligned_free(tu); asmie_test_aligned_free(of); asmie_test_aligned_free(g); asmie_test_aligned_free(u); asmie_test_aligned_free(ou);
     }
 }
 
@@ -1230,7 +1219,7 @@ static void test_gemm_tiled(const asmie_kops_t *k, const char *tag) {
                        tag, M, N, K, accum, err);
         }
 
-        free(A); free(B); free(C); free(R);
+        asmie_test_aligned_free(A); asmie_test_aligned_free(B); asmie_test_aligned_free(C); asmie_test_aligned_free(R);
     }
 
     /* gemm_tiled_q8_0_q8_0 & gemm_tiled_q4_0_q8_0 (K multiple of 32; covers 2x4, 4x4, 6x4 & tails) */
@@ -1306,9 +1295,9 @@ static void test_gemm_tiled(const asmie_kops_t *k, const char *tag) {
                        "[%s] gemm_tiled_q4_0_q8_0 (%ux%ux%u accum=%d) failed", tag, M, N, K, accum);
         }
 
-        free(Aq8); free(Bq8); free(Bq4);
-        free(Ad); free(Bd8); free(Bd4);
-        free(C8); free(C4); free(R8); free(R4);
+        asmie_test_aligned_free(Aq8); asmie_test_aligned_free(Bq8); asmie_test_aligned_free(Bq4);
+        asmie_test_aligned_free(Ad); asmie_test_aligned_free(Bd8); asmie_test_aligned_free(Bd4);
+        asmie_test_aligned_free(C8); asmie_test_aligned_free(C4); asmie_test_aligned_free(R8); asmie_test_aligned_free(R4);
     }
 }
 
@@ -1377,9 +1366,9 @@ static void test_norms_acts_softmax_elem(const asmie_kops_t *k, const char *tag)
                 }
             }
             CHECK_COND(zok, "[%s] rmsnorm_quant_q8_0 zero-input edge failed n=%zu", tag, n);
-            free(xz);
-            free(q_fused);
-            free(q_unfus);
+            asmie_test_aligned_free(xz);
+            asmie_test_aligned_free(q_fused);
+            asmie_test_aligned_free(q_unfus);
         }
 
         /* layernorm_f32 (with bias and NULL bias) */
@@ -1513,7 +1502,7 @@ static void test_norms_acts_softmax_elem(const asmie_kops_t *k, const char *tag)
         CHECK_COND(vec_max_rel_err(out, ref, n, NULL) < 1e-5,
                    "[%s] vec_fma_scale_f32 n=%zu failed", tag, n);
 
-        free(x); free(w); free(b); free(out); free(ref);
+        asmie_test_aligned_free(x); asmie_test_aligned_free(w); asmie_test_aligned_free(b); asmie_test_aligned_free(out); asmie_test_aligned_free(ref);
     }
 }
 
@@ -1601,7 +1590,7 @@ static void test_rope(const asmie_kops_t *k, const char *tag) {
             CHECK_COND(e2 < 5e-5, "[%s] rope_f32 mode=%u hd=%u rot=%u (on-the-fly) rel=%.3e",
                        tag, mode, head_dim, rot_dim, e2);
 
-            free(x0); free(x1); free(x2); free(ref); free(cos_row); free(sin_row);
+            asmie_test_aligned_free(x0); asmie_test_aligned_free(x1); asmie_test_aligned_free(x2); asmie_test_aligned_free(ref); asmie_test_aligned_free(cos_row); asmie_test_aligned_free(sin_row);
         }
     }
 }
@@ -1635,7 +1624,7 @@ static void test_quant_dequant(const asmie_kops_t *k, const char *tag) {
         CHECK_COND(vec_max_rel_err(out, ref, n, NULL) == 0.0,
                    "[%s] dequantize_row_bf16 exact mismatch n=%zu", tag, n);
 
-        free(f16); free(bf); free(out); free(ref);
+        asmie_test_aligned_free(f16); asmie_test_aligned_free(bf); asmie_test_aligned_free(out); asmie_test_aligned_free(ref);
     }
 
     /* Block dequantizers & quantizers (n = 256 & 512 covers all block sizes) */
@@ -1659,7 +1648,7 @@ static void test_quant_dequant(const asmie_kops_t *k, const char *tag) {
         if (fabs((double)src[i]) > smax) smax = fabs((double)src[i]);
     }
     CHECK_COND(qerr / smax < 0.02, "[%s] quantize_row_q8_0 reconstruction err=%.4f", tag, qerr / smax);
-    free(q8);
+    asmie_test_aligned_free(q8);
 
     /* quantize_row_q8_k: bsums exactness + reconstruction error + zero-vector edge case */
     asmie_block_q8_k_t *q8k = (asmie_block_q8_k_t *)alloc_aligned(64, (n / 256U) * sizeof(*q8k));
@@ -1690,8 +1679,8 @@ static void test_quant_dequant(const asmie_kops_t *k, const char *tag) {
         for (int i = 0; i < 256; i++) if (q8k[b].qs[i] != 0) q8k_z_ok = 0;
     }
     CHECK_COND(q8k_z_ok, "[%s] quantize_row_q8_k zero-vector edge failed", tag);
-    free(zsrc);
-    free(q8k);
+    asmie_test_aligned_free(zsrc);
+    asmie_test_aligned_free(q8k);
 
     /* quantize_row_i8 */
     int8_t *qi8 = (int8_t *)alloc_aligned(64, n * sizeof(int8_t));
@@ -1703,7 +1692,7 @@ static void test_quant_dequant(const asmie_kops_t *k, const char *tag) {
         if (d > i8_err) i8_err = d;
     }
     CHECK_COND(i8_err / smax < 0.02, "[%s] quantize_row_i8 err=%.4f", tag, i8_err / smax);
-    free(qi8);
+    asmie_test_aligned_free(qi8);
 
     /* dequantize_row_q4_0, q4_1, q4_k, q6_k, tq1_58 */
     asmie_block_q4_0_t *q4 = (asmie_block_q4_0_t *)alloc_aligned(64, (n / 32U) * sizeof(*q4));
@@ -1711,37 +1700,37 @@ static void test_quant_dequant(const asmie_kops_t *k, const char *tag) {
     ref_dequant_q4_0(ref, q4, n);
     k->dequantize_row_q4_0(out, q4, n);
     CHECK_COND(vec_max_rel_err(out, ref, n, NULL) < 1e-5, "[%s] dequantize_row_q4_0 failed", tag);
-    free(q4);
+    asmie_test_aligned_free(q4);
 
     asmie_block_q4_1_t *q41 = (asmie_block_q4_1_t *)alloc_aligned(64, (n / 32U) * sizeof(*q41));
     fill_rand_q4_1(q41, n / 32U);
     ref_dequant_q4_1(ref, q41, n);
     k->dequantize_row_q4_1(out, q41, n);
     CHECK_COND(vec_max_rel_err(out, ref, n, NULL) < 1e-5, "[%s] dequantize_row_q4_1 failed", tag);
-    free(q41);
+    asmie_test_aligned_free(q41);
 
     asmie_block_q4_k_t *q4k = (asmie_block_q4_k_t *)alloc_aligned(64, (n / 256U) * sizeof(*q4k));
     fill_rand_q4_k(q4k, n / 256U);
     ref_dequant_q4_k(ref, q4k, n);
     k->dequantize_row_q4_k(out, q4k, n);
     CHECK_COND(vec_max_rel_err(out, ref, n, NULL) < 1e-5, "[%s] dequantize_row_q4_k failed", tag);
-    free(q4k);
+    asmie_test_aligned_free(q4k);
 
     asmie_block_q6_k_t *q6k = (asmie_block_q6_k_t *)alloc_aligned(64, (n / 256U) * sizeof(*q6k));
     fill_rand_q6_k(q6k, n / 256U);
     ref_dequant_q6_k(ref, q6k, n);
     k->dequantize_row_q6_k(out, q6k, n);
     CHECK_COND(vec_max_rel_err(out, ref, n, NULL) < 1e-5, "[%s] dequantize_row_q6_k failed", tag);
-    free(q6k);
+    asmie_test_aligned_free(q6k);
 
     asmie_block_tq1_58_t *tq = (asmie_block_tq1_58_t *)alloc_aligned(64, (n / 128U) * sizeof(*tq));
     fill_rand_tq1_58(tq, n / 128U, 0);
     ref_dequant_tq1_58(ref, tq, n);
     k->dequantize_row_tq1_58(out, tq, n);
     CHECK_COND(vec_max_rel_err(out, ref, n, NULL) < 1e-5, "[%s] dequantize_row_tq1_58 failed", tag);
-    free(tq);
+    asmie_test_aligned_free(tq);
 
-    free(src); free(out); free(ref);
+    asmie_test_aligned_free(src); asmie_test_aligned_free(out); asmie_test_aligned_free(ref);
 }
 
 /* ============================================================================
@@ -1834,7 +1823,7 @@ static void ref_flash_attn_fp64(double *out, const float *q, const asmie_attn_pa
         for (uint32_t d = 0; d < vhd; d++) out[d] += w * vvec[d];
     }
 
-    free(scores); free(kvec); free(vvec);
+    asmie_test_aligned_free(scores); asmie_test_aligned_free(kvec); asmie_test_aligned_free(vvec);
 }
 
 static void run_one_attn_case(const asmie_kops_t *k, const char *tag,
@@ -1907,8 +1896,8 @@ static void run_one_attn_case(const asmie_kops_t *k, const char *tag,
                tag, asmie_dtype_name(kv_dtype), hd, vhd, kv_len, sink_len, ring_start,
                ring_cap, (double)softcap, err);
 
-    free(q); free(k_buf); free(v_buf); free(k_sc); free(v_sc);
-    free(scratch); free(out); free(ref);
+    asmie_test_aligned_free(q); asmie_test_aligned_free(k_buf); asmie_test_aligned_free(v_buf); asmie_test_aligned_free(k_sc); asmie_test_aligned_free(v_sc);
+    asmie_test_aligned_free(scratch); asmie_test_aligned_free(out); asmie_test_aligned_free(ref);
 }
 
 static void test_flash_attention(const asmie_kops_t *k, const char *tag) {
@@ -2062,9 +2051,9 @@ static void test_ssm_scan(const asmie_kops_t *k, const asmie_kops_t *k_ref, cons
     CHECK_COND(vec_f32_max_rel_err(out, out_r, d_inner) < 1e-5,
                "[%s] ssm_scan_step_f32 (RWKV) cross-ISA parity failed", tag);
 
-    free(state0); free(state); free(state_r);
-    free(x); free(dt); free(a_par); free(b_par); free(c_par); free(d_skip);
-    free(out); free(out_r); free(ref_y); free(ref_st);
+    asmie_test_aligned_free(state0); asmie_test_aligned_free(state); asmie_test_aligned_free(state_r);
+    asmie_test_aligned_free(x); asmie_test_aligned_free(dt); asmie_test_aligned_free(a_par); asmie_test_aligned_free(b_par); asmie_test_aligned_free(c_par); asmie_test_aligned_free(d_skip);
+    asmie_test_aligned_free(out); asmie_test_aligned_free(out_r); asmie_test_aligned_free(ref_y); asmie_test_aligned_free(ref_st);
 }
 
 /* ============================================================================
@@ -2118,22 +2107,22 @@ static void test_spin_barrier(const asmie_kops_t *k, const char *tag) {
         ctx->n_threads = nt;
         ctx->n_iters   = 1000U;
 
-        pthread_t     threads[16];
-        barrier_arg_t args[16];
+        asmie_test_thread_t threads[16];
+        barrier_arg_t       args[16];
         for (uint32_t t = 0; t < nt; t++) {
             args[t].ctx = ctx;
             args[t].tid = t;
-            int rc = pthread_create(&threads[t], NULL, barrier_worker, &args[t]);
-            CHECK_COND(rc == 0, "[%s] pthread_create failed (%d)", tag, rc);
+            int rc = asmie_test_thread_create(&threads[t], barrier_worker, &args[t]);
+            CHECK_COND(rc == 0, "[%s] thread_create failed (%d)", tag, rc);
         }
         for (uint32_t t = 0; t < nt; t++) {
-            pthread_join(threads[t], NULL);
+            asmie_test_thread_join(threads[t]);
         }
         CHECK_COND(ctx->errors == 0,
                    "[%s] spin_barrier_wait race detected (threads=%u, 1000 iters)", tag, nt);
         CHECK_COND(ctx->bar.gen == 2000U,
                    "[%s] spin_barrier_wait final gen=%u (expected 2000)", tag, ctx->bar.gen);
-        free(ctx);
+        asmie_test_aligned_free(ctx);
     }
 }
 
@@ -2590,7 +2579,7 @@ static void test_edge_unaligned_pointers(const asmie_kops_t *k, const char *tag)
         }
     }
 
-    free(slab_a); free(slab_b); free(slab_c); free(slab_d);
+    asmie_test_aligned_free(slab_a); asmie_test_aligned_free(slab_b); asmie_test_aligned_free(slab_c); asmie_test_aligned_free(slab_d);
 }
 
 /* ============================================================================

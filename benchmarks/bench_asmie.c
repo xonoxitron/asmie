@@ -14,7 +14,7 @@
  *      - Medium LLM (110M full / 1B per-layer extrapolated) across F32, Q8_0, Q4_0, TQ1_58
  */
 
-#define _POSIX_C_SOURCE 200809L
+#include "../tests/test_compat.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -45,12 +45,7 @@ static float rng_f32(float lo, float hi) {
 }
 
 static void *alloc_aligned(size_t align, size_t size) {
-    void *p = NULL;
-    size_t sz = (size == 0U) ? align : size;
-    if (align < sizeof(void *)) align = sizeof(void *);
-    if (posix_memalign(&p, align, sz) != 0) abort();
-    memset(p, 0, sz);
-    return p;
+    return asmie_test_aligned_alloc(align, size);
 }
 
 typedef struct isa_tier_s {
@@ -440,7 +435,7 @@ static void run_microkernel_benchmarks(const isa_tier_t *tiers, size_t n_tiers,
         printf("%-28s | %-15s | %10.3f | %10.2f (%.2fx)\n", "fused gate+up+swiglu tq158",
                blab, (sec_f / iters) * 1e3, (ops * iters / sec_f) * 1e-9, sec_u / sec_f);
 
-        free(g_tmp); free(u_tmp);
+        asmie_test_aligned_free(g_tmp); asmie_test_aligned_free(u_tmp);
     }
 
     /* 2. Prefill Tiled GEMM (M=64, N=1024, K=1024: F32, Q8_0, Q4_0; 1T & MT) */
@@ -528,7 +523,8 @@ static void run_microkernel_benchmarks(const isa_tier_t *tiers, size_t n_tiers,
                        gcases[ci].name, tiers[n_tiers - 1U].label, mt_threads, gf, (sec / iters) * 1e3);
             }
         }
-        free(A); free(B); free(C); free(Aq8); free(Bq8); free(Bq4);
+        asmie_test_aligned_free(A); asmie_test_aligned_free(B); asmie_test_aligned_free(C);
+        asmie_test_aligned_free(Aq8); asmie_test_aligned_free(Bq8); asmie_test_aligned_free(Bq4);
     }
 
     /* 3. Fused RMSNorm+Q8_0 vs Unfused RMSNorm + Quantize (n = 4096) */
@@ -565,7 +561,7 @@ static void run_microkernel_benchmarks(const isa_tier_t *tiers, size_t n_tiers,
                    "fused rmsnorm_quant_q8_0", tiers[ti].label,
                    (sec_f / iters) * 1e6, bw_f, sec_u / sec_f);
         }
-        free(nw); free(xn);
+        asmie_test_aligned_free(nw); asmie_test_aligned_free(xn);
     }
 
     /* 4. FlashAttention (F32 vs I8 KV cache, hd=128, kv_len=2048) */
@@ -620,13 +616,16 @@ static void run_microkernel_benchmarks(const isa_tier_t *tiers, size_t n_tiers,
                        ((double)bytes_read * iters / sec) * 1e-9);
             }
         }
-        free(q); free(out); free(scr); free(kf); free(vf); free(ki); free(vi); free(ks); free(vs);
+        asmie_test_aligned_free(q); asmie_test_aligned_free(out); asmie_test_aligned_free(scr);
+        asmie_test_aligned_free(kf); asmie_test_aligned_free(vf); asmie_test_aligned_free(ki);
+        asmie_test_aligned_free(vi); asmie_test_aligned_free(ks); asmie_test_aligned_free(vs);
     }
 
     if (tp != NULL) asmie_threadpool_destroy(tp);
-    free(x_f32); free(y); free(w_f32);
-    free(x_q8); free(x_q8k); free(x_lut);
-    free(w_q8); free(w_q4); free(w_4k); free(w_6k); free(w_tq);
+    asmie_test_aligned_free(x_f32); asmie_test_aligned_free(y); asmie_test_aligned_free(w_f32);
+    asmie_test_aligned_free(x_q8); asmie_test_aligned_free(x_q8k); asmie_test_aligned_free(x_lut);
+    asmie_test_aligned_free(w_q8); asmie_test_aligned_free(w_q4); asmie_test_aligned_free(w_4k);
+    asmie_test_aligned_free(w_6k); asmie_test_aligned_free(w_tq);
 }
 
 /* ============================================================================
@@ -655,7 +654,7 @@ static void *bm_alloc(bench_model_t *bm, size_t sz) {
 }
 
 static void bm_free(bench_model_t *bm) {
-    for (size_t i = 0; i < bm->n_allocs; i++) free(bm->allocs[i]);
+    for (size_t i = 0; i < bm->n_allocs; i++) asmie_test_aligned_free(bm->allocs[i]);
     free(bm->allocs);
     memset(bm, 0, sizeof(*bm));
 }

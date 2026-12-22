@@ -11,15 +11,12 @@
  * Designed to pass with ZERO crashes, ZERO ASan/UBSan violations, and ZERO LSan leaks.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#include "test_compat.h"
 
-#include <dirent.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "asmie/asmie.h"
 
@@ -538,12 +535,13 @@ static void test_onnx_adversarial(void) {
         /* Test via both in-memory load AND temporary file load (where external_data resolution runs!) */
         fuzz_feed(buf, mlen, ASMIE_FMT_ONNX, 1, "onnx-path-traversal-mem");
 
-        char tmpp[] = "/tmp/asmie_evil_onnx_XXXXXX";
-        int fd = mkstemp(tmpp);
-        if (fd >= 0) {
-            ssize_t wr = write(fd, buf, mlen);
-            (void)wr;
-            close(fd);
+        char tmpp[512];
+        if (asmie_test_mktemp_file(tmpp, sizeof(tmpp), "asmie_evil_onnx")) {
+            FILE *fp = fopen(tmpp, "wb");
+            if (fp) {
+                (void)fwrite(buf, 1U, mlen, fp);
+                fclose(fp);
+            }
             asmie_model_t mod;
             memset(&mod, 0, sizeof(mod));
             asmie_load_options_t opts = asmie_load_default_options();
@@ -551,7 +549,7 @@ static void test_onnx_adversarial(void) {
             asmie_status_t st = asmie_model_load_file(&mod, tmpp, &opts);
             CHECK_COND(st != ASMIE_OK, "ONNX external_data traversal '%s' was NOT rejected!", path);
             asmie_model_free(&mod);
-            unlink(tmpp);
+            asmie_test_unlink(tmpp);
         }
     }
 }
@@ -608,25 +606,6 @@ static void test_llama2c_adversarial(void) {
  * 7. Systematic Truncation & Bit-Flip Sweep on Real Valid 5-Format Checkpoints
  * ============================================================================ */
 
-static int file_exists(const char *p) {
-    struct stat st;
-    return (p && stat(p, &st) == 0);
-}
-
-static void remove_dir_recursive(const char *dir) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *ent;
-    char child[1024];
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
-        unlink(child);
-    }
-    closedir(d);
-    rmdir(dir);
-}
-
 static uint8_t *slurp(const char *path, size_t *sz_out) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -646,23 +625,18 @@ static uint8_t *slurp(const char *path, size_t *sz_out) {
 static void test_valid_file_mutations(void) {
     printf("  [FUZZ 7/7] Systematic truncation & header bit-flip sweep across all 5 real formats...\n");
 
-    const char *gen = NULL;
-    if (file_exists("tools/gen_test_models.py")) gen = "tools/gen_test_models.py";
-    else if (file_exists("../../tools/gen_test_models.py")) gen = "../../tools/gen_test_models.py";
-    else if (file_exists("../tools/gen_test_models.py")) gen = "../tools/gen_test_models.py";
+    const char *gen = asmie_test_locate_gen_models();
     if (!gen) {
         CHECK_MSG(0, "Could not locate tools/gen_test_models.py for mutation sweep");
         return;
     }
 
-    char tmpl[] = "/tmp/asmie_fuzz_XXXXXX";
-    char *tdir = mkdtemp(tmpl);
+    char tmpl[512];
+    char *tdir = asmie_test_mkdtemp(tmpl, sizeof(tmpl), "asmie_fuzz");
     if (!tdir) return;
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "python3 \"%s\" --out-dir \"%s\" >/dev/null", gen, tdir);
-    if (system(cmd) != 0) {
-        remove_dir_recursive(tdir);
+    if (asmie_test_run_gen_models(gen, tdir, 1) != 0) {
+        asmie_test_rm_rf(tdir);
         CHECK_MSG(0, "gen_test_models.py failed");
         return;
     }
@@ -681,7 +655,7 @@ static void test_valid_file_mutations(void) {
     };
 
     for (size_t ti = 0; ti < sizeof(targets) / sizeof(targets[0]); ti++) {
-        char path[600];
+        char path[1024];
         snprintf(path, sizeof(path), "%s/%s", tdir, targets[ti].fname);
         size_t sz = 0;
         uint8_t *orig = slurp(path, &sz);
@@ -721,7 +695,7 @@ static void test_valid_file_mutations(void) {
         free(orig);
     }
 
-    remove_dir_recursive(tdir);
+    asmie_test_rm_rf(tdir);
 }
 
 int main(void) {

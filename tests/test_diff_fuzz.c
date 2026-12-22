@@ -8,18 +8,14 @@
  * Valgrind Memcheck + ASan + UBSan + LSan + ThreadSanitizer clean.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#include "test_compat.h"
 
-#include <dirent.h>
 #include <float.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "asmie/asmie.h"
 
@@ -69,14 +65,7 @@ static int32_t rng_range_i32(uint64_t *st, int32_t lo, int32_t hi) {
 }
 
 static void *alloc_aligned64(size_t size) {
-    void  *ptr = NULL;
-    size_t sz  = (size == 0U) ? 64U : size;
-    if (posix_memalign(&ptr, 64U, sz) != 0) {
-        fprintf(stderr, "FATAL: posix_memalign(%zu) failed\n", sz);
-        abort();
-    }
-    memset(ptr, 0, sz);
-    return ptr;
+    return asmie_test_aligned_alloc(64U, size);
 }
 
 static double max_rel_err_f32(const float *a, const float *b, size_t n, double l1_scale) {
@@ -95,25 +84,6 @@ static double max_rel_err_f32(const float *a, const float *b, size_t n, double l
     if (0.01 * l1_scale > denom) denom = 0.01 * l1_scale;
     if (denom < 1e-6) return max_abs;
     return max_abs / denom;
-}
-
-static int is_file_present(const char *path) {
-    struct stat st;
-    return (path != NULL && stat(path, &st) == 0);
-}
-
-static void remove_tmp_dir(const char *dir) {
-    DIR *dp = opendir(dir);
-    if (!dp) return;
-    struct dirent *ent;
-    char child[1024];
-    while ((ent = readdir(dp)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
-        unlink(child);
-    }
-    closedir(dp);
-    rmdir(dir);
 }
 
 static uint8_t *read_file_bytes(const char *path, size_t *out_sz) {
@@ -581,7 +551,10 @@ static void diff_fuzz_backend(const asmie_kops_t *k_asm, const asmie_kops_t *k_r
     CHECK_COND(fail_attn  == 0, "[%s] differential attn fuzzer failures=%d",  tag, fail_attn);
     CHECK_COND(fail_quant == 0, "[%s] differential quant fuzzer failures=%d", tag, fail_quant);
 
-    free(slab_a); free(slab_b); free(slab_c); free(slab_d);
+    asmie_test_aligned_free(slab_a);
+    asmie_test_aligned_free(slab_b);
+    asmie_test_aligned_free(slab_c);
+    asmie_test_aligned_free(slab_d);
 }
 
 static void test_diff_kernel_fuzzer(void) {
@@ -741,7 +714,7 @@ static void run_shared_model_torture_one(const asmie_model_t *model, const char 
     asmie_ctx_destroy(ref_ctx);
 
     /* Spawn 6 concurrent worker threads sharing ONE const asmie_model_t */
-    pthread_t           threads[6];
+    asmie_test_thread_t threads[6];
     shared_worker_arg_t args[6];
     for (uint32_t w = 0U; w < 6U; w++) {
         memset(&args[w], 0, sizeof(args[w]));
@@ -752,19 +725,19 @@ static void run_shared_model_torture_one(const asmie_model_t *model, const char 
         args[w].ref_logits = ref_logits;
         args[w].gen_len    = gen_len;
         args[w].worker_id  = w;
-        int rc = pthread_create(&threads[w], NULL, shared_model_worker, &args[w]);
-        CHECK_COND(rc == 0, "[%s] pthread_create worker %u failed (%d)", label, w, rc);
+        int rc = asmie_test_thread_create(&threads[w], shared_model_worker, &args[w]);
+        CHECK_COND(rc == 0, "[%s] thread_create worker %u failed (%d)", label, w, rc);
     }
 
     int total_errs = 0;
     for (uint32_t w = 0U; w < 6U; w++) {
-        pthread_join(threads[w], NULL);
+        asmie_test_thread_join(threads[w]);
         total_errs += args[w].errors;
     }
     CHECK_COND(total_errs == 0,
                "[%s] concurrent 6-thread shared-model torture had %d errors", label, total_errs);
 
-    free(ref_logits);
+    asmie_test_aligned_free(ref_logits);
 }
 
 /* ============================================================================
@@ -792,7 +765,7 @@ static void *exp_alloc(exp_synth_t *es, size_t sz) {
 }
 
 static void exp_free(exp_synth_t *es) {
-    for (size_t i = 0U; i < es->n_ptrs; i++) free(es->ptrs[i]);
+    for (size_t i = 0U; i < es->n_ptrs; i++) asmie_test_aligned_free(es->ptrs[i]);
     free(es->ptrs);
     memset(es, 0, sizeof(*es));
 }
@@ -855,13 +828,13 @@ static asmie_tensor_t exp_make_2d(exp_synth_t *es, const asmie_kops_t *kops,
         for (size_t rg = 0U; rg < n_rg; rg++) {
             kops->pack_tile_tq1_58(tiles + rg * nb, rows + rg * 16U * nb, K);
         }
-        free(rows);
+        asmie_test_aligned_free(rows);
         t.flags = ASMIE_TENSOR_FLAG_LUT_TILED;
         t.nb[0] = sizeof(asmie_tile_tq1_58_t); t.nb[1] = nb * sizeof(asmie_tile_tq1_58_t);
         t.data = tiles; t.io_bytes = bytes;
     }
 
-    free(tmp);
+    asmie_test_aligned_free(tmp);
     return t;
 }
 
@@ -950,7 +923,7 @@ static void test_export_roundtrip_all_dtypes(const char *tdir) {
             es.model.tokenizer.token_lens        = lens;
         }
 
-        char exp_path[512];
+        char exp_path[1024];
         snprintf(exp_path, sizeof(exp_path), "%s/rt_%zu.asmie", tdir, di);
         uint32_t eflags = ASMIE_FILE_FLAG_XIP_READY | ASMIE_FILE_FLAG_HAS_CRC32 |
                           (dt == ASMIE_DTYPE_TQ1_58_TILE ? ASMIE_FILE_FLAG_LUT_PACKED : 0U) |
@@ -1018,24 +991,19 @@ static void test_export_roundtrip_all_dtypes(const char *tdir) {
 }
 
 static void test_1000_mutation_and_concurrent(void) {
-    const char *gen = NULL;
-    if (is_file_present("tools/gen_test_models.py")) gen = "tools/gen_test_models.py";
-    else if (is_file_present("../../tools/gen_test_models.py")) gen = "../../tools/gen_test_models.py";
-    else if (is_file_present("../tools/gen_test_models.py")) gen = "../tools/gen_test_models.py";
+    const char *gen = asmie_test_locate_gen_models();
     if (!gen) {
         CHECK_MSG(0, "Could not locate tools/gen_test_models.py");
         return;
     }
 
-    char tmpl[] = "/tmp/asmie_dfuzz_XXXXXX";
-    char *tdir  = mkdtemp(tmpl);
-    CHECK_MSG(tdir != NULL, "mkdtemp failed");
+    char tmpl[512];
+    char *tdir  = asmie_test_mkdtemp(tmpl, sizeof(tmpl), "asmie_dfuzz");
+    CHECK_MSG(tdir != NULL, "asmie_test_mkdtemp failed");
     if (!tdir) return;
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "python3 \"%s\" --out-dir \"%s\" >/dev/null", gen, tdir);
-    if (system(cmd) != 0) {
-        remove_tmp_dir(tdir);
+    if (asmie_test_run_gen_models(gen, tdir, 1) != 0) {
+        asmie_test_rm_rf(tdir);
         CHECK_MSG(0, "gen_test_models.py failed");
         return;
     }
@@ -1043,7 +1011,7 @@ static void test_1000_mutation_and_concurrent(void) {
     /* PART B: Concurrent 6-Thread Shared-Model Torture (mmap .asmie, mmap .gguf, & streamed .asmie!) */
     printf("  [PART B] Concurrent 6-Thread Shared-Model Torture (mmap .asmie, mmap .gguf, streamed .asmie)...\n");
     {
-        char p_asmie[512], p_gguf[512];
+        char p_asmie[1024], p_gguf[1024];
         snprintf(p_asmie, sizeof(p_asmie), "%s/tiny_llama_f32.asmie", tdir);
         snprintf(p_gguf,  sizeof(p_gguf),  "%s/tiny_llama.gguf",      tdir);
 
@@ -1090,7 +1058,7 @@ static void test_1000_mutation_and_concurrent(void) {
         };
 
         for (size_t si = 0U; si < 6U; si++) {
-            char path[512];
+            char path[1024];
             snprintf(path, sizeof(path), "%s/%s", tdir, seeds[si].fname);
             seeds[si].data = read_file_bytes(path, &seeds[si].size);
             CHECK_COND(seeds[si].data != NULL && seeds[si].size > 64U,
@@ -1173,7 +1141,7 @@ static void test_1000_mutation_and_concurrent(void) {
         for (size_t si = 0U; si < 6U; si++) free(seeds[si].data);
     }
 
-    remove_tmp_dir(tdir);
+    asmie_test_rm_rf(tdir);
 }
 
 int main(void) {

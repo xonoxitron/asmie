@@ -20,16 +20,13 @@
  *     `asmie_ctx_init_static`) bit-consistent with host file load!
  */
 
-#define _POSIX_C_SOURCE 200809L
+#include "test_compat.h"
 
-#include <dirent.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "asmie/asmie.h"
 
@@ -60,12 +57,7 @@ static int g_fail = 0;
     } while (0)
 
 static void *alloc_aligned(size_t align, size_t size) {
-    void *p = NULL;
-    size_t sz = (size == 0U) ? align : size;
-    if (align < sizeof(void *)) align = sizeof(void *);
-    if (posix_memalign(&p, align, sz) != 0) abort();
-    memset(p, 0, sz);
-    return p;
+    return asmie_test_aligned_alloc(align, size);
 }
 
 static int str_ends_with(const char *s, const char *suf) {
@@ -74,27 +66,11 @@ static int str_ends_with(const char *s, const char *suf) {
 }
 
 static int file_exists(const char *path) {
-    struct stat st;
-    return (path != NULL && path[0] != '\0' && stat(path, &st) == 0);
+    return asmie_test_file_exists(path);
 }
 
 static void remove_dir_recursive(const char *dir) {
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *ent;
-    char child[1024];
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
-        struct stat st;
-        if (stat(child, &st) == 0 && S_ISDIR(st.st_mode)) {
-            remove_dir_recursive(child);
-        } else {
-            unlink(child);
-        }
-    }
-    closedir(d);
-    rmdir(dir);
+    asmie_test_rm_rf(dir);
 }
 
 static uint8_t *read_whole_file(const char *path, size_t *len_out) {
@@ -106,7 +82,7 @@ static uint8_t *read_whole_file(const char *path, size_t *len_out) {
     rewind(f);
     uint8_t *buf = (uint8_t *)alloc_aligned(64, (size_t)sz);
     if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
-        free(buf);
+        asmie_test_aligned_free(buf);
         fclose(f);
         return NULL;
     }
@@ -212,53 +188,48 @@ typedef struct model_paths_s {
     char tokenizer_bin[512];
 } model_paths_t;
 
-static void discover_models(const char *dir, model_paths_t *mp) {
-    memset(mp, 0, sizeof(*mp));
-    DIR *d = opendir(dir);
-    if (!d) return;
-    struct dirent *ent;
-    while ((ent = readdir(d)) != NULL) {
-        const char *name = ent->d_name;
-        if (name[0] == '.') continue;
-        char full[512];
-        snprintf(full, sizeof(full), "%s/%s", dir, name);
+static void discover_model_cb(const char *name, const char *full, void *user) {
+    model_paths_t *mp = (model_paths_t *)user;
 
-        if (str_ends_with(name, ".asmie")) {
-            if (strstr(name, "f32") != NULL || strstr(name, "fp32") != NULL) {
-                snprintf(mp->asmie_f32, sizeof(mp->asmie_f32), "%s", full);
-            } else if (strstr(name, "q8_0") != NULL || strstr(name, "q8") != NULL) {
-                snprintf(mp->asmie_q8, sizeof(mp->asmie_q8), "%s", full);
-            } else if (strstr(name, "q4_0") != NULL || strstr(name, "q4") != NULL) {
-                snprintf(mp->asmie_q4, sizeof(mp->asmie_q4), "%s", full);
-            } else if (strstr(name, "mcu") != NULL) {
-                snprintf(mp->asmie_mcu, sizeof(mp->asmie_mcu), "%s", full);
-            } else if (strstr(name, "tq1_58") != NULL || strstr(name, "tq") != NULL ||
-                       strstr(name, "bitnet") != NULL) {
-                snprintf(mp->asmie_tq, sizeof(mp->asmie_tq), "%s", full);
-            } else if (mp->asmie_f32[0] == '\0') {
-                snprintf(mp->asmie_f32, sizeof(mp->asmie_f32), "%s", full);
-            }
-        } else if (str_ends_with(name, ".gguf")) {
-            if (mp->gguf[0] == '\0' || strstr(name, "f32") != NULL) {
-                snprintf(mp->gguf, sizeof(mp->gguf), "%s", full);
-            }
-        } else if (str_ends_with(name, ".safetensors")) {
-            snprintf(mp->safetensors, sizeof(mp->safetensors), "%s", full);
-        } else if (strcmp(name, "config.json") == 0 || str_ends_with(name, "config.json")) {
-            snprintf(mp->config_json, sizeof(mp->config_json), "%s", full);
-        } else if (str_ends_with(name, ".onnx")) {
-            snprintf(mp->onnx, sizeof(mp->onnx), "%s", full);
-        } else if (strcmp(name, "tokenizer.bin") == 0) {
-            snprintf(mp->tokenizer_bin, sizeof(mp->tokenizer_bin), "%s", full);
-        } else if (str_ends_with(name, ".bin")) {
-            if (strstr(name, "q80") != NULL || strstr(name, "q8_0") != NULL) {
-                snprintf(mp->llama2c_q80, sizeof(mp->llama2c_q80), "%s", full);
-            } else {
-                snprintf(mp->llama2c, sizeof(mp->llama2c), "%s", full);
-            }
+    if (str_ends_with(name, ".asmie")) {
+        if (strstr(name, "f32") != NULL || strstr(name, "fp32") != NULL) {
+            snprintf(mp->asmie_f32, sizeof(mp->asmie_f32), "%s", full);
+        } else if (strstr(name, "q8_0") != NULL || strstr(name, "q8") != NULL) {
+            snprintf(mp->asmie_q8, sizeof(mp->asmie_q8), "%s", full);
+        } else if (strstr(name, "q4_0") != NULL || strstr(name, "q4") != NULL) {
+            snprintf(mp->asmie_q4, sizeof(mp->asmie_q4), "%s", full);
+        } else if (strstr(name, "mcu") != NULL) {
+            snprintf(mp->asmie_mcu, sizeof(mp->asmie_mcu), "%s", full);
+        } else if (strstr(name, "tq1_58") != NULL || strstr(name, "tq") != NULL ||
+                   strstr(name, "bitnet") != NULL) {
+            snprintf(mp->asmie_tq, sizeof(mp->asmie_tq), "%s", full);
+        } else if (mp->asmie_f32[0] == '\0') {
+            snprintf(mp->asmie_f32, sizeof(mp->asmie_f32), "%s", full);
+        }
+    } else if (str_ends_with(name, ".gguf")) {
+        if (mp->gguf[0] == '\0' || strstr(name, "f32") != NULL) {
+            snprintf(mp->gguf, sizeof(mp->gguf), "%s", full);
+        }
+    } else if (str_ends_with(name, ".safetensors")) {
+        snprintf(mp->safetensors, sizeof(mp->safetensors), "%s", full);
+    } else if (strcmp(name, "config.json") == 0 || str_ends_with(name, "config.json")) {
+        snprintf(mp->config_json, sizeof(mp->config_json), "%s", full);
+    } else if (str_ends_with(name, ".onnx")) {
+        snprintf(mp->onnx, sizeof(mp->onnx), "%s", full);
+    } else if (strcmp(name, "tokenizer.bin") == 0) {
+        snprintf(mp->tokenizer_bin, sizeof(mp->tokenizer_bin), "%s", full);
+    } else if (str_ends_with(name, ".bin")) {
+        if (strstr(name, "q80") != NULL || strstr(name, "q8_0") != NULL) {
+            snprintf(mp->llama2c_q80, sizeof(mp->llama2c_q80), "%s", full);
+        } else {
+            snprintf(mp->llama2c, sizeof(mp->llama2c), "%s", full);
         }
     }
-    closedir(d);
+}
+
+static void discover_models(const char *dir, model_paths_t *mp) {
+    memset(mp, 0, sizeof(*mp));
+    asmie_test_iter_dir(dir, discover_model_cb, mp);
 }
 
 static void check_probe_format(const char *path, asmie_format_t expected, const char *label) {
@@ -277,30 +248,21 @@ static void check_probe_format(const char *path, asmie_format_t expected, const 
 int main(void) {
     printf("=== ASMIE Universal 5-Format Verification Suite ===\n");
 
-    char tmp_tmpl[] = "/tmp/asmie_fmt_test_XXXXXX";
-    char *tmp_dir = mkdtemp(tmp_tmpl);
-    CHECK_MSG(tmp_dir != NULL, "mkdtemp failed");
+    char tmp_dir_buf[512];
+    char *tmp_dir = asmie_test_mkdtemp(tmp_dir_buf, sizeof(tmp_dir_buf), "asmie_fmt_test");
+    CHECK_MSG(tmp_dir != NULL, "asmie_test_mkdtemp failed");
     if (!tmp_dir) return 1;
 
     /* Locate tools/gen_test_models.py (works from repo root or build/cmake) */
-    const char *gen_script = NULL;
-    if (file_exists("tools/gen_test_models.py")) {
-        gen_script = "tools/gen_test_models.py";
-    } else if (file_exists("../../tools/gen_test_models.py")) {
-        gen_script = "../../tools/gen_test_models.py";
-    } else if (file_exists("../tools/gen_test_models.py")) {
-        gen_script = "../tools/gen_test_models.py";
-    }
+    const char *gen_script = asmie_test_locate_gen_models();
     CHECK_MSG(gen_script != NULL, "Could not locate tools/gen_test_models.py");
     if (!gen_script) {
         remove_dir_recursive(tmp_dir);
         return 1;
     }
 
-    char cmd[1024];
-    snprintf(cmd, sizeof(cmd), "python3 \"%s\" --out-dir \"%s\"", gen_script, tmp_dir);
-    printf("  [GEN] Running: %s\n", cmd);
-    int rc = system(cmd);
+    printf("  [GEN] Running %s --out-dir %s\n", gen_script, tmp_dir);
+    int rc = asmie_test_run_gen_models(gen_script, tmp_dir, 0);
     CHECK_COND(rc == 0, "gen_test_models.py exited with code %d", rc);
     if (rc != 0) {
         remove_dir_recursive(tmp_dir);
@@ -391,13 +353,13 @@ int main(void) {
                            f32_formats[i].name, (double)diff);
                 CHECK_COND(tok_eq, "[%s] greedy tokens diverged from asmie_f32",
                            f32_formats[i].name);
-                free(logits);
+                asmie_test_aligned_free(logits);
             }
         }
 
         /* 3. Native .asmie export -> reload -> CRC32 verify -> corrupt detection (from GGUF) */
         if (i == 1U && ref_logits != NULL) {
-            char exp_path[600];
+            char exp_path[1024];
             snprintf(exp_path, sizeof(exp_path), "%s/exported_from_gguf.asmie", tmp_dir);
             asmie_status_t est = asmie_native_export_file(
                 &model, exp_path, 64U,
@@ -419,7 +381,7 @@ int main(void) {
                         float ediff = max_abs_diff(elog, ref_logits, ref_vocab);
                         CHECK_COND(ediff < 1e-5f && memcmp(etoks, ref_toks, sizeof(ref_toks)) == 0,
                                    "Exported .asmie round-trip drift=%.3e", (double)ediff);
-                        free(elog);
+                        asmie_test_aligned_free(elog);
                     }
                     asmie_model_free(&exp_m);
                 }
@@ -442,7 +404,7 @@ int main(void) {
                     if (bst == ASMIE_OK) asmie_model_free(&bad_m);
                     asmie_io_close(&bad_io);
                 }
-                free(ebuf);
+                asmie_test_aligned_free(ebuf);
             }
         }
 
@@ -487,7 +449,7 @@ int main(void) {
                     printf("  [QUANT] %-12s loaded & executed OK (vocab=%u, greedy=[%d,%d,%d,%d])\n",
                            q_models[i].name, qV, qtoks[0], qtoks[1], qtoks[2], qtoks[3]);
                 }
-                free(ql);
+                asmie_test_aligned_free(ql);
             }
             asmie_model_free(&qm);
         }
@@ -547,15 +509,15 @@ int main(void) {
                     CHECK_COND(xdiff < 1e-6f, "XIP logits diverged from file load: %.3e", (double)xdiff);
                     asmie_ctx_deinit(&xctx);
                 }
-                free(static_ram);
+                asmie_test_aligned_free(static_ram);
                 asmie_model_free(&xm);
             }
             asmie_io_close(&xip_io);
-            free(blob);
+            asmie_test_aligned_free(blob);
         }
     }
 
-    free(ref_logits);
+    asmie_test_aligned_free(ref_logits);
     remove_dir_recursive(tmp_dir);
 
     printf("=== test_formats: %d checks run, %d failed ===\n", g_run, g_fail);

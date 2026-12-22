@@ -26,7 +26,7 @@
  * ============================================================================ */
 
 static int32_t tok_find_piece(const asmie_tokenizer_t *tok,
-                              const char *piece,
+                              const void *piece,
                               size_t len) {
     if (!tok || !tok->string_blob || !tok->token_offsets || !tok->token_lens) {
         return -1;
@@ -661,8 +661,8 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
     }
 
     /* SentencePiece (`ASMIE_TOK_SPM`) & Byte-Level BPE (`ASMIE_TOK_BPE`) */
-    const char spm_space[3] = { (char)0xE2, (char)0x96, (char)0x81 };
-    const char gpt2_space[2] = { (char)0xC4, (char)0xA0 }; /* U+0120 'Ġ' */
+    const uint8_t spm_space[3]  = { 0xE2U, 0x96U, 0x81U }; /* U+2581 */
+    const uint8_t gpt2_space[2] = { 0xC4U, 0xA0U };        /* U+0120 */
 
     int has_spm_space  = (tok->type == ASMIE_TOK_SPM) &&
                          (tok_find_piece(tok, spm_space, 3U) >= 0) &&
@@ -840,7 +840,7 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
         }
     } else if (tok->type == ASMIE_TOK_BPE) {
         /* Convert GPT-2 unicode byte-level glyphs back to raw bytes if present */
-        const char gpt2_space[2] = { (char)0xC4, (char)0xA0 };
+        const uint8_t gpt2_space[2] = { 0xC4U, 0xA0U }; /* U+0120 */
         int is_gpt2_encoded = (tok_find_piece(tok, gpt2_space, 2U) >= 0) &&
                               (tok_find_piece(tok, " ", 1U) < 0);
         if (is_gpt2_encoded) {
