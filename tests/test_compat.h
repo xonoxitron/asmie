@@ -32,6 +32,8 @@
 #    define _POSIX_C_SOURCE 200809L
 #  endif
 #  include <dirent.h>
+#  include <errno.h>
+#  include <fcntl.h>
 #  include <pthread.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
@@ -197,11 +199,21 @@ static inline char *asmie_test_mkdtemp(char *out_dir, size_t out_cap, const char
     }
     return NULL;
 #else
-    int w = snprintf(out_dir, out_cap, "/tmp/%s_XXXXXX", prefix);
-    if (w < 0 || (size_t)w >= out_cap) {
-        return NULL;
+    unsigned long pid = (unsigned long)getpid();
+    for (unsigned int attempt = 0U; attempt < 4096U; attempt++) {
+        int w = snprintf(out_dir, out_cap, "/tmp/%s_%lu_%u",
+                         prefix, pid, attempt);
+        if (w < 0 || (size_t)w >= out_cap) {
+            return NULL;
+        }
+        if (mkdir(out_dir, (mode_t)0700) == 0) {
+            return out_dir;
+        }
+        if (errno != EEXIST) {
+            return NULL;
+        }
     }
-    return mkdtemp(out_dir);
+    return NULL;
 #endif
 }
 
@@ -232,16 +244,23 @@ static inline int asmie_test_mktemp_file(char *out_path, size_t out_cap, const c
     }
     return 0;
 #else
-    int w = snprintf(out_path, out_cap, "/tmp/%s_XXXXXX", prefix);
-    if (w < 0 || (size_t)w >= out_cap) {
-        return 0;
+    unsigned long pid = (unsigned long)getpid();
+    for (unsigned int attempt = 0U; attempt < 4096U; attempt++) {
+        int w = snprintf(out_path, out_cap, "/tmp/%s_%lu_%u.tmp",
+                         prefix, pid, attempt);
+        if (w < 0 || (size_t)w >= out_cap) {
+            return 0;
+        }
+        int fd = open(out_path, O_CREAT | O_EXCL | O_RDWR, 0600);
+        if (fd >= 0) {
+            (void)close(fd);
+            return 1;
+        }
+        if (errno != EEXIST) {
+            return 0;
+        }
     }
-    int fd = mkstemp(out_path);
-    if (fd < 0) {
-        return 0;
-    }
-    (void)close(fd);
-    return 1;
+    return 0;
 #endif
 }
 
@@ -282,7 +301,7 @@ static inline void asmie_test_rm_rf(const char *dir) {
         return;
     }
     struct dirent *ent;
-    char           child[1024];
+    char           child[2048];
     while ((ent = readdir(dp)) != NULL) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
             continue;
