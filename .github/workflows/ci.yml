@@ -1,0 +1,202 @@
+name: ASMIE Multi-OS & Multi-Arch CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # 1. Linux x86_64: Native AVX2/SSE2 + Shared Lib + Demo + Bindings + Portable Freestanding + ASan/UBSan
+  linux-x86_64:
+    name: Linux x86_64 (Native, Portable, ASan/UBSan, CMake, Bindings)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install cross-toolchains & Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc g++ make cmake ninja-build \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-none-eabi binutils-arm-none-eabi \
+            python3
+
+      - name: Strict 5-target header ABI check
+        run: make check-headers
+
+      - name: Build native library, shared library, CLI & run full test suite
+        run: |
+          make PROFILE=native all shared
+          make PROFILE=native test
+
+      - name: Run 1-command zero-stress demo
+        run: make demo
+
+      - name: Build pure freestanding ISO C99 portable profile (zero libc, zero asm)
+        run: make PROFILE=portable lib
+
+      - name: Build & run full test suite under ASan + UBSan
+        run: make PROFILE=sanitize test
+
+      - name: Verify CMake + Ninja build (static + shared + CTest)
+        run: |
+          cmake -B build/cmake-ci -G Ninja -DASMIE_BUILD_SHARED=ON
+          cmake --build build/cmake-ci
+          ctest --test-dir build/cmake-ci --output-on-failure
+
+      - name: Verify C++17 & Python zero-dependency bindings + install scripts
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/install.sh
+          python3 -m py_compile bindings/python/asmie.py
+          g++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -Ibindings/cpp \
+            -x c++ -c -o /dev/null - << 'EOF'
+          #include "asmie.hpp"
+          int check_cpp_binding() { return static_cast<int>(asmie::detect_isa() & ASMIE_ISA_PORTABLE); }
+          EOF
+          ASMIE_LIB_PATH="$(pwd)/build/native/libasmie.so" python3 -c "
+          import sys; sys.path.insert(0, 'bindings/python')
+          import asmie
+          info = asmie.cpu_info()
+          print('Python ctypes loaded libasmie.so OK ->', info)
+          assert info.num_cores >= 1
+          assert (info.isa_flags & asmie.ISA_PORTABLE) != 0
+          "
+
+      - name: Verify make install & uninstall into isolated prefix
+        run: |
+          PREFIX=/tmp/asmie-ci-install make install
+          test -x /tmp/asmie-ci-install/bin/asmie-cli
+          test -f /tmp/asmie-ci-install/lib/libasmie.a
+          test -f /tmp/asmie-ci-install/lib/libasmie.so
+          test -f /tmp/asmie-ci-install/lib/pkgconfig/asmie.pc
+          test -f /tmp/asmie-ci-install/include/asmie/asmie.h
+          PREFIX=/tmp/asmie-ci-install make uninstall
+          rm -rf /tmp/asmie-ci-install
+
+      - name: Validate SVG brand assets XML
+        run: |
+          python3 -c "
+          import xml.etree.ElementTree as ET
+          for f in ['assets/asmie-logo.svg', 'assets/asmie-banner-dark.svg', 'assets/asmie-banner-light.svg']:
+              ET.parse(f)
+              print('Valid SVG XML:', f)
+          "
+
+  # 2. AArch64 Cross-Compile (NEON + DotProd + I8MM + FP16 + SVE2)
+  linux-aarch64-cross:
+    name: Linux AArch64 Cross-Compile
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install AArch64 cross-toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu make
+
+      - name: Cross-compile libasmie.a, libasmie.so & asmie-cli for AArch64
+        run: |
+          make PROFILE=aarch64 all shared
+          aarch64-linux-gnu-readelf -h build/aarch64/asmie-cli | grep -i "AArch64"
+
+  # 3. Bare-Metal ARM Cortex-M4 & Cortex-M0+ Firmware & Strict Flash/SRAM Size Gate
+  baremetal-mcu:
+    name: Bare-Metal ARM Cortex-M4 & M0+ (Flash <24KB & SRAM <32KB Gate)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ARM bare-metal toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc gcc-arm-none-eabi binutils-arm-none-eabi make
+
+      - name: Build Cortex-M4, Cortex-M0+ bare-metal ELFs & host simulation
+        run: |
+          make mcu
+          make -C mcu verify-isa
+          make -C mcu run-sim
+
+      - name: Enforce strict bare-metal Flash (<24 KB .text) & SRAM (<32 KB) size gate
+        run: |
+          for elf in build/mcu/asmie_cm4.elf build/mcu/asmie_cm0plus.elf; do
+            TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
+            DATA_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data" {print $2}')
+            BSS_B=$(arm-none-eabi-size -A "$elf"  | awk '$1==".bss"  {print $2}')
+            SRAM_B=$((DATA_B + BSS_B))
+            echo "Checking $elf: .text=${TEXT_B} B (limit 24576 B), SRAM=${SRAM_B} B (limit 32768 B)"
+            test "$TEXT_B" -lt 24576
+            test "$SRAM_B" -lt 32768
+          done
+
+  # 4. macOS Apple Silicon (ARM64 NEON/DotProd/FP16 Mach-O)
+  macos-arm64:
+    name: macOS Apple Silicon (arm64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native Mach-O static, shared (.dylib), CLI & run tests
+        run: |
+          make PROFILE=native all shared
+          make PROFILE=native test
+          make demo
+
+      - name: Verify CMake + C++17 + Python ctypes on macOS arm64
+        run: |
+          cmake -B build/cmake-macos -DASMIE_BUILD_SHARED=ON
+          cmake --build build/cmake-macos
+          ctest --test-dir build/cmake-macos --output-on-failure
+          clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -Ibindings/cpp \
+            -x c++ -c -o /dev/null - <<< '#include "asmie.hpp"'
+          ASMIE_LIB_PATH="$(pwd)/build/native/libasmie.dylib" python3 -c "
+          import sys; sys.path.insert(0, 'bindings/python')
+          import asmie
+          print('macOS arm64 ctypes OK ->', asmie.cpu_info())
+          "
+
+  # 5. Windows x86_64 (MinGW-w64 PE-COFF + Win64 ABI Assembly & MSVC Portable CMake)
+  windows-x64:
+    name: Windows x86_64 (MinGW Win64 ASM + MSVC Portable)
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: mingw-win64-asm
+            toolchain: mingw
+          - name: msvc-portable
+            toolchain: msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build & test with MinGW-w64 (Win64 x86_64 Assembly + DLL)
+        if: matrix.toolchain == 'mingw'
+        shell: pwsh
+        run: |
+          cmake -B build/win-mingw -G "MinGW Makefiles" `
+            -DCMAKE_C_COMPILER=gcc `
+            -DASMIE_USE_ASM=ON `
+            -DASMIE_BUILD_SHARED=ON
+          cmake --build build/win-mingw --parallel
+          ctest --test-dir build/win-mingw --output-on-failure
+
+      - name: Build & test with MSVC (Portable C99 + C++17 header check)
+        if: matrix.toolchain == 'msvc'
+        shell: pwsh
+        run: |
+          cmake -B build/win-msvc `
+            -DASMIE_USE_ASM=OFF `
+            -DASMIE_BUILD_SHARED=ON
+          cmake --build build/win-msvc --config Release --parallel
+          ctest --test-dir build/win-msvc -C Release --output-on-failure

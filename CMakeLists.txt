@@ -6,6 +6,8 @@ project(asmie
     LANGUAGES C ASM
 )
 
+include(GNUInstallDirs)
+
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
@@ -17,10 +19,15 @@ set(CMAKE_C_EXTENSIONS OFF)
 option(ASMIE_USE_ASM        "Enable hand-written assembly microkernels" ON)
 option(ASMIE_FREESTANDING   "Build in freestanding mode (no libc dependencies)" OFF)
 option(ASMIE_MCU            "Build for bare-metal microcontroller SRAM/Flash profile" OFF)
+option(ASMIE_BUILD_SHARED   "Build shared library (libasmie.so/.dylib/.dll)" ON)
 option(ASMIE_BUILD_CLI      "Build asmie-cli executable" ON)
 option(ASMIE_BUILD_TESTS    "Build unit & numerical verification tests" ON)
 option(ASMIE_BUILD_BENCHES  "Build microkernel & throughput benchmarks" ON)
 option(ASMIE_SANITIZE       "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
+
+if(ASMIE_MCU OR ASMIE_FREESTANDING)
+    set(ASMIE_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+endif()
 
 if(ASMIE_MCU)
     set(ASMIE_FREESTANDING ON CACHE BOOL "" FORCE)
@@ -51,16 +58,16 @@ else()
     set(ASMIE_ARCH_DIR "portable")
 endif()
 
-message(STATUS "ASMIE v${PROJECT_VERSION} | arch=${ASMIE_ARCH_DIR} | asm=${ASMIE_USE_ASM} | freestanding=${ASMIE_FREESTANDING} | mcu=${ASMIE_MCU}")
+message(STATUS "ASMIE v${PROJECT_VERSION} | arch=${ASMIE_ARCH_DIR} | asm=${ASMIE_USE_ASM} | shared=${ASMIE_BUILD_SHARED} | freestanding=${ASMIE_FREESTANDING} | mcu=${ASMIE_MCU}")
 
 # ============================================================================
-# Public Headers Interface Target (Always Available, Even Before Phase 2 Sources)
+# Public Headers Interface Target (Always Available)
 # ============================================================================
 
 add_library(asmie_headers INTERFACE)
 target_include_directories(asmie_headers INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 target_compile_definitions(asmie_headers INTERFACE
@@ -70,7 +77,47 @@ target_compile_definitions(asmie_headers INTERFACE
 )
 
 # ============================================================================
-# Core Static Library (`asmie`)
+# Helper Function: Apply Uniform Flags & Dependencies to Static/Shared Targets
+# ============================================================================
+
+function(asmie_configure_lib_target target_name)
+    target_link_libraries(${target_name} PUBLIC asmie_headers)
+    target_include_directories(${target_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common")
+
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -pedantic>
+        )
+        if(ASMIE_FREESTANDING)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:C>:-ffreestanding -fno-builtin>
+            )
+        endif()
+        if(ASMIE_MCU)
+            target_compile_options(${target_name} PRIVATE -Os -ffunction-sections -fdata-sections)
+        elseif(ASMIE_SANITIZE)
+            target_compile_options(${target_name} PRIVATE -O1 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${target_name} PUBLIC -fsanitize=address,undefined)
+        else()
+            target_compile_options(${target_name} PRIVATE -O3)
+        endif()
+    elseif(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4)
+    endif()
+
+    if(NOT ASMIE_FREESTANDING)
+        find_package(Threads QUIET)
+        if(Threads_FOUND)
+            target_link_libraries(${target_name} PUBLIC Threads::Threads)
+        endif()
+        if(UNIX AND NOT APPLE)
+            target_link_libraries(${target_name} PUBLIC m)
+        endif()
+    endif()
+endfunction()
+
+# ============================================================================
+# Core Static (`asmie`) & Optional Shared (`asmie_shared`) Libraries
 # ============================================================================
 
 file(GLOB ASMIE_CORE_SRCS CONFIGURE_DEPENDS
@@ -90,46 +137,33 @@ if(NOT ASMIE_ARCH_DIR STREQUAL "portable")
 endif()
 
 set(ASMIE_LIB_SRCS ${ASMIE_CORE_SRCS} ${ASMIE_ARCH_SRCS})
+set(ASMIE_INSTALL_TARGETS "")
 
 if(ASMIE_LIB_SRCS)
     add_library(asmie STATIC ${ASMIE_LIB_SRCS})
-    target_link_libraries(asmie PUBLIC asmie_headers)
-    target_include_directories(asmie PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/common")
+    asmie_configure_lib_target(asmie)
+    list(APPEND ASMIE_INSTALL_TARGETS asmie)
 
-    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(asmie PRIVATE
-            $<$<COMPILE_LANGUAGE:C>:-Wall -Wextra -Werror -pedantic>
+    if(ASMIE_BUILD_SHARED)
+        add_library(asmie_shared SHARED ${ASMIE_LIB_SRCS})
+        asmie_configure_lib_target(asmie_shared)
+        target_compile_definitions(asmie_shared PRIVATE ASMIE_SHARED_BUILD=1)
+        set_target_properties(asmie_shared PROPERTIES
+            OUTPUT_NAME asmie
+            VERSION ${PROJECT_VERSION}
+            SOVERSION 0
+            POSITION_INDEPENDENT_CODE ON
+            WINDOWS_EXPORT_ALL_SYMBOLS ON
         )
-        if(ASMIE_FREESTANDING)
-            target_compile_options(asmie PRIVATE
-                $<$<COMPILE_LANGUAGE:C>:-ffreestanding -fno-builtin>
-            )
-        endif()
-        if(ASMIE_MCU)
-            target_compile_options(asmie PRIVATE -Os -ffunction-sections -fdata-sections)
-        elseif(ASMIE_SANITIZE)
-            target_compile_options(asmie PRIVATE -O1 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer)
-            target_link_options(asmie PUBLIC -fsanitize=address,undefined)
-        else()
-            target_compile_options(asmie PRIVATE -O3)
-        endif()
+        list(APPEND ASMIE_INSTALL_TARGETS asmie_shared)
     endif()
 
-    if(NOT ASMIE_FREESTANDING)
-        find_package(Threads QUIET)
-        if(Threads_FOUND)
-            target_link_libraries(asmie PUBLIC Threads::Threads)
-        endif()
-        if(UNIX AND NOT APPLE)
-            target_link_libraries(asmie PUBLIC m)
-        endif()
-    endif()
-
-    # CLI Executable
+    # CLI Executable (links static libasmie for zero runtime path issues)
     file(GLOB ASMIE_CLI_SRCS CONFIGURE_DEPENDS "src/cli/*.c")
     if(ASMIE_BUILD_CLI AND ASMIE_CLI_SRCS)
         add_executable(asmie-cli ${ASMIE_CLI_SRCS})
         target_link_libraries(asmie-cli PRIVATE asmie)
+        list(APPEND ASMIE_INSTALL_TARGETS asmie-cli)
     endif()
 
     # Unit & Numerical Verification Tests
@@ -156,3 +190,40 @@ if(ASMIE_LIB_SRCS)
 else()
     message(STATUS "ASMIE: headers-only tree detected; `asmie_headers` INTERFACE target configured.")
 endif()
+
+# ============================================================================
+# pkg-config Generation & Install Rules
+# ============================================================================
+
+set(ASMIE_PREFIX "${CMAKE_INSTALL_PREFIX}")
+set(ASMIE_VERSION "${PROJECT_VERSION}")
+if(ASMIE_FREESTANDING OR WIN32)
+    set(ASMIE_LIBS_PRIVATE "")
+elseif(APPLE)
+    set(ASMIE_LIBS_PRIVATE "-lpthread")
+else()
+    set(ASMIE_LIBS_PRIVATE "-lm -lpthread")
+endif()
+
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/pkg/asmie.pc.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/asmie.pc"
+    @ONLY
+)
+
+if(ASMIE_INSTALL_TARGETS)
+    install(TARGETS ${ASMIE_INSTALL_TARGETS}
+        ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+        RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+    )
+endif()
+
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/asmie"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+    FILES_MATCHING PATTERN "*.h"
+)
+
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/asmie.pc"
+    DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
+)

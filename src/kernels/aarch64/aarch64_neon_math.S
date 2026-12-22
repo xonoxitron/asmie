@@ -1,0 +1,1110 @@
+/* ============================================================================
+ * ASMIE - Assembly Inference Engine
+ * File: src/kernels/aarch64/aarch64_neon_math.S
+ *
+ * Hand-tuned AArch64 NEON math, normalization, quantization, RoPE, Softmax,
+ * SwiGLU, SiLU, and elementwise kernels (ARMv8.0 baseline NEON).
+ *
+ * ABI: Strict AAPCS64 (ELF + Mach-O portable, ZERO x18 usage).
+ *      Uses caller-saved v0..v7, v16..v31 so zero callee-saved FP spills.
+ * ============================================================================ */
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+
+#include "../common/asm_macros.inc"
+
+ASMIE_FILE_HEADER
+
+/* ============================================================================
+ * Shared Read-Only Constants (Cody-Waite Degree-6 Minimax expf, <= 2 ULP)
+ * ============================================================================ */
+ASMIE_SECTION_RODATA
+ASMIE_ALIGN_16
+ASMIE_L(a64_expf_consts):
+    .word ASMIE_EXPF_LO_HEX         /* +0  : v20 = -87.33654475f */
+    .word ASMIE_EXPF_HI_HEX         /* +4  : v21 = +88.37626266f */
+    .word ASMIE_EXPF_LOG2E_HEX      /* +8  : v22 =  1.442695022f */
+    .word ASMIE_EXPF_LN2_HI_HEX     /* +12 : v23 =  0.693145752f */
+    .word ASMIE_EXPF_LN2_LO_HEX     /* +16 : v24 =  1.428606765e-6f */
+    .word ASMIE_EXPF_C6_HEX         /* +20 : v25 =  1/720 */
+    .word ASMIE_EXPF_C5_HEX         /* +24 : v26 =  1/120 */
+    .word ASMIE_EXPF_C4_HEX         /* +28 : v27 =  1/24  */
+    .word ASMIE_EXPF_C3_HEX         /* +32 : v28 =  1/6   */
+    .word ASMIE_EXPF_C2_HEX         /* +36 : v29 =  0.5f  */
+    .word ASMIE_EXPF_ONE_HEX        /* +40 : v30 =  1.0f  */
+    .word ASMIE_EXPF_BIAS_INT       /* +44 : v31 =  127   */
+
+ASMIE_ALIGN_16
+ASMIE_L(a64_f32_127):
+    .word 0x42FE0000                /* 127.0f */
+
+    .text
+
+/* Load all 12 Cody-Waite expf constants into v20..v31 using scratch GPR \xtmp */
+.macro A64_LOAD_EXPF_CONSTS xtmp
+    ASMIE_A64_ADR \xtmp, ASMIE_L(a64_expf_consts)
+    ld1r    {v20.4s}, [\xtmp], #4
+    ld1r    {v21.4s}, [\xtmp], #4
+    ld1r    {v22.4s}, [\xtmp], #4
+    ld1r    {v23.4s}, [\xtmp], #4
+    ld1r    {v24.4s}, [\xtmp], #4
+    ld1r    {v25.4s}, [\xtmp], #4
+    ld1r    {v26.4s}, [\xtmp], #4
+    ld1r    {v27.4s}, [\xtmp], #4
+    ld1r    {v28.4s}, [\xtmp], #4
+    ld1r    {v29.4s}, [\xtmp], #4
+    ld1r    {v30.4s}, [\xtmp], #4
+    ld1r    {v31.4s}, [\xtmp]
+.endm
+
+/*
+ * Vectorized 4-wide Cody-Waite degree-6 expf(v_in) -> v_out (<= 2 ULP).
+ * Requires A64_LOAD_EXPF_CONSTS in v20..v31.
+ * v_t1, v_t2, v_t3 must be distinct from each other and from v_out.
+ * v_out may alias v_in.
+ */
+.macro A64_NEON_EXPF_4S v_out, v_in, v_t1, v_t2, v_t3
+    fmaxnm  \v_t1\().4s, \v_in\().4s, v20.4s
+    fminnm  \v_t1\().4s, \v_t1\().4s, v21.4s
+    fmul    \v_t2\().4s, \v_t1\().4s, v22.4s
+    frintn  \v_t2\().4s, \v_t2\().4s
+    fcvtzs  \v_t3\().4s, \v_t2\().4s
+    fmls    \v_t1\().4s, \v_t2\().4s, v23.4s
+    fmls    \v_t1\().4s, \v_t2\().4s, v24.4s
+    mov     \v_out\().16b, v26.16b
+    fmla    \v_out\().4s, \v_t1\().4s, v25.4s
+    mov     \v_t2\().16b, v27.16b
+    fmla    \v_t2\().4s, \v_out\().4s, \v_t1\().4s
+    mov     \v_out\().16b, v28.16b
+    fmla    \v_out\().4s, \v_t2\().4s, \v_t1\().4s
+    mov     \v_t2\().16b, v29.16b
+    fmla    \v_t2\().4s, \v_out\().4s, \v_t1\().4s
+    mov     \v_out\().16b, v30.16b
+    fmla    \v_out\().4s, \v_t2\().4s, \v_t1\().4s
+    mov     \v_t2\().16b, v30.16b
+    fmla    \v_t2\().4s, \v_out\().4s, \v_t1\().4s
+    add     \v_t3\().4s, \v_t3\().4s, v31.4s
+    shl     \v_t3\().4s, \v_t3\().4s, #23
+    fmul    \v_out\().4s, \v_t2\().4s, \v_t3\().4s
+.endm
+
+/* ============================================================================
+ * 1. rmsnorm_f32 (frsqrte + 2x frsqrts full 24-bit accuracy)
+ *    void asmie_rmsnorm_f32_a64_neon(float *out, const float *x,
+ *                                    const float *weight, size_t n, float eps)
+ *    x0=out, x1=x, x2=weight, x3=n, s0=eps
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_a64_neon
+    cbz     x3, ASMIE_L(rms_done)
+
+    /* Pass 1: sum of squares (4-way unrolled = 16 floats/iter) */
+    mov     x4, x1
+    mov     x5, x3
+    movi    v16.4s, #0
+    movi    v17.4s, #0
+    movi    v18.4s, #0
+    movi    v19.4s, #0
+
+    cmp     x5, #16
+    b.lo    ASMIE_L(rms_ss_4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(rms_ss_16):
+    ldp     q4, q5, [x4], #32
+    ldp     q6, q7, [x4], #32
+    fmla    v16.4s, v4.4s, v4.4s
+    fmla    v17.4s, v5.4s, v5.4s
+    fmla    v18.4s, v6.4s, v6.4s
+    fmla    v19.4s, v7.4s, v7.4s
+    sub     x5, x5, #16
+    cmp     x5, #16
+    b.hs    ASMIE_L(rms_ss_16)
+
+    fadd    v16.4s, v16.4s, v17.4s
+    fadd    v18.4s, v18.4s, v19.4s
+    fadd    v16.4s, v16.4s, v18.4s
+
+ASMIE_L(rms_ss_4):
+    cmp     x5, #4
+    b.lo    ASMIE_L(rms_ss_1)
+ASMIE_L(rms_ss_4_loop):
+    ldr     q4, [x4], #16
+    fmla    v16.4s, v4.4s, v4.4s
+    sub     x5, x5, #4
+    cmp     x5, #4
+    b.hs    ASMIE_L(rms_ss_4_loop)
+
+ASMIE_L(rms_ss_1):
+    faddp   v16.4s, v16.4s, v16.4s
+    faddp   s1, v16.2s
+    cbz     x5, ASMIE_L(rms_rsqrt)
+ASMIE_L(rms_ss_1_loop):
+    ldr     s4, [x4], #4
+    fmadd   s1, s4, s4, s1
+    subs    x5, x5, #1
+    b.ne    ASMIE_L(rms_ss_1_loop)
+
+ASMIE_L(rms_rsqrt):
+    /* mean_sq = ss / (float)n + eps */
+    ucvtf   s2, x3
+    fdiv    s1, s1, s2
+    fadd    s1, s1, s0
+
+    /* inv_rms = rsqrtf(mean_sq) via frsqrte + 2x frsqrts (< 1 ULP) */
+    frsqrte s2, s1
+    fmul    s3, s2, s2
+    frsqrts s3, s1, s3
+    fmul    s2, s2, s3
+    fmul    s3, s2, s2
+    frsqrts s3, s1, s3
+    fmul    s2, s2, s3
+    dup     v2.4s, v2.s[0]
+
+    /* Pass 2: out[i] = x[i] * inv_rms * weight[i] (or without weight if NULL) */
+    cbz     x2, ASMIE_L(rms_now_16_chk)
+
+    cmp     x3, #16
+    b.lo    ASMIE_L(rms_w_4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(rms_w_16):
+    ldp     q4, q5, [x1], #32
+    ldp     q6, q7, [x1], #32
+    ldp     q16, q17, [x2], #32
+    ldp     q18, q19, [x2], #32
+    fmul    v4.4s, v4.4s, v2.4s
+    fmul    v5.4s, v5.4s, v2.4s
+    fmul    v6.4s, v6.4s, v2.4s
+    fmul    v7.4s, v7.4s, v2.4s
+    fmul    v4.4s, v4.4s, v16.4s
+    fmul    v5.4s, v5.4s, v17.4s
+    fmul    v6.4s, v6.4s, v18.4s
+    fmul    v7.4s, v7.4s, v19.4s
+    stp     q4, q5, [x0], #32
+    stp     q6, q7, [x0], #32
+    sub     x3, x3, #16
+    cmp     x3, #16
+    b.hs    ASMIE_L(rms_w_16)
+
+ASMIE_L(rms_w_4):
+    cmp     x3, #4
+    b.lo    ASMIE_L(rms_w_1)
+ASMIE_L(rms_w_4_loop):
+    ldr     q4, [x1], #16
+    ldr     q16, [x2], #16
+    fmul    v4.4s, v4.4s, v2.4s
+    fmul    v4.4s, v4.4s, v16.4s
+    str     q4, [x0], #16
+    sub     x3, x3, #4
+    cmp     x3, #4
+    b.hs    ASMIE_L(rms_w_4_loop)
+
+ASMIE_L(rms_w_1):
+    cbz     x3, ASMIE_L(rms_done)
+ASMIE_L(rms_w_1_loop):
+    ldr     s4, [x1], #4
+    ldr     s16, [x2], #4
+    fmul    s4, s4, s2
+    fmul    s4, s4, s16
+    str     s4, [x0], #4
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(rms_w_1_loop)
+    ret
+
+ASMIE_L(rms_now_16_chk):
+    cmp     x3, #4
+    b.lo    ASMIE_L(rms_now_1)
+ASMIE_L(rms_now_4_loop):
+    ldr     q4, [x1], #16
+    fmul    v4.4s, v4.4s, v2.4s
+    str     q4, [x0], #16
+    sub     x3, x3, #4
+    cmp     x3, #4
+    b.hs    ASMIE_L(rms_now_4_loop)
+ASMIE_L(rms_now_1):
+    cbz     x3, ASMIE_L(rms_done)
+ASMIE_L(rms_now_1_loop):
+    ldr     s4, [x1], #4
+    fmul    s4, s4, s2
+    str     s4, [x0], #4
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(rms_now_1_loop)
+
+ASMIE_L(rms_done):
+    ret
+ASMIE_FUNC_END asmie_rmsnorm_f32_a64_neon
+
+/* ============================================================================
+ * 2. Fused rmsnorm_quant_q8_0 (zero intermediate F32 RAM traffic!)
+ *    void asmie_rmsnorm_quant_q8_0_a64_neon(void *out_q8, const float *x,
+ *                                           const float *weight, size_t n, float eps)
+ *    x0=out_q8, x1=x, x2=weight, x3=n (multiple of 32), s0=eps
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_rmsnorm_quant_q8_0_a64_neon
+    lsr     x6, x3, #5                      /* nb = n / 32 */
+    cbz     x6, ASMIE_L(rmsq_done)
+
+    /* Pass 1: sum of squares (32 floats/block) */
+    mov     x4, x1
+    mov     x5, x6
+    movi    v16.4s, #0
+    movi    v17.4s, #0
+    movi    v18.4s, #0
+    movi    v19.4s, #0
+ASMIE_ALIGN_LOOP
+ASMIE_L(rmsq_ss_loop):
+    ldp     q4, q5, [x4], #32
+    ldp     q6, q7, [x4], #32
+    fmla    v16.4s, v4.4s, v4.4s
+    fmla    v17.4s, v5.4s, v5.4s
+    fmla    v18.4s, v6.4s, v6.4s
+    fmla    v19.4s, v7.4s, v7.4s
+    ldp     q4, q5, [x4], #32
+    ldp     q6, q7, [x4], #32
+    fmla    v16.4s, v4.4s, v4.4s
+    fmla    v17.4s, v5.4s, v5.4s
+    fmla    v18.4s, v6.4s, v6.4s
+    fmla    v19.4s, v7.4s, v7.4s
+    subs    x5, x5, #1
+    b.ne    ASMIE_L(rmsq_ss_loop)
+
+    fadd    v16.4s, v16.4s, v17.4s
+    fadd    v18.4s, v18.4s, v19.4s
+    fadd    v16.4s, v16.4s, v18.4s
+    faddp   v16.4s, v16.4s, v16.4s
+    faddp   s1, v16.2s
+
+    /* mean_sq = ss / (float)n + eps */
+    ucvtf   s2, x3
+    fdiv    s1, s1, s2
+    fadd    s1, s1, s0
+
+    /* inv_rms = rsqrtf(mean_sq) via frsqrte + 2x frsqrts */
+    frsqrte s2, s1
+    fmul    s3, s2, s2
+    frsqrts s3, s1, s3
+    fmul    s2, s2, s3
+    fmul    s3, s2, s2
+    frsqrts s3, s1, s3
+    fmul    s2, s2, s3
+    dup     v2.4s, v2.s[0]                  /* v2 = inv_rms */
+
+    /* Load 127.0f in s3 and int32 clamp bounds [+127, -127] in v29, v30 */
+    ASMIE_A64_ADR x7, ASMIE_L(a64_f32_127)
+    ldr     s3, [x7]                        /* s3 = 127.0f */
+    movi    v29.4s, #127                    /* +127 */
+    mvni    v30.4s, #126                    /* ~126 = -127 */
+
+    /* Pass 2: Normalize 32 floats in v16..v23 + absmax + quantize to Q8_0 */
+ASMIE_ALIGN_LOOP
+ASMIE_L(rmsq_blk_loop):
+    ldp     q16, q17, [x1], #32
+    ldp     q18, q19, [x1], #32
+    ldp     q20, q21, [x1], #32
+    ldp     q22, q23, [x1], #32
+
+    fmul    v16.4s, v16.4s, v2.4s
+    fmul    v17.4s, v17.4s, v2.4s
+    fmul    v18.4s, v18.4s, v2.4s
+    fmul    v19.4s, v19.4s, v2.4s
+    fmul    v20.4s, v20.4s, v2.4s
+    fmul    v21.4s, v21.4s, v2.4s
+    fmul    v22.4s, v22.4s, v2.4s
+    fmul    v23.4s, v23.4s, v2.4s
+
+    cbz     x2, ASMIE_L(rmsq_skip_w)
+    ldp     q4, q5, [x2], #32
+    ldp     q6, q7, [x2], #32
+    fmul    v16.4s, v16.4s, v4.4s
+    fmul    v17.4s, v17.4s, v5.4s
+    fmul    v18.4s, v18.4s, v6.4s
+    fmul    v19.4s, v19.4s, v7.4s
+    ldp     q4, q5, [x2], #32
+    ldp     q6, q7, [x2], #32
+    fmul    v20.4s, v20.4s, v4.4s
+    fmul    v21.4s, v21.4s, v5.4s
+    fmul    v22.4s, v22.4s, v6.4s
+    fmul    v23.4s, v23.4s, v7.4s
+
+ASMIE_L(rmsq_skip_w):
+    /* Block absmax across all 32 floats */
+    fabs    v24.4s, v16.4s
+    fabs    v25.4s, v17.4s
+    fmaxnm  v24.4s, v24.4s, v25.4s
+    fabs    v26.4s, v18.4s
+    fabs    v27.4s, v19.4s
+    fmaxnm  v26.4s, v26.4s, v27.4s
+    fmaxnm  v24.4s, v24.4s, v26.4s
+
+    fabs    v25.4s, v20.4s
+    fabs    v26.4s, v21.4s
+    fmaxnm  v25.4s, v25.4s, v26.4s
+    fabs    v27.4s, v22.4s
+    fabs    v28.4s, v23.4s
+    fmaxnm  v27.4s, v27.4s, v28.4s
+    fmaxnm  v25.4s, v25.4s, v27.4s
+
+    fmaxnm  v24.4s, v24.4s, v25.4s
+    fmaxnmv s4, v24.4s                      /* s4 = absmax */
+
+    /* d = absmax / 127.0f -> FP16 store at [x0], x0 += 2 */
+    fdiv    s5, s4, s3
+    fcvt    h5, s5
+    str     h5, [x0], #2
+
+    /* id = (absmax > 0.0f) ? (127.0f / absmax) : 0.0f */
+    fmov    s5, wzr
+    fcmp    s4, #0.0
+    b.eq    ASMIE_L(rmsq_zero_id)
+    fdiv    s5, s3, s4
+ASMIE_L(rmsq_zero_id):
+    dup     v5.4s, v5.s[0]
+
+    /* Scale, round-to-nearest-even, clamp [-127,+127], narrow i32->i16->i8 */
+    fmul    v16.4s, v16.4s, v5.4s
+    fmul    v17.4s, v17.4s, v5.4s
+    fmul    v18.4s, v18.4s, v5.4s
+    fmul    v19.4s, v19.4s, v5.4s
+    fmul    v20.4s, v20.4s, v5.4s
+    fmul    v21.4s, v21.4s, v5.4s
+    fmul    v22.4s, v22.4s, v5.4s
+    fmul    v23.4s, v23.4s, v5.4s
+
+    fcvtns  v16.4s, v16.4s
+    fcvtns  v17.4s, v17.4s
+    fcvtns  v18.4s, v18.4s
+    fcvtns  v19.4s, v19.4s
+    fcvtns  v20.4s, v20.4s
+    fcvtns  v21.4s, v21.4s
+    fcvtns  v22.4s, v22.4s
+    fcvtns  v23.4s, v23.4s
+
+    smin    v16.4s, v16.4s, v29.4s
+    smax    v16.4s, v16.4s, v30.4s
+    smin    v17.4s, v17.4s, v29.4s
+    smax    v17.4s, v17.4s, v30.4s
+    smin    v18.4s, v18.4s, v29.4s
+    smax    v18.4s, v18.4s, v30.4s
+    smin    v19.4s, v19.4s, v29.4s
+    smax    v19.4s, v19.4s, v30.4s
+    smin    v20.4s, v20.4s, v29.4s
+    smax    v20.4s, v20.4s, v30.4s
+    smin    v21.4s, v21.4s, v29.4s
+    smax    v21.4s, v21.4s, v30.4s
+    smin    v22.4s, v22.4s, v29.4s
+    smax    v22.4s, v22.4s, v30.4s
+    smin    v23.4s, v23.4s, v29.4s
+    smax    v23.4s, v23.4s, v30.4s
+
+    sqxtn   v16.4h, v16.4s
+    sqxtn2  v16.8h, v17.4s
+    sqxtn   v18.4h, v18.4s
+    sqxtn2  v18.8h, v19.4s
+    sqxtn   v16.8b, v16.8h
+    sqxtn2  v16.16b, v18.8h
+
+    sqxtn   v20.4h, v20.4s
+    sqxtn2  v20.8h, v21.4s
+    sqxtn   v22.4h, v22.4s
+    sqxtn2  v22.8h, v23.4s
+    sqxtn   v20.8b, v20.8h
+    sqxtn2  v20.16b, v22.8h
+
+    stp     q16, q20, [x0], #32             /* store qs[0..31], advance to next blk */
+    subs    x6, x6, #1
+    b.ne    ASMIE_L(rmsq_blk_loop)
+
+ASMIE_L(rmsq_done):
+    ret
+ASMIE_FUNC_END asmie_rmsnorm_quant_q8_0_a64_neon
+
+/* ============================================================================
+ * 3. swiglu_f32: out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]
+ *    void asmie_swiglu_f32_a64_neon(float *out, const float *gate,
+ *                                   const float *up, size_t n)
+ *    x0=out, x1=gate, x2=up, x3=n
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_swiglu_f32_a64_neon
+    cbz     x3, ASMIE_L(swi_done)
+    A64_LOAD_EXPF_CONSTS x9
+
+    cmp     x3, #4
+    b.lo    ASMIE_L(swi_tail)
+ASMIE_ALIGN_LOOP
+ASMIE_L(swi_loop4):
+    ldr     q0, [x1], #16                   /* g */
+    ldr     q1, [x2], #16                   /* u */
+    fneg    v2.4s, v0.4s                    /* -g */
+    A64_NEON_EXPF_4S v3, v2, v4, v5, v6     /* v3 = exp(-g) */
+    fadd    v3.4s, v3.4s, v30.4s            /* 1.0 + exp(-g) */
+    fmul    v0.4s, v0.4s, v1.4s             /* g * u */
+    fdiv    v0.4s, v0.4s, v3.4s             /* (g * u) / (1 + exp(-g)) */
+    str     q0, [x0], #16
+    sub     x3, x3, #4
+    cmp     x3, #4
+    b.hs    ASMIE_L(swi_loop4)
+
+ASMIE_L(swi_tail):
+    cbz     x3, ASMIE_L(swi_done)
+ASMIE_L(swi_loop1):
+    ldr     s0, [x1], #4
+    ldr     s1, [x2], #4
+    dup     v0.4s, v0.s[0]
+    fneg    v2.4s, v0.4s
+    A64_NEON_EXPF_4S v3, v2, v4, v5, v6
+    fadd    s3, s3, s30
+    fmul    s0, s0, s1
+    fdiv    s0, s0, s3
+    str     s0, [x0], #4
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(swi_loop1)
+
+ASMIE_L(swi_done):
+    ret
+ASMIE_FUNC_END asmie_swiglu_f32_a64_neon
+
+/* ============================================================================
+ * 4. silu_f32: out[i] = x[i] / (1 + exp(-x[i]))
+ *    void asmie_silu_f32_a64_neon(float *out, const float *x, size_t n)
+ *    x0=out, x1=x, x2=n
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_silu_f32_a64_neon
+    cbz     x2, ASMIE_L(silu_done)
+    A64_LOAD_EXPF_CONSTS x9
+
+    cmp     x2, #4
+    b.lo    ASMIE_L(silu_tail)
+ASMIE_ALIGN_LOOP
+ASMIE_L(silu_loop4):
+    ldr     q0, [x1], #16
+    fneg    v2.4s, v0.4s
+    A64_NEON_EXPF_4S v3, v2, v4, v5, v6
+    fadd    v3.4s, v3.4s, v30.4s
+    fdiv    v0.4s, v0.4s, v3.4s
+    str     q0, [x0], #16
+    sub     x2, x2, #4
+    cmp     x2, #4
+    b.hs    ASMIE_L(silu_loop4)
+
+ASMIE_L(silu_tail):
+    cbz     x2, ASMIE_L(silu_done)
+ASMIE_L(silu_loop1):
+    ldr     s0, [x1], #4
+    dup     v0.4s, v0.s[0]
+    fneg    v2.4s, v0.4s
+    A64_NEON_EXPF_4S v3, v2, v4, v5, v6
+    fadd    s3, s3, s30
+    fdiv    s0, s0, s3
+    str     s0, [x0], #4
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(silu_loop1)
+
+ASMIE_L(silu_done):
+    ret
+ASMIE_FUNC_END asmie_silu_f32_a64_neon
+
+/* ============================================================================
+ * 5. softmax_f32 (Safe 3-Pass NEON Softmax with Degree-6 Cody-Waite expf)
+ *    void asmie_softmax_f32_a64_neon(float *out, const float *x, size_t n)
+ *    x0=out, x1=x, x2=n
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_softmax_f32_a64_neon
+    cbz     x2, ASMIE_L(sm_done)
+
+    /* Pass 1: find max(x[0..n-1]) seeded with x[0] */
+    ldr     s0, [x1]
+    dup     v0.4s, v0.s[0]
+    mov     v1.16b, v0.16b
+    mov     v2.16b, v0.16b
+    mov     v3.16b, v0.16b
+    mov     x3, x1
+    mov     x4, x2
+
+    cmp     x4, #16
+    b.lo    ASMIE_L(sm_max_4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(sm_max_16):
+    ldp     q4, q5, [x3], #32
+    ldp     q6, q7, [x3], #32
+    fmaxnm  v0.4s, v0.4s, v4.4s
+    fmaxnm  v1.4s, v1.4s, v5.4s
+    fmaxnm  v2.4s, v2.4s, v6.4s
+    fmaxnm  v3.4s, v3.4s, v7.4s
+    sub     x4, x4, #16
+    cmp     x4, #16
+    b.hs    ASMIE_L(sm_max_16)
+
+    fmaxnm  v0.4s, v0.4s, v1.4s
+    fmaxnm  v2.4s, v2.4s, v3.4s
+    fmaxnm  v0.4s, v0.4s, v2.4s
+
+ASMIE_L(sm_max_4):
+    cmp     x4, #4
+    b.lo    ASMIE_L(sm_max_1)
+ASMIE_L(sm_max_4_loop):
+    ldr     q4, [x3], #16
+    fmaxnm  v0.4s, v0.4s, v4.4s
+    sub     x4, x4, #4
+    cmp     x4, #4
+    b.hs    ASMIE_L(sm_max_4_loop)
+
+ASMIE_L(sm_max_1):
+    fmaxnmv s0, v0.4s
+    cbz     x4, ASMIE_L(sm_pass2)
+ASMIE_L(sm_max_1_loop):
+    ldr     s4, [x3], #4
+    fmaxnm  s0, s0, s4
+    subs    x4, x4, #1
+    b.ne    ASMIE_L(sm_max_1_loop)
+
+ASMIE_L(sm_pass2):
+    /* Pass 2: out[i] = expf(x[i] - max_val), accumulate sum */
+    dup     v16.4s, v0.s[0]                 /* v16 = max_val */
+    A64_LOAD_EXPF_CONSTS x9                 /* loads v20..v31 */
+    movi    v17.4s, #0                      /* v17 = sum_vec */
+    mov     x3, x1                          /* src */
+    mov     x4, x0                          /* dst */
+    mov     x5, x2                          /* rem */
+
+    cmp     x5, #4
+    b.lo    ASMIE_L(sm_exp_1)
+ASMIE_ALIGN_LOOP
+ASMIE_L(sm_exp_4_loop):
+    ldr     q1, [x3], #16
+    fsub    v1.4s, v1.4s, v16.4s
+    A64_NEON_EXPF_4S v2, v1, v3, v4, v5
+    str     q2, [x4], #16
+    fadd    v17.4s, v17.4s, v2.4s
+    sub     x5, x5, #4
+    cmp     x5, #4
+    b.hs    ASMIE_L(sm_exp_4_loop)
+
+ASMIE_L(sm_exp_1):
+    faddp   v17.4s, v17.4s, v17.4s
+    faddp   s17, v17.2s
+    cbz     x5, ASMIE_L(sm_pass3)
+ASMIE_L(sm_exp_1_loop):
+    ldr     s1, [x3], #4
+    fsub    s1, s1, s16
+    dup     v1.4s, v1.s[0]
+    A64_NEON_EXPF_4S v2, v1, v3, v4, v5
+    str     s2, [x4], #4
+    fadd    s17, s17, s2
+    subs    x5, x5, #1
+    b.ne    ASMIE_L(sm_exp_1_loop)
+
+ASMIE_L(sm_pass3):
+    /* Pass 3: out[i] *= (1.0f / sum) */
+    fdiv    s17, s30, s17                   /* s30 = 1.0f */
+    dup     v17.4s, v17.s[0]
+    mov     x4, x0
+    mov     x5, x2
+
+    cmp     x5, #16
+    b.lo    ASMIE_L(sm_mul_4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(sm_mul_16):
+    ldp     q0, q1, [x4]
+    ldp     q2, q3, [x4, #32]
+    fmul    v0.4s, v0.4s, v17.4s
+    fmul    v1.4s, v1.4s, v17.4s
+    fmul    v2.4s, v2.4s, v17.4s
+    fmul    v3.4s, v3.4s, v17.4s
+    stp     q0, q1, [x4], #32
+    stp     q2, q3, [x4], #32
+    sub     x5, x5, #16
+    cmp     x5, #16
+    b.hs    ASMIE_L(sm_mul_16)
+
+ASMIE_L(sm_mul_4):
+    cmp     x5, #4
+    b.lo    ASMIE_L(sm_mul_1)
+ASMIE_L(sm_mul_4_loop):
+    ldr     q0, [x4]
+    fmul    v0.4s, v0.4s, v17.4s
+    str     q0, [x4], #16
+    sub     x5, x5, #4
+    cmp     x5, #4
+    b.hs    ASMIE_L(sm_mul_4_loop)
+
+ASMIE_L(sm_mul_1):
+    cbz     x5, ASMIE_L(sm_done)
+ASMIE_L(sm_mul_1_loop):
+    ldr     s0, [x4]
+    fmul    s0, s0, s17
+    str     s0, [x4], #4
+    subs    x5, x5, #1
+    b.ne    ASMIE_L(sm_mul_1_loop)
+
+ASMIE_L(sm_done):
+    ret
+ASMIE_FUNC_END asmie_softmax_f32_a64_neon
+
+/* ============================================================================
+ * 6. rope_f32 (LLaMA interleaved via ld2/st2 AND NeoX split-half)
+ *    void asmie_rope_f32_a64_neon(float *x, const asmie_rope_params_t *p)
+ *    x0=x, x1=p
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_rope_f32_a64_neon
+    ldr     x2, [x1, #ASMIE_OFF_ROPE_COS_ROW]
+    ldr     x3, [x1, #ASMIE_OFF_ROPE_SIN_ROW]
+    cbz     x2, ASMIE_L(rope_fallback)
+    cbz     x3, ASMIE_L(rope_fallback)
+
+    ldr     w4, [x1, #ASMIE_OFF_ROPE_N_HEADS]
+    cbz     w4, ASMIE_L(rope_done)
+    ldr     w5, [x1, #ASMIE_OFF_ROPE_ROT_DIM]
+    lsr     w5, w5, #1                      /* half = rot_dim / 2 (number of pairs) */
+    cbz     w5, ASMIE_L(rope_done)
+    ldr     w6, [x1, #ASMIE_OFF_ROPE_HEAD_STRIDE]
+    lsl     x6, x6, #2                      /* head_stride_bytes */
+    ldr     w7, [x1, #ASMIE_OFF_ROPE_MODE]
+
+    cbnz    w7, ASMIE_L(rope_neox_head)
+
+    /* --- Mode 0: LLaMA Interleaved (2i, 2i+1) using hardware ld2/st2 --- */
+ASMIE_ALIGN_LOOP
+ASMIE_L(rope_llama_head):
+    mov     x9, x0                          /* head_ptr */
+    mov     x10, x2                         /* cos_ptr */
+    mov     x11, x3                         /* sin_ptr */
+    mov     w12, w5                         /* pairs remaining */
+
+    cmp     w12, #4
+    b.lo    ASMIE_L(rope_llama_1)
+ASMIE_ALIGN_LOOP
+ASMIE_L(rope_llama_4):
+    ld2     {v0.4s, v1.4s}, [x9]            /* v0=evens, v1=odds */
+    ldr     q2, [x10], #16                  /* cos[0..3] */
+    ldr     q3, [x11], #16                  /* sin[0..3] */
+    fmul    v4.4s, v0.4s, v2.4s
+    fmls    v4.4s, v1.4s, v3.4s             /* out_even = x0*c - x1*s */
+    fmul    v5.4s, v0.4s, v3.4s
+    fmla    v5.4s, v1.4s, v2.4s             /* out_odd  = x0*s + x1*c */
+    st2     {v4.4s, v5.4s}, [x9], #32
+    sub     w12, w12, #4
+    cmp     w12, #4
+    b.hs    ASMIE_L(rope_llama_4)
+
+ASMIE_L(rope_llama_1):
+    cbz     w12, ASMIE_L(rope_llama_next)
+ASMIE_L(rope_llama_1_loop):
+    ldp     s0, s1, [x9]
+    ldr     s2, [x10], #4
+    ldr     s3, [x11], #4
+    fmul    s4, s0, s2
+    fmsub   s4, s1, s3, s4                  /* s0*c - s1*s */
+    fmul    s5, s0, s3
+    fmadd   s5, s1, s2, s5                  /* s0*s + s1*c */
+    stp     s4, s5, [x9], #8
+    subs    w12, w12, #1
+    b.ne    ASMIE_L(rope_llama_1_loop)
+
+ASMIE_L(rope_llama_next):
+    add     x0, x0, x6
+    subs    w4, w4, #1
+    b.ne    ASMIE_L(rope_llama_head)
+    ret
+
+    /* --- Mode 1: NeoX Split-Half (i, i + half) --- */
+ASMIE_ALIGN_LOOP
+ASMIE_L(rope_neox_head):
+    mov     x9, x0                          /* x_lo = head_ptr */
+    add     x13, x0, x5, lsl #2             /* x_hi = head_ptr + half*4 */
+    mov     x10, x2                         /* cos_ptr */
+    mov     x11, x3                         /* sin_ptr */
+    mov     w12, w5                         /* pairs remaining */
+
+    cmp     w12, #4
+    b.lo    ASMIE_L(rope_neox_1)
+ASMIE_ALIGN_LOOP
+ASMIE_L(rope_neox_4):
+    ldr     q0, [x9]                        /* x_lo[0..3] */
+    ldr     q1, [x13]                       /* x_hi[0..3] */
+    ldr     q2, [x10], #16                  /* cos[0..3] */
+    ldr     q3, [x11], #16                  /* sin[0..3] */
+    fmul    v4.4s, v0.4s, v2.4s
+    fmls    v4.4s, v1.4s, v3.4s             /* out_lo = x_lo*c - x_hi*s */
+    fmul    v5.4s, v0.4s, v3.4s
+    fmla    v5.4s, v1.4s, v2.4s             /* out_hi = x_lo*s + x_hi*c */
+    str     q4, [x9], #16
+    str     q5, [x13], #16
+    sub     w12, w12, #4
+    cmp     w12, #4
+    b.hs    ASMIE_L(rope_neox_4)
+
+ASMIE_L(rope_neox_1):
+    cbz     w12, ASMIE_L(rope_neox_next)
+ASMIE_L(rope_neox_1_loop):
+    ldr     s0, [x9]
+    ldr     s1, [x13]
+    ldr     s2, [x10], #4
+    ldr     s3, [x11], #4
+    fmul    s4, s0, s2
+    fmsub   s4, s1, s3, s4
+    fmul    s5, s0, s3
+    fmadd   s5, s1, s2, s5
+    str     s4, [x9], #4
+    str     s5, [x13], #4
+    subs    w12, w12, #1
+    b.ne    ASMIE_L(rope_neox_1_loop)
+
+ASMIE_L(rope_neox_next):
+    add     x0, x0, x6
+    subs    w4, w4, #1
+    b.ne    ASMIE_L(rope_neox_head)
+
+ASMIE_L(rope_done):
+    ret
+
+ASMIE_L(rope_fallback):
+    b       ASMIE_SYM(asmie_rope_f32_a64_fallback)
+ASMIE_FUNC_END asmie_rope_f32_a64_neon
+
+/* ============================================================================
+ * 7. quantize_row_q8_0
+ *    void asmie_quantize_row_q8_0_a64_neon(void *dst_q8, const float *src, size_t n)
+ *    x0=dst_q8, x1=src, x2=n (multiple of 32)
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_quantize_row_q8_0_a64_neon
+    lsr     x3, x2, #5                      /* nb = n / 32 */
+    cbz     x3, ASMIE_L(qq8_done)
+
+    ASMIE_A64_ADR x4, ASMIE_L(a64_f32_127)
+    ldr     s3, [x4]                        /* 127.0f */
+    movi    v29.4s, #127
+    mvni    v30.4s, #126                    /* -127 */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(qq8_loop):
+    ldp     q16, q17, [x1], #32
+    ldp     q18, q19, [x1], #32
+    ldp     q20, q21, [x1], #32
+    ldp     q22, q23, [x1], #32
+
+    fabs    v24.4s, v16.4s
+    fabs    v25.4s, v17.4s
+    fmaxnm  v24.4s, v24.4s, v25.4s
+    fabs    v26.4s, v18.4s
+    fabs    v27.4s, v19.4s
+    fmaxnm  v26.4s, v26.4s, v27.4s
+    fmaxnm  v24.4s, v24.4s, v26.4s
+
+    fabs    v25.4s, v20.4s
+    fabs    v26.4s, v21.4s
+    fmaxnm  v25.4s, v25.4s, v26.4s
+    fabs    v27.4s, v22.4s
+    fabs    v28.4s, v23.4s
+    fmaxnm  v27.4s, v27.4s, v28.4s
+    fmaxnm  v25.4s, v25.4s, v27.4s
+
+    fmaxnm  v24.4s, v24.4s, v25.4s
+    fmaxnmv s4, v24.4s
+
+    fdiv    s5, s4, s3
+    fcvt    h5, s5
+    str     h5, [x0], #2
+
+    fmov    s5, wzr
+    fcmp    s4, #0.0
+    b.eq    ASMIE_L(qq8_zero_id)
+    fdiv    s5, s3, s4
+ASMIE_L(qq8_zero_id):
+    dup     v5.4s, v5.s[0]
+
+    fmul    v16.4s, v16.4s, v5.4s
+    fmul    v17.4s, v17.4s, v5.4s
+    fmul    v18.4s, v18.4s, v5.4s
+    fmul    v19.4s, v19.4s, v5.4s
+    fmul    v20.4s, v20.4s, v5.4s
+    fmul    v21.4s, v21.4s, v5.4s
+    fmul    v22.4s, v22.4s, v5.4s
+    fmul    v23.4s, v23.4s, v5.4s
+
+    fcvtns  v16.4s, v16.4s
+    fcvtns  v17.4s, v17.4s
+    fcvtns  v18.4s, v18.4s
+    fcvtns  v19.4s, v19.4s
+    fcvtns  v20.4s, v20.4s
+    fcvtns  v21.4s, v21.4s
+    fcvtns  v22.4s, v22.4s
+    fcvtns  v23.4s, v23.4s
+
+    smin    v16.4s, v16.4s, v29.4s
+    smax    v16.4s, v16.4s, v30.4s
+    smin    v17.4s, v17.4s, v29.4s
+    smax    v17.4s, v17.4s, v30.4s
+    smin    v18.4s, v18.4s, v29.4s
+    smax    v18.4s, v18.4s, v30.4s
+    smin    v19.4s, v19.4s, v29.4s
+    smax    v19.4s, v19.4s, v30.4s
+    smin    v20.4s, v20.4s, v29.4s
+    smax    v20.4s, v20.4s, v30.4s
+    smin    v21.4s, v21.4s, v29.4s
+    smax    v21.4s, v21.4s, v30.4s
+    smin    v22.4s, v22.4s, v29.4s
+    smax    v22.4s, v22.4s, v30.4s
+    smin    v23.4s, v23.4s, v29.4s
+    smax    v23.4s, v23.4s, v30.4s
+
+    sqxtn   v16.4h, v16.4s
+    sqxtn2  v16.8h, v17.4s
+    sqxtn   v18.4h, v18.4s
+    sqxtn2  v18.8h, v19.4s
+    sqxtn   v16.8b, v16.8h
+    sqxtn2  v16.16b, v18.8h
+
+    sqxtn   v20.4h, v20.4s
+    sqxtn2  v20.8h, v21.4s
+    sqxtn   v22.4h, v22.4s
+    sqxtn2  v22.8h, v23.4s
+    sqxtn   v20.8b, v20.8h
+    sqxtn2  v20.16b, v22.8h
+
+    stp     q16, q20, [x0], #32
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(qq8_loop)
+
+ASMIE_L(qq8_done):
+    ret
+ASMIE_FUNC_END asmie_quantize_row_q8_0_a64_neon
+
+/* ============================================================================
+ * 8. dequantize_row_f16 / dequantize_row_q8_0 / dequantize_row_q4_0
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_dequantize_row_f16_a64_neon
+    cmp     x2, #8
+    b.lo    ASMIE_L(dqf16_1)
+ASMIE_ALIGN_LOOP
+ASMIE_L(dqf16_8):
+    ldr     q0, [x1], #16
+    fcvtl   v1.4s, v0.4h
+    fcvtl2  v2.4s, v0.8h
+    stp     q1, q2, [x0], #32
+    sub     x2, x2, #8
+    cmp     x2, #8
+    b.hs    ASMIE_L(dqf16_8)
+ASMIE_L(dqf16_1):
+    cbz     x2, ASMIE_L(dqf16_done)
+ASMIE_L(dqf16_1_loop):
+    ldr     h0, [x1], #2
+    fcvt    s0, h0
+    str     s0, [x0], #4
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(dqf16_1_loop)
+ASMIE_L(dqf16_done):
+    ret
+ASMIE_FUNC_END asmie_dequantize_row_f16_a64_neon
+
+ASMIE_FUNC_BEGIN asmie_dequantize_row_q8_0_a64_neon
+    lsr     x2, x2, #5
+    cbz     x2, ASMIE_L(dqq8_done)
+ASMIE_ALIGN_LOOP
+ASMIE_L(dqq8_loop):
+    ldr     h0, [x1], #2
+    fcvt    s0, h0
+    dup     v0.4s, v0.s[0]
+    ldp     q1, q2, [x1], #32
+    sxtl    v3.8h, v1.8b
+    sxtl2   v4.8h, v1.16b
+    sxtl    v5.8h, v2.8b
+    sxtl2   v6.8h, v2.16b
+
+    sxtl    v16.4s, v3.4h
+    sxtl2   v17.4s, v3.8h
+    sxtl    v18.4s, v4.4h
+    sxtl2   v19.4s, v4.8h
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    fmul    v16.4s, v16.4s, v0.4s
+    fmul    v17.4s, v17.4s, v0.4s
+    fmul    v18.4s, v18.4s, v0.4s
+    fmul    v19.4s, v19.4s, v0.4s
+    stp     q16, q17, [x0], #32
+    stp     q18, q19, [x0], #32
+
+    sxtl    v16.4s, v5.4h
+    sxtl2   v17.4s, v5.8h
+    sxtl    v18.4s, v6.4h
+    sxtl2   v19.4s, v6.8h
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    fmul    v16.4s, v16.4s, v0.4s
+    fmul    v17.4s, v17.4s, v0.4s
+    fmul    v18.4s, v18.4s, v0.4s
+    fmul    v19.4s, v19.4s, v0.4s
+    stp     q16, q17, [x0], #32
+    stp     q18, q19, [x0], #32
+
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(dqq8_loop)
+ASMIE_L(dqq8_done):
+    ret
+ASMIE_FUNC_END asmie_dequantize_row_q8_0_a64_neon
+
+ASMIE_FUNC_BEGIN asmie_dequantize_row_q4_0_a64_neon
+    lsr     x2, x2, #5
+    cbz     x2, ASMIE_L(dqq4_done)
+    movi    v28.16b, #0x0f
+    movi    v29.16b, #8
+ASMIE_ALIGN_LOOP
+ASMIE_L(dqq4_loop):
+    ldr     h0, [x1], #2
+    fcvt    s0, h0
+    dup     v0.4s, v0.s[0]
+    ldr     q7, [x1], #16
+    and     v1.16b, v7.16b, v28.16b
+    ushr    v2.16b, v7.16b, #4
+    sub     v1.16b, v1.16b, v29.16b
+    sub     v2.16b, v2.16b, v29.16b
+
+    sxtl    v3.8h, v1.8b
+    sxtl2   v4.8h, v1.16b
+    sxtl    v5.8h, v2.8b
+    sxtl2   v6.8h, v2.16b
+
+    sxtl    v16.4s, v3.4h
+    sxtl2   v17.4s, v3.8h
+    sxtl    v18.4s, v4.4h
+    sxtl2   v19.4s, v4.8h
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    fmul    v16.4s, v16.4s, v0.4s
+    fmul    v17.4s, v17.4s, v0.4s
+    fmul    v18.4s, v18.4s, v0.4s
+    fmul    v19.4s, v19.4s, v0.4s
+    stp     q16, q17, [x0], #32
+    stp     q18, q19, [x0], #32
+
+    sxtl    v16.4s, v5.4h
+    sxtl2   v17.4s, v5.8h
+    sxtl    v18.4s, v6.4h
+    sxtl2   v19.4s, v6.8h
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    fmul    v16.4s, v16.4s, v0.4s
+    fmul    v17.4s, v17.4s, v0.4s
+    fmul    v18.4s, v18.4s, v0.4s
+    fmul    v19.4s, v19.4s, v0.4s
+    stp     q16, q17, [x0], #32
+    stp     q18, q19, [x0], #32
+
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(dqq4_loop)
+ASMIE_L(dqq4_done):
+    ret
+ASMIE_FUNC_END asmie_dequantize_row_q4_0_a64_neon
+
+/* ============================================================================
+ * 9. vec_add_f32: dst[i] = a[i] + b[i]
+ *    void asmie_vec_add_f32_a64_neon(float *dst, const float *a,
+ *                                    const float *b, size_t n)
+ *    x0=dst, x1=a, x2=b, x3=n
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_vec_add_f32_a64_neon
+    cmp     x3, #16
+    b.lo    ASMIE_L(vadd_4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(vadd_16):
+    ldp     q0, q1, [x1], #32
+    ldp     q2, q3, [x1], #32
+    ldp     q4, q5, [x2], #32
+    ldp     q6, q7, [x2], #32
+    fadd    v0.4s, v0.4s, v4.4s
+    fadd    v1.4s, v1.4s, v5.4s
+    fadd    v2.4s, v2.4s, v6.4s
+    fadd    v3.4s, v3.4s, v7.4s
+    stp     q0, q1, [x0], #32
+    stp     q2, q3, [x0], #32
+    sub     x3, x3, #16
+    cmp     x3, #16
+    b.hs    ASMIE_L(vadd_16)
+
+ASMIE_L(vadd_4):
+    cmp     x3, #4
+    b.lo    ASMIE_L(vadd_1)
+ASMIE_L(vadd_4_loop):
+    ldr     q0, [x1], #16
+    ldr     q4, [x2], #16
+    fadd    v0.4s, v0.4s, v4.4s
+    str     q0, [x0], #16
+    sub     x3, x3, #4
+    cmp     x3, #4
+    b.hs    ASMIE_L(vadd_4_loop)
+
+ASMIE_L(vadd_1):
+    cbz     x3, ASMIE_L(vadd_done)
+ASMIE_L(vadd_1_loop):
+    ldr     s0, [x1], #4
+    ldr     s4, [x2], #4
+    fadd    s0, s0, s4
+    str     s0, [x0], #4
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(vadd_1_loop)
+
+ASMIE_L(vadd_done):
+    ret
+ASMIE_FUNC_END asmie_vec_add_f32_a64_neon
+
+/* ============================================================================
+ * 10. vec_fma_scale_f32: dst[i] += x[i] * scale
+ *     void asmie_vec_fma_scale_f32_a64_neon(float *dst, const float *x,
+ *                                           size_t n, float scale)
+ *     x0=dst, x1=x, x2=n, s0=scale
+ * ============================================================================ */
+ASMIE_FUNC_BEGIN asmie_vec_fma_scale_f32_a64_neon
+    dup     v16.4s, v0.s[0]
+
+    cmp     x2, #16
+    b.lo    ASMIE_L(vfma_4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(vfma_16):
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    ldp     q4, q5, [x1], #32
+    ldp     q6, q7, [x1], #32
+    fmla    v0.4s, v4.4s, v16.4s
+    fmla    v1.4s, v5.4s, v16.4s
+    fmla    v2.4s, v6.4s, v16.4s
+    fmla    v3.4s, v7.4s, v16.4s
+    stp     q0, q1, [x0], #32
+    stp     q2, q3, [x0], #32
+    sub     x2, x2, #16
+    cmp     x2, #16
+    b.hs    ASMIE_L(vfma_16)
+
+ASMIE_L(vfma_4):
+    cmp     x2, #4
+    b.lo    ASMIE_L(vfma_1)
+ASMIE_L(vfma_4_loop):
+    ldr     q0, [x0]
+    ldr     q4, [x1], #16
+    fmla    v0.4s, v4.4s, v16.4s
+    str     q0, [x0], #16
+    sub     x2, x2, #4
+    cmp     x2, #4
+    b.hs    ASMIE_L(vfma_4_loop)
+
+ASMIE_L(vfma_1):
+    cbz     x2, ASMIE_L(vfma_done)
+ASMIE_L(vfma_1_loop):
+    ldr     s0, [x0]
+    ldr     s4, [x1], #4
+    fmadd   s0, s4, s16, s0
+    str     s0, [x0], #4
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(vfma_1_loop)
+
+ASMIE_L(vfma_done):
+    ret
+ASMIE_FUNC_END asmie_vec_fma_scale_f32_a64_neon
+
+ASMIE_FILE_FOOTER
+
+#endif /* __aarch64__ || _M_ARM64 */

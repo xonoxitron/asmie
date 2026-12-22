@@ -1,0 +1,180 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="ASMIE — Bare-Metal Assembly LLM Inference Everywhere">
+  <defs>
+    <linearGradient id="darkBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="50%" stop-color="#0D1424"/>
+      <stop offset="100%" stop-color="#09101E"/>
+    </linearGradient>
+    <radialGradient id="heroGlowCyan" cx="22%" cy="48%" r="42%">
+      <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.18"/>
+      <stop offset="60%" stop-color="#2563EB" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#070B14" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="heroGlowAmber" cx="84%" cy="32%" r="36%">
+      <stop offset="0%" stop-color="#FFB800" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#070B14" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="borderLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.7"/>
+      <stop offset="50%" stop-color="#3B82F6" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFB800" stop-opacity="0.7"/>
+    </linearGradient>
+    <linearGradient id="logoFrame" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00E5FF"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#FFB800"/>
+    </linearGradient>
+    <linearGradient id="monolith" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#38F2FF"/>
+      <stop offset="55%" stop-color="#0EA5E9"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFE066"/>
+      <stop offset="55%" stop-color="#FFB800"/>
+      <stop offset="100%" stop-color="#FF6B00"/>
+    </linearGradient>
+    <linearGradient id="wordmarkGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="68%" stop-color="#E0F2FE"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="lanePulse" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00E5FF" stop-opacity="0.05"/>
+      <stop offset="60%" stop-color="#00E5FF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFB800" stop-opacity="0.8"/>
+    </linearGradient>
+    <pattern id="siliconGrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.7" opacity="0.45"/>
+    </pattern>
+    <filter id="softGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Canvas Background & Subtle Silicon Grid -->
+  <rect x="2" y="2" width="1276" height="336" rx="18" fill="url(#darkBg)" stroke="url(#borderLine)" stroke-width="2"/>
+  <rect x="3" y="3" width="1274" height="334" rx="17" fill="url(#siliconGrid)"/>
+  <rect x="3" y="3" width="1274" height="334" rx="17" fill="url(#heroGlowCyan)"/>
+  <rect x="3" y="3" width="1274" height="334" rx="17" fill="url(#heroGlowAmber)"/>
+
+  <!-- Top-Right Register Pipeline & Silicon Bus Motif -->
+  <g opacity="0.9">
+    <!-- Parallel SIMD instruction bus tracks -->
+    <path d="M 960 54 L 1060 54 L 1082 76 L 1236 76" fill="none" stroke="url(#lanePulse)" stroke-width="2"/>
+    <path d="M 990 88 L 1090 88 L 1112 110 L 1236 110" fill="none" stroke="url(#lanePulse)" stroke-width="2"/>
+    <path d="M 970 122 L 1070 122 L 1092 144 L 1236 144" fill="none" stroke="url(#lanePulse)" stroke-width="2"/>
+    <path d="M 1010 156 L 1105 156 L 1127 178 L 1236 178" fill="none" stroke="url(#lanePulse)" stroke-width="2"/>
+
+    <!-- Register lane cards -->
+    <g font-family="'JetBrains Mono','SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace" font-size="11.5" font-weight="600">
+      <rect x="1088" y="61" width="138" height="24" rx="5" fill="#0F1C33" stroke="#00E5FF" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="1157" y="77" text-anchor="middle" fill="#38F2FF">vpshufb / tbl</text>
+
+      <rect x="1116" y="95" width="110" height="24" rx="5" fill="#0F1C33" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="1171" y="111" text-anchor="middle" fill="#93C5FD">TQ1_58 LUT</text>
+
+      <rect x="1096" y="129" width="130" height="24" rx="5" fill="#0F1C33" stroke="#FFB800" stroke-opacity="0.6" stroke-width="1"/>
+      <text x="1161" y="145" text-anchor="middle" fill="#FCD34D">0-MALLOC ARENA</text>
+
+      <rect x="1126" y="163" width="100" height="24" rx="5" fill="#0F1C33" stroke="#34D399" stroke-opacity="0.55" stroke-width="1"/>
+      <text x="1176" y="179" text-anchor="middle" fill="#6EE7B7">XIP FLASH</text>
+    </g>
+
+    <!-- Terminal circuit vias -->
+    <circle cx="960" cy="54" r="3" fill="#00E5FF" opacity="0.6"/>
+    <circle cx="990" cy="88" r="3" fill="#3B82F6" opacity="0.6"/>
+    <circle cx="970" cy="122" r="3" fill="#FFB800" opacity="0.6"/>
+    <circle cx="1010" cy="156" r="3" fill="#34D399" opacity="0.6"/>
+  </g>
+
+  <!-- Embedded ASMIE Vector Emblem (Left Anchor) -->
+  <g transform="translate(52, 62) scale(0.76)">
+    <!-- Pins -->
+    <g fill="#00E5FF" opacity="0.75">
+      <rect x="96" y="4" width="10" height="18" rx="2"/>
+      <rect x="123" y="4" width="10" height="18" rx="2"/>
+      <rect x="150" y="4" width="10" height="18" rx="2"/>
+      <rect x="96" y="234" width="10" height="18" rx="2"/>
+      <rect x="123" y="234" width="10" height="18" rx="2"/>
+      <rect x="150" y="234" width="10" height="18" rx="2"/>
+      <rect x="4" y="96" width="18" height="10" rx="2"/>
+      <rect x="4" y="123" width="18" height="10" rx="2"/>
+      <rect x="4" y="150" width="18" height="10" rx="2"/>
+      <rect x="234" y="96" width="18" height="10" rx="2"/>
+      <rect x="234" y="123" width="18" height="10" rx="2"/>
+      <rect x="234" y="150" width="18" height="10" rx="2"/>
+    </g>
+    <!-- Die Body -->
+    <polygon points="74,20 182,20 236,74 236,182 182,236 74,236 20,182 20,74"
+             fill="#0B1325" stroke="url(#logoFrame)" stroke-width="5.5"/>
+    <polygon points="82,34 174,34 222,82 222,174 174,222 82,222 34,174 34,82"
+             fill="none" stroke="#1E3A5F" stroke-width="1.5" stroke-dasharray="10 6"/>
+    <!-- Monolith A -->
+    <g filter="url(#softGlow)">
+      <polygon points="122,50 122,84 89,198 62,198 106,50" fill="url(#monolith)"/>
+      <polygon points="134,50 150,50 194,198 167,198 134,84" fill="url(#monolith)"/>
+    </g>
+    <!-- Unlock Lightning Bolt -->
+    <g filter="url(#softGlow)">
+      <polygon points="146,96 96,144 127,144 110,186 164,132 132,132" fill="url(#bolt)"/>
+    </g>
+    <!-- 4 SIMD Lanes -->
+    <g fill="#38BDF8">
+      <rect x="92" y="192" width="14" height="6" rx="1"/>
+      <rect x="111" y="192" width="14" height="6" rx="1"/>
+      <rect x="131" y="192" width="14" height="6" rx="1"/>
+      <rect x="150" y="192" width="14" height="6" rx="1"/>
+    </g>
+  </g>
+
+  <!-- Primary Brand Wordmark & Tagline Lockup -->
+  <g font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Inter,Helvetica,Arial,sans-serif">
+    <!-- Eyebrow Pill -->
+    <rect x="284" y="54" width="290" height="26" rx="13" fill="#0F2138" stroke="#00E5FF" stroke-opacity="0.45" stroke-width="1"/>
+    <circle cx="300" cy="67" r="4" fill="#00E5FF"/>
+    <text x="313" y="71.5" font-family="'JetBrains Mono','SFMono-Regular',Consolas,monospace"
+          font-size="11.5" font-weight="700" letter-spacing="1.4" fill="#7DD3FC">PURE ASSEMBLY  •  ZERO DEPENDENCIES</text>
+
+    <!-- Main Wordmark -->
+    <text x="282" y="152" font-size="78" font-weight="900" letter-spacing="8" fill="url(#wordmarkGrad)">ASMIE</text>
+
+    <!-- Version Accent Chip -->
+    <rect x="614" y="102" width="70" height="28" rx="6" fill="#FFB800" fill-opacity="0.16" stroke="#FFB800" stroke-opacity="0.65" stroke-width="1.2"/>
+    <text x="649" y="121" text-anchor="middle" font-family="'JetBrains Mono','SFMono-Regular',Consolas,monospace"
+          font-size="14" font-weight="700" fill="#FCD34D">v0.1.0</text>
+
+    <!-- Bold Primary Tagline -->
+    <text x="284" y="196" font-size="24" font-weight="700" letter-spacing="0.2" fill="#F8FAFC">
+      ASMIE — Bare-Metal Assembly LLM Inference Everywhere
+    </text>
+
+    <!-- Sub-tagline -->
+    <text x="284" y="226" font-size="15.5" font-weight="400" fill="#94A3B8">
+      Unlock &amp; unleash bare-metal AI on every chip on Earth • GGUF • SafeTensors • ONNX • llama2.c • .asmie XIP
+    </text>
+  </g>
+
+  <!-- Bottom Full-Width Technical ISA & Scale Motif Strip -->
+  <rect x="52" y="264" width="1176" height="44" rx="10" fill="#060A12" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="52" y="264" width="6" height="44" rx="3" fill="url(#logoFrame)"/>
+  <text x="644" y="291.5" text-anchor="middle"
+        font-family="'JetBrains Mono','SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace"
+        font-size="14.5" font-weight="600" letter-spacing="0.4">
+    <tspan fill="#FFB800">32 KB MCU -&gt; 671B MoE</tspan>
+    <tspan fill="#475569">   |   </tspan>
+    <tspan fill="#38F2FF">AVX2/AVX-512</tspan>
+    <tspan fill="#64748B"> • </tspan>
+    <tspan fill="#60A5FA">NEON/SVE2</tspan>
+    <tspan fill="#64748B"> • </tspan>
+    <tspan fill="#34D399">Thumb-2</tspan>
+    <tspan fill="#64748B"> • </tspan>
+    <tspan fill="#C084FC">RVV 1.0</tspan>
+    <tspan fill="#64748B"> • </tspan>
+    <tspan fill="#F472B6">WASM</tspan>
+  </text>
+</svg>

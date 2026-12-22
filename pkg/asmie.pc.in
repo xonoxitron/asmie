@@ -1,0 +1,12 @@
+prefix=@ASMIE_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: asmie
+Description: ASMIE - Pure Cross-Platform Assembly LLM Inference Engine
+Version: @ASMIE_VERSION@
+URL: https://github.com/asmie-ai/asmie
+Libs: -L${libdir} -lasmie
+Libs.private: @ASMIE_LIBS_PRIVATE@
+Cflags: -I${includedir}

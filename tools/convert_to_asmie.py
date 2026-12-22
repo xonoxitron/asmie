@@ -1,0 +1,1508 @@
+#!/usr/bin/env python3
+"""
+ASMIE - Assembly Inference Engine
+tools/convert_to_asmie.py - Zero-Dependency Universal Model Converter -> .asmie v1
+
+Pure Python 3 standard-library converter (ZERO numpy/torch/onnx dependencies).
+Converts GGUF v2/v3, HuggingFace SafeTensors (+ config.json), ONNX (.onnx protobuf),
+Karpathy llama2.c (.bin v0/v1/v2), or existing .asmie v1 checkpoints into 64B-aligned,
+CRC32-verified, Flash-XIP & T-MAC LUT-ready `.asmie` v1 binaries and/or C headers!
+
+Supported target weight dtypes: f32, f16, q8_0, q4_0, tq1_58 (16x128 T-MAC LUT tiles).
+"""
+
+import argparse
+import array
+import json
+import math
+import os
+import struct
+import sys
+import zlib
+
+# ============================================================================
+# Frozen ABI Constants (Synchronized with include/asmie/*.h)
+# ============================================================================
+
+DTYPE_F32         = 0
+DTYPE_F16         = 1
+DTYPE_BF16        = 2
+DTYPE_Q8_0        = 3
+DTYPE_Q4_0        = 4
+DTYPE_Q4_1        = 5
+DTYPE_Q4_K        = 6
+DTYPE_Q6_K        = 7
+DTYPE_Q8_K        = 8
+DTYPE_TQ1_58      = 9
+DTYPE_TQ1_58_TILE = 10
+DTYPE_TQ1_0       = 11
+DTYPE_TQ2_0       = 12
+DTYPE_I8          = 13
+DTYPE_I16         = 14
+DTYPE_I32         = 15
+DTYPE_U8          = 16
+
+ARCH_UNKNOWN      = 0
+ARCH_LLAMA        = 1
+ARCH_QWEN2        = 2
+ARCH_GEMMA        = 3
+ARCH_PHI3         = 4
+ARCH_GPT2         = 5
+ARCH_BITNET       = 6
+ARCH_DEEPSEEK_MLA = 7
+ARCH_MIXTRAL_MOE  = 8
+ARCH_MAMBA        = 9
+ARCH_RWKV         = 10
+ARCH_HYBRID       = 11
+
+NORM_RMS       = 0
+NORM_RMS_GEMMA = 1
+NORM_LAYER     = 2
+NORM_SUBLN     = 3
+
+ACT_SWIGLU = 0
+ACT_GEGLU  = 1
+ACT_SILU   = 2
+ACT_GELU   = 3
+ACT_RELU2  = 4
+
+ROPE_LLAMA = 0
+ROPE_NEOX  = 1
+ROPE_NONE  = 2
+
+TOK_NONE      = 0
+TOK_SPM       = 1
+TOK_BPE       = 2
+TOK_WORDPIECE = 3
+TOK_RAW_BYTE  = 4
+
+MODEL_FLAG_TIE_EMBEDDINGS = 1 << 0
+MODEL_FLAG_HAS_QKV_BIAS   = 1 << 1
+MODEL_FLAG_HAS_FFN_BIAS   = 1 << 2
+MODEL_FLAG_HAS_POS_EMB    = 1 << 3
+MODEL_FLAG_XIP_WEIGHTS    = 1 << 4
+MODEL_FLAG_STREAM_LAYERS  = 1 << 5
+MODEL_FLAG_SCALE_EMB      = 1 << 6
+
+FILE_FLAG_XIP_READY  = 1 << 0
+FILE_FLAG_LUT_PACKED = 1 << 1
+FILE_FLAG_HAS_VOCAB  = 1 << 2
+FILE_FLAG_HAS_CRC32  = 1 << 3
+
+TENSOR_FLAG_XIP        = 1 << 0
+TENSOR_FLAG_STREAM     = 1 << 1
+TENSOR_FLAG_LUT_TILED  = 1 << 2
+TENSOR_FLAG_TRANSPOSED = 1 << 3
+TENSOR_FLAG_VIEW       = 1 << 4
+
+ROLE_UNKNOWN          = 0
+ROLE_TOK_EMB          = 1
+ROLE_POS_EMB          = 2
+ROLE_OUT_NORM_W       = 3
+ROLE_OUT_NORM_B       = 4
+ROLE_LM_HEAD          = 5
+ROLE_ATTN_NORM_W      = 10
+ROLE_ATTN_NORM_B      = 11
+ROLE_ATTN_WQ          = 12
+ROLE_ATTN_WK          = 13
+ROLE_ATTN_WV          = 14
+ROLE_ATTN_WO          = 15
+ROLE_ATTN_BQ          = 16
+ROLE_ATTN_BK          = 17
+ROLE_ATTN_BV          = 18
+ROLE_ATTN_BO          = 19
+ROLE_ATTN_WQKV        = 20
+ROLE_ATTN_BQKV        = 21
+ROLE_ATTN_SUB_NORM_W  = 22
+ROLE_MLA_WQ_A         = 30
+ROLE_MLA_Q_A_NORM     = 31
+ROLE_MLA_WQ_B         = 32
+ROLE_MLA_WKV_A        = 33
+ROLE_MLA_KV_A_NORM    = 34
+ROLE_MLA_WKV_B        = 35
+ROLE_FFN_NORM_W       = 40
+ROLE_FFN_NORM_B       = 41
+ROLE_FFN_SUB_NORM_W   = 42
+ROLE_FFN_W_GATE       = 43
+ROLE_FFN_W_UP         = 44
+ROLE_FFN_W_DOWN       = 45
+ROLE_FFN_B_GATE       = 46
+ROLE_FFN_B_UP         = 47
+ROLE_FFN_B_DOWN       = 48
+ROLE_MOE_ROUTER_W     = 49
+ROLE_MOE_EXP_GATE     = 50
+ROLE_MOE_EXP_UP       = 51
+ROLE_MOE_EXP_DOWN     = 52
+ROLE_SSM_IN_PROJ      = 60
+ROLE_SSM_CONV1D_W     = 61
+ROLE_SSM_CONV1D_B     = 62
+ROLE_SSM_X_PROJ       = 63
+ROLE_SSM_DT_PROJ_W    = 64
+ROLE_SSM_DT_PROJ_B    = 65
+ROLE_SSM_A_LOG        = 66
+ROLE_SSM_D_SKIP       = 67
+ROLE_SSM_OUT_PROJ     = 68
+
+LAYER_NONE  = 0xFFFF
+EXPERT_NONE = 0xFFFF
+
+NORM_OR_BIAS_ROLES = {
+    ROLE_OUT_NORM_W, ROLE_OUT_NORM_B,
+    ROLE_ATTN_NORM_W, ROLE_ATTN_NORM_B, ROLE_ATTN_SUB_NORM_W,
+    ROLE_ATTN_BQ, ROLE_ATTN_BK, ROLE_ATTN_BV, ROLE_ATTN_BO, ROLE_ATTN_BQKV,
+    ROLE_MLA_Q_A_NORM, ROLE_MLA_KV_A_NORM,
+    ROLE_FFN_NORM_W, ROLE_FFN_NORM_B, ROLE_FFN_SUB_NORM_W,
+    ROLE_FFN_B_GATE, ROLE_FFN_B_UP, ROLE_FFN_B_DOWN,
+    ROLE_SSM_CONV1D_W, ROLE_SSM_CONV1D_B, ROLE_SSM_DT_PROJ_B,
+    ROLE_SSM_A_LOG, ROLE_SSM_D_SKIP,
+}
+
+# ============================================================================
+# Utility Helpers (FNV-1a, Alignment, FP16/BF16, Quantizers & Dequantizers)
+# ============================================================================
+
+def align_up(val, align):
+    if align <= 1:
+        return val
+    return (val + align - 1) & ~(align - 1)
+
+def fnv1a_64(data):
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    h = 0xCBF29CE484222325
+    for b in data:
+        h ^= b
+        h = (h * 0x100000001B3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+def f32_to_f16_bits(val):
+    if math.isnan(val):
+        return 0x7E00
+    if val > 65504.0:
+        return 0x7C00
+    if val < -65504.0:
+        return 0xFC00
+    return struct.unpack("<H", struct.pack("<e", val))[0]
+
+def f16_bits_to_f32(bits):
+    return struct.unpack("<e", struct.pack("<H", bits))[0]
+
+def bf16_bits_to_f32(bits):
+    return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
+
+def quantize_f32_bytes(vals):
+    arr = array.array("f", vals)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+def quantize_f16_bytes(vals):
+    out = bytearray(len(vals) * 2)
+    pack_into = struct.pack_into
+    for i, v in enumerate(vals):
+        if v > 65504.0:
+            v = 65504.0
+        elif v < -65504.0:
+            v = -65504.0
+        pack_into("<e", out, i * 2, v)
+    return bytes(out)
+
+def quantize_q8_0(vals, ne0):
+    """Quantize row-major floats (ne0 innermost, multiple of 32) -> GGML Q8_0 (34B/32)."""
+    assert ne0 % 32 == 0, f"Q8_0 requires ne0 % 32 == 0, got {ne0}"
+    n = len(vals)
+    assert n % 32 == 0
+    nb = n // 32
+    out = bytearray(nb * 34)
+    pack_into = struct.pack_into
+    for b in range(nb):
+        base = b * 32
+        amax = 0.0
+        for i in range(32):
+            av = abs(vals[base + i])
+            if av > amax:
+                amax = av
+        d = amax / 127.0
+        inv_d = (127.0 / amax) if amax > 0.0 else 0.0
+        d_bits = f32_to_f16_bits(d)
+        off = b * 34
+        pack_into("<H", out, off, d_bits)
+        for i in range(32):
+            q = int(math.floor(vals[base + i] * inv_d + 0.5))
+            if q > 127:
+                q = 127
+            elif q < -127:
+                q = -127
+            out[off + 2 + i] = q & 0xFF
+    return bytes(out)
+
+def quantize_q4_0(vals, ne0):
+    """Quantize row-major floats (ne0 multiple of 32) -> GGML Q4_0 split-half (18B/32)."""
+    assert ne0 % 32 == 0, f"Q4_0 requires ne0 % 32 == 0, got {ne0}"
+    n = len(vals)
+    assert n % 32 == 0
+    nb = n // 32
+    out = bytearray(nb * 18)
+    pack_into = struct.pack_into
+    for b in range(nb):
+        base = b * 32
+        amax = 0.0
+        for i in range(32):
+            av = abs(vals[base + i])
+            if av > amax:
+                amax = av
+        d = amax / 7.0
+        inv_d = (7.0 / amax) if amax > 0.0 else 0.0
+        d_bits = f32_to_f16_bits(d)
+        off = b * 18
+        pack_into("<H", out, off, d_bits)
+        for j in range(16):
+            q0 = int(math.floor(vals[base + j] * inv_d + 8.5))
+            q1 = int(math.floor(vals[base + j + 16] * inv_d + 8.5))
+            if q0 < 0: q0 = 0
+            elif q0 > 15: q0 = 15
+            if q1 < 0: q1 = 0
+            elif q1 > 15: q1 = 15
+            out[off + 2 + j] = (q0 & 0x0F) | ((q1 & 0x0F) << 4)
+    return bytes(out)
+
+def _quant_ternary_128(blk_vals):
+    """Absmean BitNet b1.58 ternary quantization of 128 floats -> (d_f16_bits, 64 pair nibbles)."""
+    s = 0.0
+    for v in blk_vals:
+        s += abs(v)
+    mean_abs = s / 128.0
+    if mean_abs < 1e-12:
+        return 0, [4] * 64  # pair (0, 0) -> 3*1 + 1 = 4
+    inv_s = 1.0 / mean_abs
+    d_bits = f32_to_f16_bits(mean_abs)
+    pairs = [0] * 64
+    for p in range(64):
+        v0 = blk_vals[2 * p] * inv_s
+        v1 = blk_vals[2 * p + 1] * inv_s
+        t0 = 2 if v0 >= 0.5 else (0 if v0 <= -0.5 else 1)
+        t1 = 2 if v1 >= 0.5 else (0 if v1 <= -0.5 else 1)
+        pairs[p] = 3 * t0 + t1
+    return d_bits, pairs
+
+def quantize_tq1_58_rowmajor(vals, ne0):
+    """Quantize row-major floats (ne0 multiple of 128) -> asmie_block_tq1_58_t (34B/128)."""
+    assert ne0 % 128 == 0, f"TQ1_58 requires ne0 % 128 == 0, got {ne0}"
+    n = len(vals)
+    nb = n // 128
+    out = bytearray(nb * 34)
+    pack_into = struct.pack_into
+    for b in range(nb):
+        d_bits, pairs = _quant_ternary_128(vals[b * 128 : (b + 1) * 128])
+        off = b * 34
+        pack_into("<H", out, off, d_bits)
+        for j in range(32):
+            out[off + 2 + j] = (pairs[j] & 0x0F) | ((pairs[j + 32] & 0x0F) << 4)
+    return bytes(out)
+
+def quantize_tq1_58_tiles(vals, m_rows, k_cols):
+    """
+    Pack 2D matrix [M, K] (row-major, K % 128 == 0) into 16x128 T-MAC compute tiles
+    (asmie_tile_tq1_58_t, 544B each, exact match to include/asmie/asmie_types.h).
+    """
+    assert k_cols % 128 == 0, f"TQ1_58_TILE requires K % 128 == 0, got {k_cols}"
+    k_blocks = k_cols // 128
+    m_tiles = (m_rows + 15) // 16
+    out = bytearray(m_tiles * k_blocks * 544)
+    pack_into = struct.pack_into
+    zero_pairs = [4] * 64
+
+    tile_idx = 0
+    for tm in range(m_tiles):
+        r0 = tm * 16
+        for tk in range(k_blocks):
+            c0 = tk * 128
+            tile_off = tile_idx * 544
+            row_pairs = []
+            for r in range(16):
+                row_i = r0 + r
+                if row_i < m_rows:
+                    base = row_i * k_cols + c0
+                    d_bits, pairs = _quant_ternary_128(vals[base : base + 128])
+                else:
+                    d_bits, pairs = 0, zero_pairs
+                pack_into("<H", out, tile_off + r * 2, d_bits)
+                row_pairs.append(pairs)
+
+            qs_base = tile_off + 32
+            for g in range(16):
+                g_off = qs_base + g * 32
+                p0 = 4 * g
+                p1 = p0 + 1
+                p2 = p0 + 2
+                p3 = p0 + 3
+                for r in range(16):
+                    pr = row_pairs[r]
+                    out[g_off + r]      = (pr[p0] & 0x0F) | ((pr[p2] & 0x0F) << 4)
+                    out[g_off + 16 + r] = (pr[p1] & 0x0F) | ((pr[p3] & 0x0F) << 4)
+            tile_idx += 1
+    return bytes(out)
+
+def dequantize_to_f32(raw, dtype, ne):
+    """Dequantize common tensor formats back to a Python list of float32 values."""
+    total = 1
+    for d in ne:
+        total *= d
+    if dtype == DTYPE_F32:
+        arr = array.array("f")
+        arr.frombytes(raw[: total * 4])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        return list(arr)
+    if dtype == DTYPE_F16:
+        return [struct.unpack_from("<e", raw, i * 2)[0] for i in range(total)]
+    if dtype == DTYPE_BF16:
+        return [bf16_bits_to_f32(struct.unpack_from("<H", raw, i * 2)[0]) for i in range(total)]
+    if dtype == DTYPE_Q8_0:
+        nb = total // 32
+        out = [0.0] * total
+        for b in range(nb):
+            off = b * 34
+            d = struct.unpack_from("<e", raw, off)[0]
+            for i in range(32):
+                q = raw[off + 2 + i]
+                if q >= 128:
+                    q -= 256
+                out[b * 32 + i] = d * q
+        return out
+    if dtype == DTYPE_Q4_0:
+        nb = total // 32
+        out = [0.0] * total
+        for b in range(nb):
+            off = b * 18
+            d = struct.unpack_from("<e", raw, off)[0]
+            for j in range(16):
+                byte = raw[off + 2 + j]
+                out[b * 32 + j]      = d * ((byte & 0x0F) - 8)
+                out[b * 32 + j + 16] = d * ((byte >> 4) - 8)
+        return out
+    if dtype == DTYPE_Q4_1:
+        nb = total // 32
+        out = [0.0] * total
+        for b in range(nb):
+            off = b * 20
+            d, m = struct.unpack_from("<ee", raw, off)
+            for j in range(16):
+                byte = raw[off + 4 + j]
+                out[b * 32 + j]      = d * (byte & 0x0F) + m
+                out[b * 32 + j + 16] = d * (byte >> 4) + m
+        return out
+    if dtype == DTYPE_TQ1_58:
+        dec = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0), (1, 1))
+        nb = total // 128
+        out = [0.0] * total
+        for b in range(nb):
+            off = b * 34
+            d = struct.unpack_from("<e", raw, off)[0]
+            for j in range(32):
+                byte = raw[off + 2 + j]
+                w0, w1 = dec[min(byte & 0x0F, 8)]
+                w2, w3 = dec[min(byte >> 4, 8)]
+                out[b * 128 + 2 * j]          = d * w0
+                out[b * 128 + 2 * j + 1]      = d * w1
+                out[b * 128 + 64 + 2 * j]     = d * w2
+                out[b * 128 + 64 + 2 * j + 1] = d * w3
+        return out
+    if dtype == DTYPE_TQ1_58_TILE:
+        dec = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 0), (0, 1), (1, -1), (1, 0), (1, 1))
+        k_cols = ne[0]
+        m_rows = ne[1] if len(ne) >= 2 else 1
+        k_blocks = k_cols // 128
+        m_tiles = (m_rows + 15) // 16
+        out = [0.0] * (m_rows * k_cols)
+        tidx = 0
+        for tm in range(m_tiles):
+            r0 = tm * 16
+            for tk in range(k_blocks):
+                c0 = tk * 128
+                toff = tidx * 544
+                scales = [struct.unpack_from("<e", raw, toff + r * 2)[0] for r in range(16)]
+                qs_base = toff + 32
+                for g in range(16):
+                    goff = qs_base + g * 32
+                    for r in range(16):
+                        row_i = r0 + r
+                        if row_i >= m_rows:
+                            continue
+                        sc = scales[r]
+                        b0 = raw[goff + r]
+                        b1 = raw[goff + 16 + r]
+                        pairs = (b0 & 0x0F, b1 & 0x0F, b0 >> 4, b1 >> 4)
+                        for pi, nib in enumerate(pairs):
+                            w0, w1 = dec[min(nib, 8)]
+                            col = c0 + 2 * (4 * g + pi)
+                            out[row_i * k_cols + col]     = sc * w0
+                            out[row_i * k_cols + col + 1] = sc * w1
+                tidx += 1
+        return out
+    if dtype == DTYPE_I8:
+        return [float(struct.unpack_from("<b", raw, i)[0]) for i in range(total)]
+    if dtype == DTYPE_U8:
+        return [float(raw[i]) for i in range(total)]
+    raise ValueError(f"Unsupported dequantization dtype id {dtype}")
+
+# ============================================================================
+# Canonical Tensor Name Mapper (Matches src/formats/format_dispatch.c)
+# ============================================================================
+
+def map_tensor_name_to_role(name):
+    s = name[1:] if name.startswith("/") else name
+    global_map = {
+        "token_embd.weight": ROLE_TOK_EMB,
+        "model.embed_tokens.weight": ROLE_TOK_EMB,
+        "embed_tokens.weight": ROLE_TOK_EMB,
+        "tok_embeddings.weight": ROLE_TOK_EMB,
+        "transformer.wte.weight": ROLE_TOK_EMB,
+        "wte.weight": ROLE_TOK_EMB,
+        "tok_emb": ROLE_TOK_EMB,
+        "position_embd.weight": ROLE_POS_EMB,
+        "transformer.wpe.weight": ROLE_POS_EMB,
+        "wpe.weight": ROLE_POS_EMB,
+        "output_norm.weight": ROLE_OUT_NORM_W,
+        "model.norm.weight": ROLE_OUT_NORM_W,
+        "norm.weight": ROLE_OUT_NORM_W,
+        "transformer.ln_f.weight": ROLE_OUT_NORM_W,
+        "output_norm.bias": ROLE_OUT_NORM_B,
+        "model.norm.bias": ROLE_OUT_NORM_B,
+        "transformer.ln_f.bias": ROLE_OUT_NORM_B,
+        "output.weight": ROLE_LM_HEAD,
+        "lm_head.weight": ROLE_LM_HEAD,
+        "lm_head": ROLE_LM_HEAD,
+    }
+    if s in global_map:
+        return global_map[s], LAYER_NONE, EXPERT_NONE
+
+    prefixes = (
+        "blk.", "model.layers.", "layers.", "transformer.h.", "h.",
+        "backbone.layers.", "rwkv.blocks.", "blocks.", "layer.", "layer_"
+    )
+    layer_idx = LAYER_NONE
+    sub = None
+    for p in prefixes:
+        if s.startswith(p):
+            rest = s[len(p):]
+            j = 0
+            while j < len(rest) and rest[j].isdigit():
+                j += 1
+            if j > 0 and j < len(rest) and rest[j] in (".", "_"):
+                layer_idx = int(rest[:j])
+                sub = rest[j + 1:]
+                break
+    if sub is None:
+        return ROLE_UNKNOWN, LAYER_NONE, EXPERT_NONE
+
+    layer_map = {
+        "attn_norm.weight": ROLE_ATTN_NORM_W,
+        "input_layernorm.weight": ROLE_ATTN_NORM_W,
+        "attention_norm.weight": ROLE_ATTN_NORM_W,
+        "ln_1.weight": ROLE_ATTN_NORM_W,
+        "attn_norm.bias": ROLE_ATTN_NORM_B,
+        "input_layernorm.bias": ROLE_ATTN_NORM_B,
+        "attn_sub_norm.weight": ROLE_ATTN_SUB_NORM_W,
+        "self_attn.attn_sub_norm.weight": ROLE_ATTN_SUB_NORM_W,
+        "attn_q.weight": ROLE_ATTN_WQ,
+        "self_attn.q_proj.weight": ROLE_ATTN_WQ,
+        "attention.wq.weight": ROLE_ATTN_WQ,
+        "attn_k.weight": ROLE_ATTN_WK,
+        "self_attn.k_proj.weight": ROLE_ATTN_WK,
+        "attention.wk.weight": ROLE_ATTN_WK,
+        "attn_v.weight": ROLE_ATTN_WV,
+        "self_attn.v_proj.weight": ROLE_ATTN_WV,
+        "attention.wv.weight": ROLE_ATTN_WV,
+        "attn_output.weight": ROLE_ATTN_WO,
+        "self_attn.o_proj.weight": ROLE_ATTN_WO,
+        "attention.wo.weight": ROLE_ATTN_WO,
+        "attn_q.bias": ROLE_ATTN_BQ,
+        "self_attn.q_proj.bias": ROLE_ATTN_BQ,
+        "attn_k.bias": ROLE_ATTN_BK,
+        "self_attn.k_proj.bias": ROLE_ATTN_BK,
+        "attn_v.bias": ROLE_ATTN_BV,
+        "self_attn.v_proj.bias": ROLE_ATTN_BV,
+        "attn_output.bias": ROLE_ATTN_BO,
+        "self_attn.o_proj.bias": ROLE_ATTN_BO,
+        "attn_qkv.weight": ROLE_ATTN_WQKV,
+        "self_attn.qkv_proj.weight": ROLE_ATTN_WQKV,
+        "attn_qkv.bias": ROLE_ATTN_BQKV,
+        "ffn_norm.weight": ROLE_FFN_NORM_W,
+        "post_attention_layernorm.weight": ROLE_FFN_NORM_W,
+        "ln_2.weight": ROLE_FFN_NORM_W,
+        "ffn_norm.bias": ROLE_FFN_NORM_B,
+        "post_attention_layernorm.bias": ROLE_FFN_NORM_B,
+        "ffn_sub_norm.weight": ROLE_FFN_SUB_NORM_W,
+        "mlp.ffn_sub_norm.weight": ROLE_FFN_SUB_NORM_W,
+        "ffn_gate.weight": ROLE_FFN_W_GATE,
+        "mlp.gate_proj.weight": ROLE_FFN_W_GATE,
+        "feed_forward.w1.weight": ROLE_FFN_W_GATE,
+        "ffn_up.weight": ROLE_FFN_W_UP,
+        "mlp.up_proj.weight": ROLE_FFN_W_UP,
+        "feed_forward.w3.weight": ROLE_FFN_W_UP,
+        "ffn_down.weight": ROLE_FFN_W_DOWN,
+        "mlp.down_proj.weight": ROLE_FFN_W_DOWN,
+        "feed_forward.w2.weight": ROLE_FFN_W_DOWN,
+        "ffn_gate_inp.weight": ROLE_MOE_ROUTER_W,
+        "block_sparse_moe.gate.weight": ROLE_MOE_ROUTER_W,
+        "mlp.gate.weight": ROLE_MOE_ROUTER_W,
+        "attn_q_a.weight": ROLE_MLA_WQ_A,
+        "attn_q_a_norm.weight": ROLE_MLA_Q_A_NORM,
+        "attn_q_b.weight": ROLE_MLA_WQ_B,
+        "attn_kv_a_mqa.weight": ROLE_MLA_WKV_A,
+        "attn_kv_a_norm.weight": ROLE_MLA_KV_A_NORM,
+        "attn_kv_b.weight": ROLE_MLA_WKV_B,
+        "ssm_in.weight": ROLE_SSM_IN_PROJ,
+        "ssm_conv1d.weight": ROLE_SSM_CONV1D_W,
+        "ssm_conv1d.bias": ROLE_SSM_CONV1D_B,
+        "ssm_x.weight": ROLE_SSM_X_PROJ,
+        "ssm_dt.weight": ROLE_SSM_DT_PROJ_W,
+        "ssm_dt.bias": ROLE_SSM_DT_PROJ_B,
+        "ssm_a.weight": ROLE_SSM_A_LOG,
+        "ssm_d.weight": ROLE_SSM_D_SKIP,
+        "ssm_out.weight": ROLE_SSM_OUT_PROJ,
+    }
+    if sub in layer_map:
+        return layer_map[sub], layer_idx, EXPERT_NONE
+    return ROLE_UNKNOWN, layer_idx, EXPERT_NONE
+
+# ============================================================================
+# Native `.asmie` v1 Writer & C Header Emitter
+# ============================================================================
+
+def pack_vocab_section(vocab):
+    """
+    Pack embedded XIP vocab section matching src/formats/format_native.c:
+      +0  (32B): asmie_file_vocab_header_t
+      +32 (4V) : uint32_t token_offsets[V]
+      +32+4V   : float    token_scores[V]
+      +32+8V   : uint16_t token_lens[V]
+      +32+10V  : char     string_blob[string_blob_bytes] (each piece NUL-terminated)
+      optional : char     merges_blob (newline-delimited + NUL) if n_merges > 0
+    """
+    if not vocab or not vocab.get("tokens"):
+        return b""
+    tokens = vocab["tokens"]
+    vsize = len(tokens)
+    scores = vocab.get("scores") or [0.0] * vsize
+    merges = vocab.get("merges") or []
+    tok_type = vocab.get("type", TOK_SPM)
+    bos_id = vocab.get("bos_id", 1 if vsize > 1 else 0)
+    eos_id = vocab.get("eos_id", 2 if vsize > 2 else 0)
+    pad_id = vocab.get("pad_id", -1)
+    unk_id = vocab.get("unk_id", 0)
+
+    offsets = []
+    lens = []
+    sblob = bytearray()
+    for t in tokens:
+        tb = t.encode("utf-8") if isinstance(t, str) else bytes(t)
+        offsets.append(len(sblob))
+        lens.append(len(tb))
+        sblob.extend(tb)
+        sblob.append(0)
+
+    mblob = bytearray()
+    for m in merges:
+        mb = m.encode("utf-8") if isinstance(m, str) else bytes(m)
+        mblob.extend(mb)
+        mblob.append(ord("\n"))
+    if merges:
+        mblob.append(0)
+
+    vhdr = struct.pack(
+        "<IIiiiiII",
+        tok_type, vsize, bos_id, eos_id, pad_id, unk_id, len(merges), len(sblob)
+    )
+    out = bytearray(vhdr)
+    out.extend(struct.pack(f"<{vsize}I", *offsets))
+    out.extend(struct.pack(f"<{vsize}f", *[float(s) for s in scores[:vsize]]))
+    out.extend(struct.pack(f"<{vsize}H", *lens))
+    out.extend(sblob)
+    out.extend(mblob)
+    return bytes(out)
+
+def build_asmie_v1_bytes(hparams, tensors, vocab=None, tensor_align=64):
+    """
+    Build a complete, 64B-aligned, CRC32-verified `.asmie` v1 binary buffer.
+    Each tensor dict has: role, layer_idx, expert_idx, dtype, flags, ne (list 1..4),
+    data (bytes), and optional name (str).
+    """
+    n_tensors = len(tensors)
+    vocab_bytes = pack_vocab_section(vocab) if vocab else b""
+
+    file_flags = FILE_FLAG_XIP_READY | FILE_FLAG_HAS_CRC32
+    if vocab_bytes:
+        file_flags |= FILE_FLAG_HAS_VOCAB
+    if any(t["dtype"] == DTYPE_TQ1_58_TILE for t in tensors):
+        file_flags |= FILE_FLAG_LUT_PACKED
+
+    cursor = 192 + n_tensors * 64
+    vocab_offset = cursor if vocab_bytes else 0
+    cursor += len(vocab_bytes)
+
+    cursor = align_up(cursor, tensor_align)
+    data_offset = cursor
+
+    placed = []
+    for t in tensors:
+        cursor = align_up(cursor, tensor_align)
+        t_off = cursor
+        t_data = t["data"]
+        cursor += len(t_data)
+        placed.append((t, t_off, len(t_data)))
+    total_file_size = cursor
+
+    hp = struct.pack(
+        "<15I5f12I",
+        hparams.get("arch", ARCH_LLAMA),
+        hparams.get("norm_type", NORM_RMS),
+        hparams.get("act_type", ACT_SWIGLU),
+        hparams.get("rope_mode", ROPE_LLAMA),
+        hparams.get("weight_dtype", DTYPE_F32),
+        hparams.get("model_flags", 0),
+        hparams.get("vocab_size", 0),
+        hparams.get("hidden_size", 0),
+        hparams.get("intermediate_size", 0),
+        hparams.get("n_layers", 0),
+        hparams.get("n_heads", 0),
+        hparams.get("n_kv_heads", hparams.get("n_heads", 0)),
+        hparams.get("head_dim", 0),
+        hparams.get("max_seq_len", 256),
+        hparams.get("rope_dim", hparams.get("head_dim", 0)),
+        float(hparams.get("rope_freq_base", 10000.0)),
+        float(hparams.get("rope_freq_scale", 1.0)),
+        float(hparams.get("norm_eps", 1e-5)),
+        float(hparams.get("attn_logit_softcap", 0.0)),
+        float(hparams.get("final_logit_softcap", 0.0)),
+        hparams.get("sliding_window", 0),
+        hparams.get("kv_lora_rank", 0),
+        hparams.get("q_lora_rank", 0),
+        hparams.get("qk_nope_head_dim", 0),
+        hparams.get("qk_rope_head_dim", 0),
+        hparams.get("v_head_dim", hparams.get("head_dim", 0)),
+        hparams.get("n_experts", 0),
+        hparams.get("n_experts_used", 0),
+        hparams.get("expert_ffn_dim", 0),
+        hparams.get("ssm_d_state", 0),
+        hparams.get("ssm_d_conv", 0),
+        hparams.get("ssm_dt_rank", 0),
+    )
+
+    body = bytearray()
+    body.extend(hp)
+
+    for t, t_off, t_sz in placed:
+        ne = list(t["ne"])
+        n_dims = len(ne)
+        while len(ne) < 4:
+            ne.append(1)
+        tname = t.get("name") or f"r{t['role']}_l{t['layer_idx']}_e{t['expert_idx']}"
+        tflags = t.get("flags", 0)
+        if t["dtype"] == DTYPE_TQ1_58_TILE:
+            tflags |= TENSOR_FLAG_LUT_TILED
+        desc = struct.pack(
+            "<QHHHH6I3Q",
+            fnv1a_64(tname),
+            t["role"],
+            t["layer_idx"],
+            t["expert_idx"],
+            t["dtype"],
+            tflags,
+            n_dims,
+            ne[0], ne[1], ne[2], ne[3],
+            t_off,
+            t_sz,
+            0,
+        )
+        body.extend(desc)
+
+    if vocab_bytes:
+        body.extend(vocab_bytes)
+
+    for t, t_off, _ in placed:
+        cur_file_off = 64 + len(body)
+        if t_off > cur_file_off:
+            body.extend(b"\x00" * (t_off - cur_file_off))
+        body.extend(t["data"])
+
+    crc32 = zlib.crc32(body) & 0xFFFFFFFF
+    hdr = struct.pack(
+        "<4sHHIIIIIIQIIQQ",
+        b"ASMI",
+        1,
+        64,
+        file_flags,
+        tensor_align,
+        n_tensors,
+        64,
+        192,
+        crc32,
+        vocab_offset,
+        len(vocab_bytes),
+        128,
+        data_offset,
+        total_file_size,
+    )
+    assert len(hdr) == 64 and len(hdr) + len(body) == total_file_size
+    return bytes(hdr) + bytes(body)
+
+def emit_c_header(blob, out_path, symbol="asmie_micro_llm_blob", align=16):
+    guard = os.path.basename(out_path).upper().replace(".", "_").replace("-", "_")
+    lines = [
+        "/* Auto-generated by ASMIE tools/convert_to_asmie.py — XIP Flash Model Blob */",
+        f"#ifndef {guard}",
+        f"#define {guard}",
+        "",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "",
+        f"#define {symbol.upper()}_SIZE ((size_t){len(blob)}U)",
+        "",
+        "#if defined(__GNUC__) || defined(__clang__)",
+        f"static const uint8_t {symbol}[{len(blob)}] __attribute__((aligned({align}))) = {{",
+        "#else",
+        f"static const uint8_t {symbol}[{len(blob)}] = {{",
+        "#endif",
+    ]
+    for i in range(0, len(blob), 16):
+        chunk = blob[i : i + 16]
+        hex_str = ", ".join(f"0x{b:02X}U" for b in chunk)
+        comma = "," if (i + 16 < len(blob)) else ""
+        lines.append(f"    {hex_str}{comma}")
+    lines.extend([
+        "};",
+        "",
+        f"#endif /* {guard} */",
+        "",
+    ])
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+# ============================================================================
+# Input Format Readers (GGUF, SafeTensors, ONNX, llama2.c, .asmie)
+# ============================================================================
+
+def _read_tokenizer_file(path, expected_vocab=0):
+    with open(path, "rb") as f:
+        raw = f.read()
+    stripped = raw.lstrip()
+    if stripped.startswith(b"{"):
+        obj = json.loads(raw.decode("utf-8"))
+        model = obj.get("model", {})
+        vmap = model.get("vocab", {})
+        max_id = max(vmap.values()) + 1 if vmap else 0
+        tokens = [""] * max_id
+        scores = [0.0] * max_id
+        for piece, tid in vmap.items():
+            tokens[tid] = piece
+            scores[tid] = -float(tid)
+        merges_raw = model.get("merges", [])
+        merges = [" ".join(m) if isinstance(m, list) else str(m) for m in merges_raw]
+        mtype = model.get("type", "BPE").lower()
+        ttype = TOK_WORDPIECE if mtype == "wordpiece" else (TOK_SPM if mtype == "unigram" else TOK_BPE)
+        return {
+            "type": ttype,
+            "tokens": tokens,
+            "scores": scores,
+            "merges": merges,
+            "bos_id": 1 if max_id > 1 else 0,
+            "eos_id": 2 if max_id > 2 else 0,
+            "pad_id": -1,
+            "unk_id": 0,
+        }
+    # Karpathy tokenizer.bin
+    pos = 4
+    tokens = []
+    scores = []
+    while pos < len(raw):
+        if expected_vocab > 0 and len(tokens) >= expected_vocab:
+            break
+        score, tlen = struct.unpack_from("<fi", raw, pos)
+        pos += 8
+        piece = raw[pos : pos + tlen]
+        pos += tlen
+        tokens.append(piece)
+        scores.append(score)
+    return {
+        "type": TOK_SPM,
+        "tokens": tokens,
+        "scores": scores,
+        "merges": [],
+        "bos_id": 1 if len(tokens) > 1 else 0,
+        "eos_id": 2 if len(tokens) > 2 else 0,
+        "pad_id": -1,
+        "unk_id": 0,
+    }
+
+def _read_config_json(path):
+    with open(path, "r", encoding="utf-8") as f:
+        j = json.load(f)
+    arch_map = {
+        "llama": ARCH_LLAMA, "mistral": ARCH_LLAMA, "qwen2": ARCH_QWEN2,
+        "gemma": ARCH_GEMMA, "gemma2": ARCH_GEMMA, "phi3": ARCH_PHI3,
+        "gpt2": ARCH_GPT2, "bitnet": ARCH_BITNET, "deepseek_v2": ARCH_DEEPSEEK_MLA,
+        "deepseek_v3": ARCH_DEEPSEEK_MLA, "mixtral": ARCH_MIXTRAL_MOE,
+        "mamba": ARCH_MAMBA, "rwkv": ARCH_RWKV,
+    }
+    hp = {
+        "arch": arch_map.get(str(j.get("model_type", "llama")).lower(), ARCH_LLAMA),
+        "norm_type": NORM_RMS,
+        "act_type": ACT_SWIGLU,
+        "rope_mode": ROPE_LLAMA,
+        "model_flags": MODEL_FLAG_TIE_EMBEDDINGS if j.get("tie_word_embeddings", False) else 0,
+        "vocab_size": int(j.get("vocab_size", 0)),
+        "hidden_size": int(j.get("hidden_size", j.get("n_embd", 0))),
+        "intermediate_size": int(j.get("intermediate_size", j.get("n_inner", 0))),
+        "n_layers": int(j.get("num_hidden_layers", j.get("n_layer", 0))),
+        "n_heads": int(j.get("num_attention_heads", j.get("n_head", 0))),
+        "n_kv_heads": int(j.get("num_key_value_heads", j.get("num_attention_heads", 0))),
+        "head_dim": int(j.get("head_dim", 0)),
+        "max_seq_len": int(j.get("max_position_embeddings", j.get("n_positions", 2048))),
+        "rope_freq_base": float(j.get("rope_theta", 10000.0)),
+        "norm_eps": float(j.get("rms_norm_eps", j.get("layer_norm_epsilon", 1e-5))),
+    }
+    if hp["head_dim"] == 0 and hp["n_heads"] > 0:
+        hp["head_dim"] = hp["hidden_size"] // hp["n_heads"]
+    hp["rope_dim"] = hp["head_dim"]
+    hp["v_head_dim"] = hp["head_dim"]
+    return hp
+
+def load_asmie_input(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    hdr = struct.unpack_from("<4sHHIIIIIIQIIQQ", raw, 0)
+    assert hdr[0] == b"ASMI", "Invalid .asmie magic"
+    _, _, _, flags, _, n_tensors, hp_off, tt_off, _, v_off, v_sz, _, _, _ = hdr
+    hp_vals = struct.unpack_from("<15I5f12I", raw, hp_off)
+    hp = {
+        "arch": hp_vals[0], "norm_type": hp_vals[1], "act_type": hp_vals[2],
+        "rope_mode": hp_vals[3], "weight_dtype": hp_vals[4], "model_flags": hp_vals[5],
+        "vocab_size": hp_vals[6], "hidden_size": hp_vals[7], "intermediate_size": hp_vals[8],
+        "n_layers": hp_vals[9], "n_heads": hp_vals[10], "n_kv_heads": hp_vals[11],
+        "head_dim": hp_vals[12], "max_seq_len": hp_vals[13], "rope_dim": hp_vals[14],
+        "rope_freq_base": hp_vals[15], "rope_freq_scale": hp_vals[16], "norm_eps": hp_vals[17],
+        "attn_logit_softcap": hp_vals[18], "final_logit_softcap": hp_vals[19],
+        "sliding_window": hp_vals[20], "kv_lora_rank": hp_vals[21], "q_lora_rank": hp_vals[22],
+        "qk_nope_head_dim": hp_vals[23], "qk_rope_head_dim": hp_vals[24], "v_head_dim": hp_vals[25],
+        "n_experts": hp_vals[26], "n_experts_used": hp_vals[27], "expert_ffn_dim": hp_vals[28],
+        "ssm_d_state": hp_vals[29], "ssm_d_conv": hp_vals[30], "ssm_dt_rank": hp_vals[31],
+    }
+    vocab = None
+    if (flags & FILE_FLAG_HAS_VOCAB) and v_off > 0 and v_sz >= 32:
+        vh = struct.unpack_from("<IIiiiiII", raw, v_off)
+        ttype, vsize, bos_id, eos_id, pad_id, unk_id, n_merges, sblob_sz = vh
+        offs = struct.unpack_from(f"<{vsize}I", raw, v_off + 32)
+        scores = list(struct.unpack_from(f"<{vsize}f", raw, v_off + 32 + 4 * vsize))
+        lens = struct.unpack_from(f"<{vsize}H", raw, v_off + 32 + 8 * vsize)
+        sbase = v_off + 32 + 10 * vsize
+        tokens = [raw[sbase + offs[i] : sbase + offs[i] + lens[i]] for i in range(vsize)]
+        merges = []
+        if n_merges > 0 and sbase + sblob_sz < v_off + v_sz:
+            mraw = raw[sbase + sblob_sz : v_off + v_sz].rstrip(b"\x00").decode("utf-8", errors="ignore")
+            merges = [ln for ln in mraw.split("\n") if ln]
+        vocab = {
+            "type": ttype, "tokens": tokens, "scores": scores, "merges": merges,
+            "bos_id": bos_id, "eos_id": eos_id, "pad_id": pad_id, "unk_id": unk_id,
+        }
+    tensors = []
+    for i in range(n_tensors):
+        td = struct.unpack_from("<QHHHH6I3Q", raw, tt_off + i * 64)
+        _, role, lidx, eidx, dtype, tflags, nd, ne0, ne1, ne2, ne3, doff, dsz, _ = td
+        ne = [ne0, ne1, ne2, ne3][:nd]
+        tensors.append({
+            "role": role, "layer_idx": lidx, "expert_idx": eidx,
+            "dtype": dtype, "flags": tflags, "ne": ne,
+            "data": raw[doff : doff + dsz],
+        })
+    return hp, tensors, vocab
+
+def load_gguf_input(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    assert raw[:4] == b"GGUF", "Not a GGUF file"
+    version, n_tensors, n_kv = struct.unpack_from("<IQQ", raw, 4)
+    assert version in (2, 3), f"Unsupported GGUF version {version}"
+    pos = 24
+
+    def rd_str():
+        nonlocal pos
+        slen = struct.unpack_from("<Q", raw, pos)[0]
+        pos += 8
+        b = raw[pos : pos + slen]
+        pos += slen
+        return b
+
+    scalar_fmt = {
+        0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i",
+        6: "<f", 7: "<B", 10: "<Q", 11: "<q", 12: "<d",
+    }
+
+    def rd_val(vt):
+        nonlocal pos
+        if vt in scalar_fmt:
+            fmt = scalar_fmt[vt]
+            v = struct.unpack_from(fmt, raw, pos)[0]
+            pos += struct.calcsize(fmt)
+            return v
+        if vt == 8:
+            return rd_str()
+        if vt == 9:
+            et, cnt = struct.unpack_from("<IQ", raw, pos)
+            pos += 12
+            return [rd_val(et) for _ in range(cnt)]
+        raise ValueError(f"Unknown GGUF value type {vt}")
+
+    kv = {}
+    for _ in range(n_kv):
+        k = rd_str().decode("utf-8")
+        vt = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        kv[k] = rd_val(vt)
+
+    alignment = int(kv.get("general.alignment", 32))
+    arch_name = kv.get("general.architecture", b"llama").decode("utf-8")
+    arch_map = {
+        "llama": ARCH_LLAMA, "qwen2": ARCH_QWEN2, "gemma": ARCH_GEMMA,
+        "gemma2": ARCH_GEMMA, "phi3": ARCH_PHI3, "gpt2": ARCH_GPT2,
+        "bitnet": ARCH_BITNET, "deepseek2": ARCH_DEEPSEEK_MLA,
+        "mixtral": ARCH_MIXTRAL_MOE, "mamba": ARCH_MAMBA, "rwkv": ARCH_RWKV,
+    }
+    hp = {
+        "arch": arch_map.get(arch_name, ARCH_LLAMA),
+        "norm_type": NORM_RMS,
+        "act_type": ACT_SWIGLU,
+        "rope_mode": ROPE_LLAMA,
+        "model_flags": 0,
+        "n_layers": int(kv.get(f"{arch_name}.block_count", 0)),
+        "hidden_size": int(kv.get(f"{arch_name}.embedding_length", 0)),
+        "intermediate_size": int(kv.get(f"{arch_name}.feed_forward_length", 0)),
+        "n_heads": int(kv.get(f"{arch_name}.attention.head_count", 0)),
+        "n_kv_heads": int(kv.get(f"{arch_name}.attention.head_count_kv",
+                                 kv.get(f"{arch_name}.attention.head_count", 0))),
+        "max_seq_len": int(kv.get(f"{arch_name}.context_length", 2048)),
+        "rope_freq_base": float(kv.get(f"{arch_name}.rope.freq_base", 10000.0)),
+        "norm_eps": float(kv.get(f"{arch_name}.attention.layer_norm_rms_epsilon", 1e-5)),
+        "vocab_size": int(kv.get(f"{arch_name}.vocab_size", 0)),
+    }
+    if hp["n_heads"] > 0:
+        hp["head_dim"] = int(kv.get(f"{arch_name}.attention.key_length",
+                                    hp["hidden_size"] // hp["n_heads"]))
+    hp["rope_dim"] = int(kv.get(f"{arch_name}.rope.dimension_count", hp.get("head_dim", 0)))
+    hp["v_head_dim"] = int(kv.get(f"{arch_name}.attention.value_length", hp.get("head_dim", 0)))
+
+    vocab = None
+    if "tokenizer.ggml.tokens" in kv:
+        toks = kv["tokenizer.ggml.tokens"]
+        tmod = kv.get("tokenizer.ggml.model", b"llama").decode("utf-8").lower()
+        ttype = TOK_BPE if tmod == "gpt2" else (TOK_WORDPIECE if tmod == "bert" else TOK_SPM)
+        vocab = {
+            "type": ttype,
+            "tokens": toks,
+            "scores": kv.get("tokenizer.ggml.scores", [0.0] * len(toks)),
+            "merges": kv.get("tokenizer.ggml.merges", []),
+            "bos_id": int(kv.get("tokenizer.ggml.bos_token_id", 1)),
+            "eos_id": int(kv.get("tokenizer.ggml.eos_token_id", 2)),
+            "pad_id": int(kv.get("tokenizer.ggml.padding_token_id", -1)),
+            "unk_id": int(kv.get("tokenizer.ggml.unknown_token_id", 0)),
+        }
+        if hp["vocab_size"] == 0:
+            hp["vocab_size"] = len(toks)
+
+    ggml_to_asmie = {
+        0: (DTYPE_F32, 1, 4), 1: (DTYPE_F16, 1, 2), 2: (DTYPE_Q4_0, 32, 18),
+        3: (DTYPE_Q4_1, 32, 20), 8: (DTYPE_Q8_0, 32, 34), 12: (DTYPE_Q4_K, 256, 144),
+        14: (DTYPE_Q6_K, 256, 210), 24: (DTYPE_I8, 1, 1), 30: (DTYPE_BF16, 1, 2),
+        34: (DTYPE_TQ1_0, 256, 54), 35: (DTYPE_TQ2_0, 256, 66),
+    }
+
+    tinfos = []
+    for _ in range(n_tensors):
+        tname = rd_str().decode("utf-8")
+        nd = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        ne = list(struct.unpack_from(f"<{nd}Q", raw, pos))
+        pos += 8 * nd
+        gtype, rel_off = struct.unpack_from("<IQ", raw, pos)
+        pos += 12
+        tinfos.append((tname, ne, gtype, rel_off))
+
+    data_start = align_up(pos, alignment)
+    tensors = []
+    has_lm_head = False
+    for tname, ne, gtype, rel_off in tinfos:
+        role, lidx, eidx = map_tensor_name_to_role(tname)
+        if role == ROLE_UNKNOWN:
+            continue
+        if role == ROLE_LM_HEAD:
+            has_lm_head = True
+        dt, be, bb = ggml_to_asmie[gtype]
+        row_b = ((ne[0] + be - 1) // be) * bb
+        n_rows = 1
+        for d in ne[1:]:
+            n_rows *= d
+        nbytes = row_b * n_rows
+        abs_off = data_start + rel_off
+        tensors.append({
+            "name": tname, "role": role, "layer_idx": lidx, "expert_idx": eidx,
+            "dtype": dt, "flags": 0, "ne": [int(x) for x in ne],
+            "data": raw[abs_off : abs_off + nbytes],
+        })
+    if not has_lm_head:
+        hp["model_flags"] |= MODEL_FLAG_TIE_EMBEDDINGS
+    return hp, tensors, vocab
+
+def load_safetensors_input(path, config_path=None, tokenizer_path=None):
+    with open(path, "rb") as f:
+        raw = f.read()
+    hdr_len = struct.unpack_from("<Q", raw, 0)[0]
+    hdr = json.loads(raw[8 : 8 + hdr_len].decode("utf-8"))
+    data_base = 8 + hdr_len
+    dmap = {
+        "F32": DTYPE_F32, "F16": DTYPE_F16, "BF16": DTYPE_BF16,
+        "I8": DTYPE_I8, "U8": DTYPE_U8, "I16": DTYPE_I16, "I32": DTYPE_I32,
+    }
+    base_dir = os.path.dirname(os.path.abspath(path))
+    if not config_path:
+        cand = os.path.join(base_dir, "config.json")
+        if os.path.exists(cand):
+            config_path = cand
+    hp = _read_config_json(config_path) if config_path else {"arch": ARCH_LLAMA}
+    tensors = []
+    has_lm_head = False
+    for name, info in hdr.items():
+        if name == "__metadata__":
+            continue
+        role, lidx, eidx = map_tensor_name_to_role(name)
+        if role == ROLE_UNKNOWN:
+            continue
+        if role == ROLE_LM_HEAD:
+            has_lm_head = True
+        dt = dmap[info["dtype"]]
+        shape = info["shape"]
+        ne = list(reversed(shape)) if shape else [1]
+        s0, s1 = info["data_offsets"]
+        tensors.append({
+            "name": name, "role": role, "layer_idx": lidx, "expert_idx": eidx,
+            "dtype": dt, "flags": 0, "ne": ne,
+            "data": raw[data_base + s0 : data_base + s1],
+        })
+    if not has_lm_head:
+        hp["model_flags"] = hp.get("model_flags", 0) | MODEL_FLAG_TIE_EMBEDDINGS
+
+    vocab = None
+    if not tokenizer_path:
+        for cand_name in ("tokenizer.json", "tokenizer.bin"):
+            cand = os.path.join(base_dir, cand_name)
+            if os.path.exists(cand):
+                tokenizer_path = cand
+                break
+    if tokenizer_path:
+        vocab = _read_tokenizer_file(tokenizer_path, hp.get("vocab_size", 0))
+    return hp, tensors, vocab
+
+def _pb_read_varint(buf, pos):
+    val = 0
+    shift = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+
+def _pb_skip(buf, pos, wt):
+    if wt == 0:
+        _, pos = _pb_read_varint(buf, pos)
+        return pos
+    if wt == 1:
+        return pos + 8
+    if wt == 2:
+        ln, pos = _pb_read_varint(buf, pos)
+        return pos + ln
+    if wt == 5:
+        return pos + 4
+    raise ValueError(f"Bad protobuf wire type {wt}")
+
+def load_onnx_input(path, config_path=None, tokenizer_path=None):
+    with open(path, "rb") as f:
+        raw = f.read()
+    pos, end = 0, len(raw)
+    onnx_dmap = {1: DTYPE_F32, 2: DTYPE_U8, 3: DTYPE_I8, 5: DTYPE_I16, 6: DTYPE_I32, 10: DTYPE_F16, 16: DTYPE_BF16}
+    meta = {}
+    tensors = []
+    has_lm_head = False
+
+    def parse_kv(s, e):
+        k = v = ""
+        while s < e:
+            tag, s = _pb_read_varint(raw, s)
+            fn, wt = tag >> 3, tag & 7
+            if wt == 2 and fn in (1, 2):
+                ln, s = _pb_read_varint(raw, s)
+                txt = raw[s : s + ln].decode("utf-8", errors="ignore")
+                s += ln
+                if fn == 1: k = txt
+                else: v = txt
+            else:
+                s = _pb_skip(raw, s, wt)
+        return k, v
+
+    def parse_tensor(s, e):
+        dims = []
+        dt = 0
+        name = ""
+        rdata = None
+        fdata = []
+        while s < e:
+            tag, s = _pb_read_varint(raw, s)
+            fn, wt = tag >> 3, tag & 7
+            if fn == 1 and wt == 0:
+                dv, s = _pb_read_varint(raw, s)
+                dims.append(int(dv))
+            elif fn == 1 and wt == 2:
+                ln, s = _pb_read_varint(raw, s)
+                pe = s + ln
+                while s < pe:
+                    dv, s = _pb_read_varint(raw, s)
+                    dims.append(int(dv))
+            elif fn == 2 and wt == 0:
+                dt, s = _pb_read_varint(raw, s)
+            elif fn == 4 and wt == 2:
+                ln, s = _pb_read_varint(raw, s)
+                rdata = raw[s : s + ln]
+                s += ln
+            elif fn == 4 and wt == 5:
+                fdata.append(struct.unpack_from("<f", raw, s)[0])
+                s += 4
+            elif fn == 8 and wt == 2:
+                ln, s = _pb_read_varint(raw, s)
+                name = raw[s : s + ln].decode("utf-8")
+                s += ln
+            elif fn == 9 and wt == 2:
+                ln, s = _pb_read_varint(raw, s)
+                rdata = raw[s : s + ln]
+                s += ln
+            else:
+                s = _pb_skip(raw, s, wt)
+        if rdata is None and fdata:
+            rdata = quantize_f32_bytes(fdata)
+        return name, dims, dt, rdata
+
+    while pos < end:
+        tag, pos = _pb_read_varint(raw, pos)
+        fn, wt = tag >> 3, tag & 7
+        if fn == 7 and wt == 2:
+            glen, pos = _pb_read_varint(raw, pos)
+            ge = pos + glen
+            gp = pos
+            while gp < ge:
+                gtag, gp = _pb_read_varint(raw, gp)
+                gfn, gwt = gtag >> 3, gtag & 7
+                if gfn == 5 and gwt == 2:
+                    tlen, gp = _pb_read_varint(raw, gp)
+                    tname, dims, odt, rdata = parse_tensor(gp, gp + tlen)
+                    gp += tlen
+                    role, lidx, eidx = map_tensor_name_to_role(tname)
+                    if role != ROLE_UNKNOWN and odt in onnx_dmap and rdata is not None:
+                        if role == ROLE_LM_HEAD:
+                            has_lm_head = True
+                        tensors.append({
+                            "name": tname, "role": role, "layer_idx": lidx, "expert_idx": eidx,
+                            "dtype": onnx_dmap[odt], "flags": 0,
+                            "ne": list(reversed(dims)) if dims else [1],
+                            "data": rdata,
+                        })
+                else:
+                    gp = _pb_skip(raw, gp, gwt)
+            pos = ge
+        elif fn == 14 and wt == 2:
+            mlen, pos = _pb_read_varint(raw, pos)
+            k, v = parse_kv(pos, pos + mlen)
+            meta[k] = v
+            pos += mlen
+        else:
+            pos = _pb_skip(raw, pos, wt)
+
+    base_dir = os.path.dirname(os.path.abspath(path))
+    if not config_path:
+        cand = os.path.join(base_dir, "config.json")
+        if os.path.exists(cand):
+            config_path = cand
+    hp = _read_config_json(config_path) if config_path else {"arch": ARCH_LLAMA}
+    for k_src, k_dst in (("hidden_size", "hidden_size"), ("intermediate_size", "intermediate_size"),
+                         ("num_hidden_layers", "n_layers"), ("num_attention_heads", "n_heads"),
+                         ("num_key_value_heads", "n_kv_heads"), ("vocab_size", "vocab_size"),
+                         ("max_seq_len", "max_seq_len")):
+        if k_src in meta and hp.get(k_dst, 0) == 0:
+            hp[k_dst] = int(meta[k_src])
+    if hp.get("head_dim", 0) == 0 and hp.get("n_heads", 0) > 0:
+        hp["head_dim"] = hp["hidden_size"] // hp["n_heads"]
+        hp["rope_dim"] = hp["head_dim"]
+        hp["v_head_dim"] = hp["head_dim"]
+    if not has_lm_head:
+        hp["model_flags"] = hp.get("model_flags", 0) | MODEL_FLAG_TIE_EMBEDDINGS
+
+    vocab = None
+    if not tokenizer_path:
+        for cand_name in ("tokenizer.json", "tokenizer.bin"):
+            cand = os.path.join(base_dir, cand_name)
+            if os.path.exists(cand):
+                tokenizer_path = cand
+                break
+    if tokenizer_path:
+        vocab = _read_tokenizer_file(tokenizer_path, hp.get("vocab_size", 0))
+    return hp, tensors, vocab
+
+def load_llama2c_input(path, tokenizer_path=None):
+    with open(path, "rb") as f:
+        raw = f.read()
+    magic = struct.unpack_from("<I", raw, 0)[0]
+    if len(raw) >= 256 and magic == 0x616B3432:
+        version, dim, hdim, n_layers, n_heads, n_kv, vocab_size, seq_len = struct.unpack_from("<8i", raw, 4)
+        shared = raw[36] != 0
+        group_size = struct.unpack_from("<i", raw, 37)[0] if version == 2 else 64
+        off = 256
+    else:
+        version = 0
+        dim, hdim, n_layers, n_heads, n_kv, vraw, seq_len = struct.unpack_from("<7i", raw, 0)
+        shared = vraw > 0
+        vocab_size = abs(vraw)
+        group_size = 64
+        off = 28
+
+    head_dim = dim // n_heads
+    kv_dim = head_dim * n_kv
+    hp = {
+        "arch": ARCH_LLAMA, "norm_type": NORM_RMS, "act_type": ACT_SWIGLU, "rope_mode": ROPE_LLAMA,
+        "weight_dtype": DTYPE_Q8_0 if version == 2 else DTYPE_F32,
+        "model_flags": MODEL_FLAG_TIE_EMBEDDINGS if shared else 0,
+        "vocab_size": vocab_size, "hidden_size": dim, "intermediate_size": hdim,
+        "n_layers": n_layers, "n_heads": n_heads, "n_kv_heads": n_kv,
+        "head_dim": head_dim, "v_head_dim": head_dim, "rope_dim": head_dim,
+        "max_seq_len": seq_len, "rope_freq_base": 10000.0, "rope_freq_scale": 1.0, "norm_eps": 1e-5,
+    }
+    tensors = []
+    if version in (0, 1):
+        def take_f32(role, lidx, ne):
+            nonlocal off
+            n = 1
+            for d in ne:
+                n *= d
+            nb = n * 4
+            tensors.append({"role": role, "layer_idx": lidx, "expert_idx": EXPERT_NONE,
+                            "dtype": DTYPE_F32, "flags": 0, "ne": ne, "data": raw[off : off + nb]})
+            off += nb
+
+        take_f32(ROLE_TOK_EMB, LAYER_NONE, [dim, vocab_size])
+        for l in range(n_layers): take_f32(ROLE_ATTN_NORM_W, l, [dim])
+        for l in range(n_layers): take_f32(ROLE_ATTN_WQ, l, [dim, dim])
+        for l in range(n_layers): take_f32(ROLE_ATTN_WK, l, [dim, kv_dim])
+        for l in range(n_layers): take_f32(ROLE_ATTN_WV, l, [dim, kv_dim])
+        for l in range(n_layers): take_f32(ROLE_ATTN_WO, l, [dim, dim])
+        for l in range(n_layers): take_f32(ROLE_FFN_NORM_W, l, [dim])
+        for l in range(n_layers): take_f32(ROLE_FFN_W_GATE, l, [dim, hdim])
+        for l in range(n_layers): take_f32(ROLE_FFN_W_DOWN, l, [hdim, dim])
+        for l in range(n_layers): take_f32(ROLE_FFN_W_UP, l, [dim, hdim])
+        take_f32(ROLE_OUT_NORM_W, LAYER_NONE, [dim])
+        if not shared:
+            fc_bytes = seq_len * head_dim * 4
+            emb_bytes = vocab_size * dim * 4
+            if version == 0 and len(raw) >= off + fc_bytes + emb_bytes:
+                off += fc_bytes
+            take_f32(ROLE_LM_HEAD, LAYER_NONE, [dim, vocab_size])
+    else:
+        # v2 Q8_0 -> dequantize to F32 intermediate for uniform conversion
+        def take_f32(role, lidx, ne):
+            nonlocal off
+            nb = ne[0] * 4
+            tensors.append({"role": role, "layer_idx": lidx, "expert_idx": EXPERT_NONE,
+                            "dtype": DTYPE_F32, "flags": 0, "ne": ne, "data": raw[off : off + nb]})
+            off += nb
+
+        def take_v2_q8(role, lidx, cols, rows):
+            nonlocal off
+            n = rows * cols
+            ng = n // group_size
+            q_bytes = raw[off : off + n]
+            off += n
+            scales = struct.unpack_from(f"<{ng}f", raw, off)
+            off += ng * 4
+            vals = [((q_bytes[i] - 256 if q_bytes[i] >= 128 else q_bytes[i]) * scales[i // group_size])
+                    for i in range(n)]
+            tensors.append({"role": role, "layer_idx": lidx, "expert_idx": EXPERT_NONE,
+                            "dtype": DTYPE_F32, "flags": 0, "ne": [cols, rows],
+                            "data": quantize_f32_bytes(vals)})
+
+        for l in range(n_layers): take_f32(ROLE_ATTN_NORM_W, l, [dim])
+        for l in range(n_layers): take_f32(ROLE_FFN_NORM_W, l, [dim])
+        take_f32(ROLE_OUT_NORM_W, LAYER_NONE, [dim])
+        take_v2_q8(ROLE_TOK_EMB, LAYER_NONE, dim, vocab_size)
+        for l in range(n_layers): take_v2_q8(ROLE_ATTN_WQ, l, dim, dim)
+        for l in range(n_layers): take_v2_q8(ROLE_ATTN_WK, l, dim, kv_dim)
+        for l in range(n_layers): take_v2_q8(ROLE_ATTN_WV, l, dim, kv_dim)
+        for l in range(n_layers): take_v2_q8(ROLE_ATTN_WO, l, dim, dim)
+        for l in range(n_layers): take_v2_q8(ROLE_FFN_W_GATE, l, dim, hdim)
+        for l in range(n_layers): take_v2_q8(ROLE_FFN_W_DOWN, l, hdim, dim)
+        for l in range(n_layers): take_v2_q8(ROLE_FFN_W_UP, l, dim, hdim)
+        if not shared:
+            take_v2_q8(ROLE_LM_HEAD, LAYER_NONE, dim, vocab_size)
+
+    vocab = None
+    base_dir = os.path.dirname(os.path.abspath(path))
+    if not tokenizer_path:
+        for cand_name in ("tokenizer.bin", "tokenizer.json"):
+            cand = os.path.join(base_dir, cand_name)
+            if os.path.exists(cand):
+                tokenizer_path = cand
+                break
+    if tokenizer_path:
+        vocab = _read_tokenizer_file(tokenizer_path, vocab_size)
+    return hp, tensors, vocab
+
+def detect_format(path):
+    with open(path, "rb") as f:
+        hdr = f.read(64)
+    if hdr[:4] == b"ASMI":
+        return "asmie"
+    if hdr[:4] == b"GGUF":
+        return "gguf"
+    if len(hdr) >= 4 and struct.unpack_from("<I", hdr, 0)[0] == 0x616B3432:
+        return "llama2c"
+    if len(hdr) >= 10:
+        st_len = struct.unpack_from("<Q", hdr, 0)[0]
+        if 2 <= st_len < (1 << 28) and hdr[8:9].lstrip().startswith(b"{"):
+            return "safetensors"
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".onnx":
+        return "onnx"
+    if ext == ".bin":
+        return "llama2c"
+    if ext == ".safetensors":
+        return "safetensors"
+    if ext == ".gguf":
+        return "gguf"
+    if ext == ".asmie":
+        return "asmie"
+    return "onnx"
+
+# ============================================================================
+# Conversion Pipeline
+# ============================================================================
+
+def convert_tensors(tensors, target_dtype, emb_dtype=None, tile_tq1_58=True):
+    dt_map = {
+        "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,
+        "q4_0": DTYPE_Q4_0, "tq1_58": DTYPE_TQ1_58_TILE if tile_tq1_58 else DTYPE_TQ1_58,
+    }
+    want_dt = dt_map[target_dtype]
+    want_emb_dt = dt_map[emb_dtype] if emb_dtype else (
+        DTYPE_Q8_0 if want_dt in (DTYPE_TQ1_58_TILE, DTYPE_TQ1_58) else want_dt
+    )
+    out = []
+    for t in tensors:
+        role = t["role"]
+        ne = t["ne"]
+        # Always preserve 1D norms & biases in FP32
+        if role in NORM_OR_BIAS_ROLES or len(ne) == 1:
+            if t["dtype"] == DTYPE_F32:
+                out.append(dict(t))
+            else:
+                vals = dequantize_to_f32(t["data"], t["dtype"], ne)
+                nt = dict(t)
+                nt["dtype"] = DTYPE_F32
+                nt["flags"] = 0
+                nt["data"] = quantize_f32_bytes(vals)
+                out.append(nt)
+            continue
+
+        dst_dt = want_emb_dt if role in (ROLE_TOK_EMB, ROLE_LM_HEAD) else want_dt
+        # Fallback if K dimension doesn't divide block size cleanly
+        k_dim = ne[0]
+        m_dim = ne[1] if len(ne) >= 2 else 1
+        if dst_dt in (DTYPE_TQ1_58_TILE, DTYPE_TQ1_58) and (k_dim % 128 != 0):
+            dst_dt = DTYPE_Q4_0 if (k_dim % 32 == 0) else DTYPE_F16
+        elif dst_dt in (DTYPE_Q8_0, DTYPE_Q4_0) and (k_dim % 32 != 0):
+            dst_dt = DTYPE_F16
+
+        if t["dtype"] == dst_dt:
+            out.append(dict(t))
+            continue
+
+        vals = dequantize_to_f32(t["data"], t["dtype"], ne)
+        nt = dict(t)
+        nt["dtype"] = dst_dt
+        nt["flags"] = TENSOR_FLAG_LUT_TILED if dst_dt == DTYPE_TQ1_58_TILE else 0
+        if dst_dt == DTYPE_F32:
+            nt["data"] = quantize_f32_bytes(vals)
+        elif dst_dt == DTYPE_F16:
+            nt["data"] = quantize_f16_bytes(vals)
+        elif dst_dt == DTYPE_Q8_0:
+            nt["data"] = quantize_q8_0(vals, k_dim)
+        elif dst_dt == DTYPE_Q4_0:
+            nt["data"] = quantize_q4_0(vals, k_dim)
+        elif dst_dt == DTYPE_TQ1_58:
+            nt["data"] = quantize_tq1_58_rowmajor(vals, k_dim)
+        elif dst_dt == DTYPE_TQ1_58_TILE:
+            nt["data"] = quantize_tq1_58_tiles(vals, m_dim, k_dim)
+        out.append(nt)
+    return out
+
+def main():
+    ap = argparse.ArgumentParser(description="ASMIE Zero-Dependency Universal Model Converter -> .asmie v1")
+    ap.add_argument("input", help="Input model file (.gguf, .safetensors, .onnx, .bin, .asmie)")
+    ap.add_argument("-o", "--output", required=True, help="Output .asmie file path")
+    ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "q8_0", "q4_0", "tq1_58"],
+                    help="Target linear weight dtype (default: f32)")
+    ap.add_argument("--emb-dtype", default=None, choices=["f32", "f16", "q8_0", "q4_0"],
+                    help="Optional override dtype for embeddings / lm_head")
+    ap.add_argument("--no-tile", action="store_true",
+                    help="Store TQ1_58 row-major (34B/128) instead of 16x128 LUT tiles (544B)")
+    ap.add_argument("--align", type=int, default=64, help="Tensor payload alignment in bytes (default: 64)")
+    ap.add_argument("--config", default=None, help="Companion config.json (SafeTensors/ONNX)")
+    ap.add_argument("--tokenizer", default=None, help="Companion tokenizer.bin / tokenizer.json")
+    ap.add_argument("--input-format", default="auto",
+                    choices=["auto", "asmie", "gguf", "safetensors", "onnx", "llama2c"])
+    ap.add_argument("--emit-c-header", default=None,
+                    help="Also emit an XIP Flash C header (const uint8_t ...[]) to this path")
+    ap.add_argument("--c-symbol", default="asmie_micro_llm_blob",
+                    help="C array symbol name for --emit-c-header")
+    args = ap.parse_args()
+
+    fmt = detect_format(args.input) if args.input_format == "auto" else args.input_format
+    if fmt == "asmie":
+        hp, tensors, vocab = load_asmie_input(args.input)
+    elif fmt == "gguf":
+        hp, tensors, vocab = load_gguf_input(args.input)
+    elif fmt == "safetensors":
+        hp, tensors, vocab = load_safetensors_input(args.input, args.config, args.tokenizer)
+    elif fmt == "onnx":
+        hp, tensors, vocab = load_onnx_input(args.input, args.config, args.tokenizer)
+    elif fmt == "llama2c":
+        hp, tensors, vocab = load_llama2c_input(args.input, args.tokenizer)
+    else:
+        raise ValueError(f"Unsupported input format: {fmt}")
+
+    conv_tensors = convert_tensors(tensors, args.dtype, args.emb_dtype, tile_tq1_58=not args.no_tile)
+    dt_ids = {
+        "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,
+        "q4_0": DTYPE_Q4_0, "tq1_58": DTYPE_TQ1_58 if args.no_tile else DTYPE_TQ1_58_TILE,
+    }
+    hp["weight_dtype"] = dt_ids[args.dtype]
+
+    blob = build_asmie_v1_bytes(hp, conv_tensors, vocab=vocab, tensor_align=args.align)
+    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+    with open(args.output, "wb") as f:
+        f.write(blob)
+
+    if args.emit_c_header:
+        os.makedirs(os.path.dirname(os.path.abspath(args.emit_c_header)), exist_ok=True)
+        emit_c_header(blob, args.emit_c_header, symbol=args.c_symbol, align=min(args.align, 64))
+
+    print(f"[asmie-convert] {args.input} ({fmt}) -> {args.output} "
+          f"({len(blob)} bytes, {len(conv_tensors)} tensors, dtype={args.dtype}, align={args.align}B)")
+
+if __name__ == "__main__":
+    main()
