@@ -155,7 +155,8 @@ static int run_model_probe(const asmie_model_t *model, const char *label,
     if (st != ASMIE_OK || !ctx) return 0;
 
     uint32_t V = model->cfg.vocab_size;
-    int32_t prompt[4];
+    if (V == 0U) { asmie_ctx_destroy(ctx); return 0; }
+    int32_t prompt[4] = {0, 0, 0, 0};
     for (uint32_t i = 0; i < 4U; i++) {
         prompt[i] = (int32_t)((i + 1U) % V);
     }

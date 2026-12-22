@@ -62,7 +62,19 @@ typedef struct pb_stream_s {
     const uint8_t    *mapped; /* Optional fast direct pointer if mmap'd */
     uint64_t          pos;
     uint64_t          end;
+    int               depth;
 } pb_stream_t;
+
+static asmie_status_t pb_enter_submsg(const pb_stream_t *parent, uint64_t sub_end,
+                                      pb_stream_t *sub_out) {
+    if (parent->depth >= FMT_MAX_ONNX_DEPTH || sub_end > parent->end || sub_end < parent->pos) {
+        return ASMIE_ERR_FORMAT;
+    }
+    *sub_out = *parent;
+    sub_out->end = sub_end;
+    sub_out->depth = parent->depth + 1;
+    return ASMIE_OK;
+}
 
 static asmie_status_t pb_read_bytes(pb_stream_t *s, void *dst, size_t n) {
     if ((uint64_t)n > s->end - s->pos) {
@@ -218,8 +230,9 @@ typedef struct onnx_init_rec_s {
 static asmie_status_t parse_string_kv(pb_stream_t *s, uint64_t sub_end,
                                       char *k_out, size_t k_cap,
                                       char *v_out, size_t v_cap) {
-    pb_stream_t sub = *s;
-    sub.end = sub_end;
+    pb_stream_t sub;
+    asmie_status_t st_sub = pb_enter_submsg(s, sub_end, &sub);
+    if (st_sub != ASMIE_OK) return st_sub;
     k_out[0] = '\0';
     v_out[0] = '\0';
     while (sub.pos < sub.end) {
@@ -240,7 +253,7 @@ static asmie_status_t parse_string_kv(pb_stream_t *s, uint64_t sub_end,
 
 static asmie_status_t parse_tensor_proto(pb_stream_t *s, uint64_t sub_end,
                                          onnx_init_rec_t *rec) {
-    pb_stream_t sub = *s;
+    pb_stream_t sub;
     uint32_t raw_dims[4];
     uint32_t raw_nd = 0U;
     int dims_invalid = 0;
@@ -252,9 +265,11 @@ static asmie_status_t parse_tensor_proto(pb_stream_t *s, uint64_t sub_end,
     size_t unpk_i_len = 0U, unpk_i_cap = 0U;
     asmie_status_t st = ASMIE_OK;
 
-    sub.end = sub_end;
     fmt_memset(rec, 0U, sizeof(*rec));
     rec->dtype = ASMIE_DTYPE_COUNT;
+    if ((st = pb_enter_submsg(s, sub_end, &sub)) != ASMIE_OK) {
+        return st;
+    }
 
     while (sub.pos < sub.end) {
         uint32_t fn = 0U, wt = 0U;
@@ -450,10 +465,11 @@ fail:
 
 static asmie_status_t parse_node_proto(pb_stream_t *s, uint64_t sub_end,
                                        asmie_model_config_t *cfg) {
-    pb_stream_t sub = *s;
+    pb_stream_t sub;
     char op_type[64];
+    asmie_status_t st_sub = pb_enter_submsg(s, sub_end, &sub);
+    if (st_sub != ASMIE_OK) return st_sub;
     op_type[0] = '\0';
-    sub.end = sub_end;
 
     while (sub.pos < sub.end) {
         uint32_t fn = 0U, wt = 0U;
@@ -471,8 +487,7 @@ static asmie_status_t parse_node_proto(pb_stream_t *s, uint64_t sub_end,
             if ((st = pb_read_varint(&sub, &alen)) != ASMIE_OK) return st;
             if (alen > sub.end - sub.pos) return ASMIE_ERR_BOUNDS;
             aend = sub.pos + alen;
-            asub = sub;
-            asub.end = aend;
+            if ((st = pb_enter_submsg(&sub, aend, &asub)) != ASMIE_OK) return st;
             aname[0] = '\0';
             while (asub.pos < asub.end) {
                 uint32_t afn = 0U, awt = 0U;
@@ -594,26 +609,31 @@ asmie_status_t asmie_load_onnx(asmie_model_t *model_out,
                       : NULL;
     root.pos = 0U;
     root.end = io->size;
+    root.depth = 0;
 
     /* ---- 1. Decode Top-Level ModelProto ---- */
-    while (root.pos < root.end) {
-        uint32_t fn = 0U, wt = 0U;
-        if ((st = pb_read_tag(&root, &fn, &wt)) != ASMIE_OK) goto cleanup;
+    {
+        uint32_t root_fields = 0U;
+        while (root.pos < root.end) {
+            uint32_t fn = 0U, wt = 0U;
+            if (++root_fields > FMT_MAX_ONNX_NODES) { st = ASMIE_ERR_FORMAT; goto cleanup; }
+            if ((st = pb_read_tag(&root, &fn, &wt)) != ASMIE_OK) goto cleanup;
 
-        if (fn == 7U && wt == 2U) {
-            /* GraphProto */
-            uint64_t glen = 0U, gend;
-            pb_stream_t g;
-            if ((st = pb_read_varint(&root, &glen)) != ASMIE_OK) goto cleanup;
-            if (glen > root.end - root.pos) { st = ASMIE_ERR_BOUNDS; goto cleanup; }
-            gend = root.pos + glen;
-            g = root;
-            g.end = gend;
-            saw_graph = 1;
+            if (fn == 7U && wt == 2U) {
+                /* GraphProto */
+                uint64_t glen = 0U, gend;
+                pb_stream_t g;
+                uint32_t graph_fields = 0U;
+                if ((st = pb_read_varint(&root, &glen)) != ASMIE_OK) goto cleanup;
+                if (glen > root.end - root.pos) { st = ASMIE_ERR_BOUNDS; goto cleanup; }
+                gend = root.pos + glen;
+                if ((st = pb_enter_submsg(&root, gend, &g)) != ASMIE_OK) goto cleanup;
+                saw_graph = 1;
 
-            while (g.pos < g.end) {
-                uint32_t gfn = 0U, gwt = 0U;
-                if ((st = pb_read_tag(&g, &gfn, &gwt)) != ASMIE_OK) goto cleanup;
+                while (g.pos < g.end) {
+                    uint32_t gfn = 0U, gwt = 0U;
+                    if (++graph_fields > FMT_MAX_ONNX_NODES) { st = ASMIE_ERR_FORMAT; goto cleanup; }
+                    if ((st = pb_read_tag(&g, &gfn, &gwt)) != ASMIE_OK) goto cleanup;
                 if (gfn == 1U && gwt == 2U) {
                     /* NodeProto */
                     uint64_t nlen = 0U;
@@ -681,6 +701,7 @@ asmie_status_t asmie_load_onnx(asmie_model_t *model_out,
         } else {
             if ((st = pb_skip_field(&root, wt)) != ASMIE_OK) goto cleanup;
         }
+    }
     }
 
     if (!saw_graph || n_inits == 0U) {
@@ -808,7 +829,12 @@ asmie_status_t asmie_load_onnx(asmie_model_t *model_out,
         fmt_arena_init(&model_out->meta_arena, opts->meta_buf, opts->meta_buf_bytes, 0U);
         model_out->owns_meta = 0U;
     } else {
-        void *mem = malloc(needed_arena);
+        void *mem;
+        if (needed_arena > FMT_MAX_META_ARENA_BYTES) {
+            st = ASMIE_ERR_OOM;
+            goto cleanup;
+        }
+        mem = malloc(needed_arena);
         if (!mem) {
             st = ASMIE_ERR_OOM;
             goto cleanup;

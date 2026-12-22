@@ -75,7 +75,7 @@ ASMIE_FILE_HEADER
 /* ----------------------------------------------------------------------------
  * 1.1 void asmie_vec_dot_f32_avx2(float *out, const float *w, const float *x, size_t n)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_avx2
     ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm0..xmm7 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -148,7 +148,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_avx2
 /* ----------------------------------------------------------------------------
  * 1.2 void asmie_vec_dot_f16_avx2(float *out, const uint16_t *w, const float *x, size_t n)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f16_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f16_avx2
     ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm0..xmm7 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -220,7 +220,7 @@ ASMIE_FUNC_END asmie_vec_dot_f16_avx2
 /* ----------------------------------------------------------------------------
  * 1.3 void asmie_vec_dot_bf16_avx2(float *out, const uint16_t *w, const float *x, size_t n)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_bf16_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_bf16_avx2
     ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm0..xmm7 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -297,7 +297,7 @@ ASMIE_FUNC_END asmie_vec_dot_bf16_avx2
 /* ----------------------------------------------------------------------------
  * 1.4 void asmie_vec_dot_q8_0_q8_0_avx2(float *out, const void *w, const void *x, size_t n)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_avx2
     ASMIE_X64_PROLOGUE 4, 0, 4, 1, 0        /* xmm0..xmm9 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -395,7 +395,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_avx2
  * 1.5 void asmie_vec_dot_q4_0_q8_0_avx2(float *out, const void *w, const void *x, size_t n)
  *     Zero-vpsignb algebraic identity: sum((q - 8)*x) = sum(q*x) - 8*sum(x)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_avx2
     ASMIE_X64_PROLOGUE 4, 0, 4, 1, 0        /* xmm0..xmm9 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -453,7 +453,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_avx2
  *     Exact per-block int32 reduction: (d_w*sum(q*x) + m_w*sum(x)) * d_x
  *     (eliminates cross-lane FP32 cancellation between positive q*d_w and negative m_w!)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_1_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_1_q8_0_avx2
     ASMIE_X64_PROLOGUE 4, 0, 5, 1, 0        /* xmm0..xmm10 */
 
     vxorps      xmm0, xmm0, xmm0
@@ -522,7 +522,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_1_q8_0_avx2
  *     256-elem Q4_K super-block (144B) x 8 consecutive Q8_0 blocks (8*34B).
  *     Zero-vpsignb unsigned 4-bit q x signed 8-bit x!
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_k_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_k_q8_0_avx2
     ASMIE_X64_PROLOGUE 4, 2, 8, 1, 0        /* rbx, rbp; xmm0..xmm13 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -702,7 +702,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_k_q8_0_avx2
     vfmadd231ps \acc_reg, ymm12, ymm14
 .endm
 
-ASMIE_FUNC_BEGIN asmie_vec_dot_q6_k_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q6_k_q8_0_avx2
     ASMIE_X64_PROLOGUE 4, 0, 10, 1, 0       /* xmm0..xmm15 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -792,7 +792,7 @@ ASMIE_FUNC_END asmie_vec_dot_q6_k_q8_0_avx2
  *       - Single vpmaddwd computes ALL 8 min terms from Q8_K.bsums[16]!
  *       - Pure int32 inner accumulation via vpmaddwd(p, sc_i16) -> 2 FMAs/256 weights!
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_k_q8_k_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_k_q8_k_avx2
     ASMIE_X64_PROLOGUE 4, 2, 10, 1, 32      /* rbx, rbp; xmm0..xmm15; 32B local sc[8] */
 
     vxorps      ymm0, ymm0, ymm0
@@ -940,7 +940,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_k_q8_k_avx2
  *        - Single vpmaddwd(sc16, Q8_K.bsums) << 5 computes ENTIRE -32 offset!
  *        - Fully unrolled halves -> ONE FP32 FMA per 256 weights!
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q6_k_q8_k_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q6_k_q8_k_avx2
     ASMIE_X64_PROLOGUE 4, 0, 10, 1, 0       /* xmm0..xmm15; ZERO stack! */
 
     vxorps      ymm0, ymm0, ymm0
@@ -1085,7 +1085,7 @@ ASMIE_FUNC_END asmie_vec_dot_q6_k_q8_k_avx2
  * 2.1 void asmie_gemv_f32_avx2(float *y, const float *w, const float *x, size_t m, size_t k)
  *     4 rows x 2 FMA chains (16 floats/iter) + prefetcht0 + 4-row vhaddps epilogue.
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_avx2
     ASMIE_X64_PROLOGUE 5, 3, 5, 1, 0        /* rbx, rbp, r12; xmm0..xmm10 */
 
     test        rcx, rcx
@@ -1251,7 +1251,7 @@ ASMIE_FUNC_END asmie_gemv_f32_avx2
  * 2.2 void asmie_gemv_f16_avx2(float *y, const uint16_t *w, const float *x, size_t m, size_t k)
  *     4-row unrolled F16C vcvtph2ps + FMA GEMV.
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_f16_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_f16_avx2
     ASMIE_X64_PROLOGUE 5, 3, 7, 1, 0        /* rbx, rbp, r12; xmm0..xmm12 */
 
     test        rcx, rcx
@@ -1428,7 +1428,7 @@ ASMIE_FUNC_END asmie_gemv_f16_avx2
  * 2.3 void asmie_gemv_bf16_avx2(float *y, const uint16_t *w, const float *x, size_t m, size_t k)
  *     4-row unrolled BF16 (vpslld 16) + FMA GEMV.
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_bf16_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_bf16_avx2
     ASMIE_X64_PROLOGUE 5, 3, 7, 1, 0        /* rbx, rbp, r12; xmm0..xmm12 */
 
     test        rcx, rcx
@@ -1681,7 +1681,7 @@ ASMIE_FUNC_END asmie_gemv_bf16_avx2
     vfmadd231ps ymm3,  ymm13, ymm12
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemv_q8_0_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q8_0_q8_0_avx2
     ASMIE_X64_PROLOGUE 5, 6, 10, 1, 32      /* rbx,rbp,r12..r15; xmm0..xmm15; 32B scales */
 
     test        rcx, rcx
@@ -1872,7 +1872,7 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_avx2
     vfmadd231ps ymm3,  ymm12, ymm13
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_0_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_q8_0_avx2
     ASMIE_X64_PROLOGUE 5, 6, 10, 1, 32      /* rbx,rbp,r12..r15; xmm0..xmm15; 32B scales */
 
     test        rcx, rcx
@@ -2004,7 +2004,7 @@ ASMIE_FUNC_END asmie_gemv_q4_0_q8_0_avx2
  *     4-row unrolled zero-vpsignb Q4_1 x Q8_0 GEMV with exact per-block int32
  *     reduction (eliminates cross-lane FP32 cancellation between d_w*q and m_w).
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_q4_1_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_1_q8_0_avx2
     ASMIE_X64_PROLOGUE 5, 5, 10, 1, 0       /* rbx, rbp, r12, r13, r14; xmm0..xmm15 */
 
     test        rcx, rcx
@@ -2407,7 +2407,7 @@ ASMIE_FUNC_END asmie_gemv_q4_1_q8_0_avx2
     vmulps      ymm7, ymm7, ymm6            /* ymm7 = d_x[0..7] * sum(x[0..7]) */
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_k_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_k_q8_0_avx2
     /* Local frame (80B):
      *   [rsp+ 0..31] : eff_sc[0..7] (f32)
      *   [rsp+32] : x_base   [rsp+40] : nb
@@ -2619,7 +2619,7 @@ ASMIE_FUNC_END asmie_gemv_q4_k_q8_0_avx2
     vfmadd231ps \acc_reg, ymm10, ymm14
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemv_q6_k_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q6_k_q8_0_avx2
     /* Local frame (336B):
      *   [rsp+  0..127] : x_qs[0..3]
      *   [rsp+128..255] : xbias16[0..3]
@@ -2912,7 +2912,7 @@ ASMIE_FUNC_END asmie_gemv_q6_k_q8_0_avx2
     vfnmadd231ps \acc_reg, ymm8, ymm13
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_k_q8_k_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_k_q8_k_avx2
     /* Local frame (64B):
      *   [rsp+ 0..15] : 8 x i16 scales scratch
      *   [rsp+16] : x_base   [rsp+24] : nb
@@ -3146,7 +3146,7 @@ ASMIE_FUNC_END asmie_gemv_q4_k_q8_k_avx2
     vfmadd231ps \acc_reg, ymm14, ymm12
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemv_q6_k_q8_k_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_q6_k_q8_k_avx2
     /* Local frame (48B):
      *   [rsp+ 0] : x_base    [rsp+ 8] : nb
      *   [rsp+16] : row_bytes [rsp+24] : m_rem   [rsp+32] : b_rem
@@ -3281,7 +3281,7 @@ ASMIE_FUNC_END asmie_gemv_q6_k_q8_k_avx2
  *     Processes 2 output rows simultaneously (2 gate + 2 up = 4 accumulators)
  *     loading input x ONCE + inline AVX2 degree-6 Cody-Waite SwiGLU!
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_f32_avx2
     ASMIE_X64_PROLOGUE 6, 3, 5, 1, 0        /* rbx, rbp, r12; xmm0..xmm10 */
 
     test        r8, r8
@@ -3509,7 +3509,7 @@ ASMIE_FUNC_END asmie_fused_gate_up_swiglu_f32_avx2
     vfmadd231ps ymm3,  ymm13, ymm12
 .endm
 
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q8_0_avx2
     ASMIE_X64_PROLOGUE 6, 6, 10, 1, 32      /* rbx,rbp,r12..r15; xmm0..xmm15; 32B scales */
 
     test        r8, r8
@@ -3721,7 +3721,7 @@ ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_avx2
     vfmadd231ps ymm3,  ymm12, ymm13
 .endm
 
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_q4_0_avx2
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q4_0_avx2
     ASMIE_X64_PROLOGUE 6, 6, 10, 1, 32      /* rbx,rbp,r12..r15; xmm0..xmm15; 32B scales */
 
     test        r8, r8

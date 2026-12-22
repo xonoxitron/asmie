@@ -1337,7 +1337,7 @@ static void matvec_worker(uint32_t tid, uint32_t n_threads,
 
     switch (j->dtype) {
         case ASMIE_DTYPE_F32:
-            j->kops->gemv_f32(y, (const float *)w, j->x_f32, rows, j->k);
+            j->kops->gemv_f32(y, (const float *)(const void *)w, j->x_f32, rows, j->k);
             break;
         case ASMIE_DTYPE_Q8_0:
             j->kops->gemv_q8_0_q8_0(y, w, j->x_q8, rows, j->k);
@@ -1354,10 +1354,10 @@ static void matvec_worker(uint32_t tid, uint32_t n_threads,
         }
 #if !ASMIE_ARCH_ARM_CORTEX_M
         case ASMIE_DTYPE_F16:
-            j->kops->gemv_f16(y, (const asmie_f16_t *)w, j->x_f32, rows, j->k);
+            j->kops->gemv_f16(y, (const asmie_f16_t *)(const void *)w, j->x_f32, rows, j->k);
             break;
         case ASMIE_DTYPE_BF16:
-            j->kops->gemv_bf16(y, (const asmie_bf16_t *)w, j->x_f32, rows, j->k);
+            j->kops->gemv_bf16(y, (const asmie_bf16_t *)(const void *)w, j->x_f32, rows, j->k);
             break;
         case ASMIE_DTYPE_Q4_1:
             j->kops->gemv_q4_1_q8_0(y, w, j->x_q8, rows, j->k);
@@ -1661,7 +1661,9 @@ static void fused_swiglu_worker(uint32_t tid, uint32_t n_threads,
     const uint8_t *wu   = j->wu_base + start * j->row_bytes;
 
     if (j->dtype == ASMIE_DTYPE_F32) {
-        j->kops->fused_gate_up_swiglu_f32(out, (const float *)wg, (const float *)wu,
+        j->kops->fused_gate_up_swiglu_f32(out,
+                                          (const float *)(const void *)wg,
+                                          (const float *)(const void *)wu,
                                           j->x_f32, rows, j->k);
     } else if (j->dtype == ASMIE_DTYPE_Q8_0) {
         j->kops->fused_gate_up_swiglu_q8_0(out, wg, wu, j->x_q, rows, j->k);
@@ -1762,7 +1764,7 @@ static void add_bias_slice(const asmie_kops_t *kops,
 
 static void multi_matvec_worker(uint32_t tid, uint32_t n_threads,
                                 size_t start, size_t end, void *user_ctx) {
-    const multi_matvec_job_t *mj = (const multi_matvec_job_t *)user_ctx;
+    multi_matvec_job_t *mj = (multi_matvec_job_t *)user_ctx;
     size_t   base = 0U;
     uint32_t idx;
 
@@ -1773,7 +1775,7 @@ static void multi_matvec_worker(uint32_t tid, uint32_t n_threads,
         if (s < e) {
             size_t loc_s = s - base;
             size_t loc_e = e - base;
-            matvec_worker(tid, n_threads, loc_s, loc_e, (void *)&mj->jobs[idx]);
+            matvec_worker(tid, n_threads, loc_s, loc_e, &mj->jobs[idx]);
             if (mj->biases[idx] && asmie_tensor_is_valid(mj->biases[idx])) {
                 size_t row0 = mj->lut_tiled ? (loc_s * ASMIE_TILE_M_TQ1_58) : loc_s;
                 size_t row1 = mj->lut_tiled ? (loc_e * ASMIE_TILE_M_TQ1_58) : loc_e;
@@ -2336,6 +2338,9 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
     uint32_t H = cfg->hidden_size;
     float   *x = (float *)lay_ptr(lay, LBUF_X);
     float   *xb = (float *)lay_ptr(lay, LBUF_XB);
+    if (!x || !xb) {
+        return ASMIE_ERR_STATE;
+    }
 
     /* 1. Token embedding lookup (+ Gemma sqrt(H) scaling + optional GPT-2 pos emb) */
     asmie_status_t st = embed_lookup_row(ctx, &model->tok_emb, (uint32_t)token_id, x, H);

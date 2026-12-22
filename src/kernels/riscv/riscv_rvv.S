@@ -25,7 +25,7 @@ ASMIE_FILE_HEADER
  *      a0 = b, a1 = n_threads
  * ---------------------------------------------------------------------------- */
 #if defined(__riscv_atomic)
-ASMIE_FUNC_BEGIN asmie_spin_barrier_wait_rv
+ASMIE_FUNC_HIDDEN asmie_spin_barrier_wait_rv
     beqz    a0, .L_rv_bar_done
     li      t0, 1
     bleu    a1, t0, .L_rv_bar_done
@@ -121,7 +121,7 @@ ASMIE_FUNC_END asmie_rv_f16_to_f32
  *    void asmie_vec_dot_f32_rvv(float *out, const float *w, const float *x, size_t n)
  *      a0 = out, a1 = w, a2 = x, a3 = n
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_rvv
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_rvv
     beqz    a0, .L_vdf32_ret
     beqz    a3, .L_vdf32_zero
     beqz    a1, .L_vdf32_zero
@@ -162,7 +162,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_rvv
  *    void asmie_gemv_f32_rvv(float *y, const float *w, const float *x, size_t m, size_t k)
  *      a0 = y, a1 = w, a2 = x, a3 = m, a4 = k
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_rvv
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_rvv
     ASMIE_RV_PROLOGUE 6, 0, 0
     beqz    a0, .L_gf32_done
     beqz    a3, .L_gf32_done
@@ -291,7 +291,7 @@ ASMIE_FUNC_END asmie_gemv_f32_rvv
  *    void asmie_vec_dot_q8_0_q8_0_rvv(float *out, const void *w, const void *x_q8, size_t n)
  *      a0 = out, a1 = w, a2 = x_q8, a3 = n
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_rvv
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_rvv
     ASMIE_RV_PROLOGUE 4, 1, 0
     beqz    a0, .L_vdq8_ret
     srli    s0, a3, 5                   /* nb = n / 32 */
@@ -355,7 +355,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_rvv
  *    void asmie_vec_dot_q4_0_q8_0_rvv(float *out, const void *w, const void *x_q8, size_t n)
  *      a0 = out, a1 = w, a2 = x_q8, a3 = n
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_rvv
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_rvv
     ASMIE_RV_PROLOGUE 4, 1, 0
     beqz    a0, .L_vdq4_ret
     srli    s0, a3, 5                   /* nb = n / 32 */
@@ -430,7 +430,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_rvv
  *    `vrgather.vv` + signed widening `vwadd.wv` into exact int16 accumulators.
  *    Local stack (64B): float row_scales[16] for decoded tile->d[0..rcnt-1].
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_rvv
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_rvv
     ASMIE_RV_PROLOGUE 8, 1, 64
     beqz    a0, .L_tq_done
     beqz    a3, .L_tq_done
@@ -567,7 +567,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_rvv
  *                               size_t n, float eps)
  *      a0 = out, a1 = x, a2 = w, a3 = n, fa0 (or a4) = eps
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_rvv
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_f32_rvv
     beqz    a0, .L_rms_done
     beqz    a1, .L_rms_done
     beqz    a3, .L_rms_done
@@ -657,7 +657,7 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_rvv
  *    void asmie_vec_add_f32_rvv(float *dst, const float *a, const float *b, size_t n)
  *      a0 = dst, a1 = a, a2 = b, a3 = n
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_rvv
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_rvv
     beqz    a0, .L_va_done
     beqz    a1, .L_va_done
     beqz    a2, .L_va_done

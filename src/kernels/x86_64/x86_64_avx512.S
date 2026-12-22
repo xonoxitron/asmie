@@ -26,7 +26,7 @@ ASMIE_FILE_HEADER
  * 1. void asmie_vec_dot_f32_avx512(float *out, const float *w, const float *x, size_t n)
  *    64 floats/iter (zmm0..zmm3) + 16-float loop + single masked k1 tail!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_avx512
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_avx512
     ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm6..xmm7 saved on Win64 */
 
     vpxord      zmm0, zmm0, zmm0
@@ -101,7 +101,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_avx512
  * 2. void asmie_gemv_f32_avx512(float *y, const float *w, const float *x, size_t m, size_t k)
  *    4-row unrolled AVX-512F GEMV (32 floats/iter + masked k1 tail).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_avx512
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_avx512
     ASMIE_X64_PROLOGUE 5, 3, 4, 1, 0        /* rbx, rbp, r12; xmm6..xmm9 */
 
     test        rcx, rcx
@@ -242,7 +242,7 @@ ASMIE_FUNC_END asmie_gemv_f32_avx512
  *                                             const void *x, size_t n)
  *    Uses AVX-512 VNNI `vpdpbusd` (replaces vpmaddubsw + vpmaddwd in 1 op!).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_avx512_vnni
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_avx512_vnni
     ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm6..xmm7 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -290,7 +290,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_avx512_vnni
  *                                             const void *x, size_t n)
  *    Zero-vpsignb AVX-512 VNNI `vpdpbusd`: u8(q4) * s8(x) - 8*sum(x)!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_avx512_vnni
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_avx512_vnni
     ASMIE_X64_PROLOGUE 4, 0, 3, 1, 0        /* xmm6..xmm8 */
 
     vxorps      ymm0, ymm0, ymm0
@@ -349,7 +349,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_avx512_vnni
  *      per iteration using 64-byte ZMM `vpshufb` + `vpmaddubsw` + `vpaddw`!
  *      Only 8 iterations per 16x128 tile (2,048 ternary MACs/tile)!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_avx512
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_avx512
     ASMIE_X64_PROLOGUE 5, 2, 8, 1, 64       /* rbx, rbp; xmm6..xmm13; 64B tail buf */
 
     test        rcx, rcx
@@ -464,7 +464,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_avx512
 /* ============================================================================
  * 6. void asmie_vec_add_f32_avx512(float *dst, const float *a, const float *b, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_avx512
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_avx512
     ASMIE_X64_PROLOGUE 4, 0, 0, 1, 0
 
     xor         rax, rax

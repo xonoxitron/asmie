@@ -18,7 +18,7 @@ ASMIE_FILE_HEADER
  *   x0 : b (count at +0, gen at +64 — isolated cachelines)
  *   w1 : n_threads
  */
-ASMIE_FUNC_BEGIN asmie_aarch64_spin_barrier_wait
+ASMIE_FUNC_HIDDEN asmie_aarch64_spin_barrier_wait
     cbz     x0, ASMIE_L(a64_bar_done)
     cmp     w1, #1
     b.ls    ASMIE_L(a64_bar_done)

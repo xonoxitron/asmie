@@ -28,7 +28,7 @@ ASMIE_A64_EXT_SVE2
  *    void asmie_vec_dot_f32_sve(float *out, const float *w,
  *                               const float *x, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_sve
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_sve
     mov     z0.s, #0
     mov     x4, #0
     whilelt p0.s, x4, x3
@@ -54,7 +54,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_sve
  *    void asmie_gemv_f32_sve(float *y, const float *w, const float *x,
  *                            size_t m, size_t k)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_sve
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_sve
     cbz     x3, ASMIE_L(sve_gf32_exit)
     lsl     x5, x4, #2                      /* row_bytes */
     ptrue   p1.s
@@ -133,7 +133,7 @@ ASMIE_FUNC_END asmie_gemv_f32_sve
  *    void asmie_vec_dot_q8_0_q8_0_sve(float *out, const void *w,
  *                                     const void *x_q8, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_sve
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_sve
     lsr     x3, x3, #5                      /* nb = n / 32 */
     fmov    s0, wzr
     cbz     x3, ASMIE_L(sve_q8_st)
@@ -185,7 +185,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_sve
  *      - saddwb/saddwt widens even/odd row bytes directly into signed int16!
  *      - At block end, zip1/zip2 de-interleaves rows [0..7] and [8..15].
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_sve
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_sve
     cbz     x3, ASMIE_L(sve_tq_exit)
     lsr     x4, x4, #7                      /* nb = k / 128 */
     mov     x12, #16
@@ -315,7 +315,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_sve
  *                               const float *weight, size_t n, float eps)
  *    x0=out, x1=x, x2=weight, x3=n, s0=eps
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_sve
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_f32_sve
     cbz     x3, ASMIE_L(sve_rms_done)
 
     /* Pass 1: VLA sum of squares */
@@ -386,7 +386,7 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_sve
  *    void asmie_vec_add_f32_sve(float *dst, const float *a,
  *                               const float *b, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_sve
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_sve
     mov     x4, #0
     whilelt p0.s, x4, x3
     b.none  ASMIE_L(sve_vadd_done)

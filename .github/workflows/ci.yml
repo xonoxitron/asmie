@@ -7,23 +7,26 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # 1. Linux x86_64: Native AVX2/SSE2 + Shared Lib + Demo + Bindings + Portable + ASan/UBSan + TSan + CMake
+  # 1. Linux x86_64: Native AVX2/SSE2 + Shared Lib + Examples + Demo + Bindings + Portable + ASan/UBSan + TSan + CMake
   linux-x86_64:
-    name: Linux x86_64 (Native, Portable, ASan/UBSan, TSan, CMake, Bindings)
+    name: Linux x86_64 (Native, Examples, Portable, ASan/UBSan, TSan, CMake, Bindings)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchains, Ninja & Python
+      - name: Install toolchains, Ninja, shellcheck, Node.js & Python
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ make cmake ninja-build \
+            gcc g++ make cmake ninja-build shellcheck nodejs \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
             gcc-arm-none-eabi binutils-arm-none-eabi \
@@ -37,8 +40,15 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native test
 
-      - name: Run 1-command zero-stress demo
-        run: make demo
+      - name: Build & live-test all 12 production examples (C99, C++17, Python, Node.js WASM SIMD128)
+        run: |
+          make PROFILE=native examples
+          make PROFILE=native test-examples
+
+      - name: Run 1-command zero-stress demo & E2E DX suite
+        run: |
+          make demo
+          bash tests/test_e2e_dx.sh
 
       - name: Build pure freestanding ISO C99 portable profile (zero libc, zero asm)
         run: make PROFILE=portable lib
@@ -47,11 +57,11 @@ jobs:
         run: make PROFILE=sanitize test
 
       - name: Build & run full test suite under ThreadSanitizer (TSan)
-        run: make PROFILE=tsan test
+        run: setarch x86_64 -R make PROFILE=tsan test
 
-      - name: Verify CMake + Ninja build (static + shared + CTest)
+      - name: Verify CMake + Ninja build (static + shared + examples + CTest)
         run: |
-          cmake -B build/cmake-ci -G Ninja -DASMIE_BUILD_SHARED=ON
+          cmake -B build/cmake-ci -G Ninja -DASMIE_BUILD_SHARED=ON -DASMIE_BUILD_EXAMPLES=ON
           cmake --build build/cmake-ci
           ctest --test-dir build/cmake-ci --output-on-failure
 
@@ -59,6 +69,9 @@ jobs:
         run: |
           sh -n scripts/install.sh
           bash -n scripts/install.sh
+          shellcheck -S style -s sh scripts/install.sh
+          shellcheck -S style -s bash scripts/install.sh
+          shellcheck tests/test_e2e_dx.sh
           python3 -m py_compile bindings/python/asmie.py
           for std in c++17 c++20; do
             g++ -std="$std" -Wall -Wextra -Werror -pedantic -Wshadow -Iinclude -Ibindings/cpp \
@@ -135,7 +148,7 @@ jobs:
 
   # 3. Bare-Metal ARM Cortex-M4 / M4F / M0+ Firmware, Size Gate & Live QEMU
   baremetal-mcu:
-    name: Bare-Metal ARM Cortex-M4/M4F/M0+ (<24KB Flash, <32KB SRAM, QEMU)
+    name: Bare-Metal ARM Cortex-M4F/M4/M0+ (<24KB Flash, <16KB SRAM, QEMU)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -146,7 +159,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc gcc-arm-none-eabi binutils-arm-none-eabi qemu-system-arm make
 
-      - name: Build Cortex-M4, Cortex-M4F, Cortex-M0+ ELFs, host sim & live QEMU verify
+      - name: Build Cortex-M4F, Cortex-M4, Cortex-M0+ ELFs, host sim & live QEMU verify
         run: |
           make PROFILE=cortex-m4f lib
           make mcu
@@ -156,16 +169,16 @@ jobs:
             make -C mcu verify-qemu
           fi
 
-      - name: Enforce strict bare-metal Flash (<24 KB .text) & SRAM (<32 KB) size gate
+      - name: Enforce strict bare-metal Flash (<24 KB .text) & SRAM (<16 KB) size gate
         run: |
-          for elf in build/mcu/asmie_cm4.elf build/mcu/asmie_cm0plus.elf; do
+          for elf in build/mcu/asmie_cm4f.elf build/mcu/asmie_cm4.elf build/mcu/asmie_cm0plus.elf; do
             TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
             DATA_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data" {print $2}')
             BSS_B=$(arm-none-eabi-size -A "$elf"  | awk '$1==".bss"  {print $2}')
             SRAM_B=$((DATA_B + BSS_B))
-            echo "Checking $elf: .text=${TEXT_B} B (limit 24576 B), SRAM=${SRAM_B} B (limit 32768 B)"
+            echo "Checking $elf: .text=${TEXT_B} B (limit 24576 B), SRAM=${SRAM_B} B (limit 16384 B)"
             test "$TEXT_B" -lt 24576
-            test "$SRAM_B" -lt 32768
+            test "$SRAM_B" -lt 16384
           done
 
   # 4. macOS Apple Silicon (ARM64 NEON/DotProd/FP16 Mach-O)
@@ -175,15 +188,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build native Mach-O static, shared (.dylib), CLI & run tests
+      - name: Build native Mach-O static, shared (.dylib), CLI, examples & run tests
         run: |
-          make PROFILE=native all shared
+          make PROFILE=native all shared examples
           make PROFILE=native test
+          make PROFILE=native test-examples
           make demo
 
       - name: Verify CMake + C++17 + Python ctypes on macOS arm64
         run: |
-          cmake -B build/cmake-macos -DASMIE_BUILD_SHARED=ON
+          cmake -B build/cmake-macos -DASMIE_BUILD_SHARED=ON -DASMIE_BUILD_EXAMPLES=ON
           cmake --build build/cmake-macos
           ctest --test-dir build/cmake-macos --output-on-failure
           clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -Ibindings/cpp \
@@ -216,7 +230,8 @@ jobs:
           cmake -B build/win-mingw -G "MinGW Makefiles" `
             -DCMAKE_C_COMPILER=gcc `
             -DASMIE_USE_ASM=ON `
-            -DASMIE_BUILD_SHARED=ON
+            -DASMIE_BUILD_SHARED=ON `
+            -DASMIE_BUILD_EXAMPLES=ON
           cmake --build build/win-mingw --parallel
           ctest --test-dir build/win-mingw --output-on-failure
 
@@ -226,6 +241,7 @@ jobs:
         run: |
           cmake -B build/win-msvc `
             -DASMIE_USE_ASM=OFF `
-            -DASMIE_BUILD_SHARED=ON
+            -DASMIE_BUILD_SHARED=ON `
+            -DASMIE_BUILD_EXAMPLES=ON
           cmake --build build/win-msvc --config Release --parallel
           ctest --test-dir build/win-msvc -C Release --output-on-failure

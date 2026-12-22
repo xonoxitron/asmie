@@ -31,7 +31,17 @@
 #define FMT_MAX_TENSORS        1000000U
 #define FMT_MAX_KV_COUNT       1000000U
 #define FMT_MAX_TOKEN_LEN      65535U
+#define FMT_MAX_JSON_DEPTH     64
+#define FMT_MAX_GGUF_DEPTH     16
+#define FMT_MAX_GGUF_SKIP_OPS  4000000U
+#define FMT_MAX_ONNX_DEPTH     16
+#define FMT_MAX_ONNX_NODES     1000000U
 #define FMT_MAX_COMPANION_FILE (UINT64_C(256) * UINT64_C(1024) * UINT64_C(1024))
+#if ASMIE_PTR_SIZE >= 8
+#define FMT_MAX_META_ARENA_BYTES ((size_t)UINT64_C(2) * UINT64_C(1024) * UINT64_C(1024) * UINT64_C(1024))
+#else
+#define FMT_MAX_META_ARENA_BYTES ((size_t)512U * 1024U * 1024U)
+#endif
 
 /* ============================================================================
  * 1. Freestanding Memory & String Primitives (Zero libc Dependency)

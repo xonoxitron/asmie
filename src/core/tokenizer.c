@@ -8,6 +8,19 @@
 
 #include "core_internal.h"
 
+/*
+ * Abuse-prevention / anti-DoS bounds:
+ * Prevents O(N^2) algorithmic complexity CPU exhaustion on hostile giant inputs.
+ * Oversized inputs return ASMIE_ERR_BOUNDS cleanly without silent truncation.
+ */
+#if ASMIE_ARCH_ARM_CORTEX_M
+#  define ASMIE_TOK_MAX_INPUT_BYTES  ((size_t)4096U)
+#else
+#  define ASMIE_TOK_MAX_INPUT_BYTES  ((size_t)65536U)
+#  define ASMIE_TOK_MAX_BPE_TOKENS   ((size_t)8192U)
+#  define ASMIE_TOK_MAX_MERGE_PASSES ((size_t)8192U)
+#endif
+
 /* ============================================================================
  * 1. Low-Level Vocabulary Lookup & Byte-Fallback Helpers
  * ============================================================================ */
@@ -44,6 +57,10 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
                               size_t *out_count, bool add_bos) {
     if (!tok || (text_len > 0U && !text) || (max_ids > 0U && !out_ids)) {
         return ASMIE_ERR_INVALID_ARG;
+    }
+    if (text_len > ASMIE_TOK_MAX_INPUT_BYTES) {
+        if (out_count) *out_count = 0U;
+        return ASMIE_ERR_BOUNDS;
     }
     if (tok->type != ASMIE_TOK_RAW_BYTE && tok->type != ASMIE_TOK_NONE &&
         tok->vocab_size == 0U) {
@@ -374,11 +391,13 @@ static void tok_run_bpe_merges(const asmie_tokenizer_t *tok,
                                int32_t *ids,
                                size_t start_idx,
                                size_t *count_inout) {
-    char merge_buf[512];
-    int  use_merges_blob = (tok->merges_blob != NULL && tok->n_merges > 0U);
-    int  use_scores      = (!use_merges_blob && tok->token_scores != NULL);
+    char   merge_buf[512];
+    int    use_merges_blob = (tok->merges_blob != NULL && tok->n_merges > 0U);
+    int    use_scores      = (!use_merges_blob && tok->token_scores != NULL);
+    size_t merge_passes    = 0U;
 
-    while (*count_inout > start_idx + 1U) {
+    while (*count_inout > start_idx + 1U && merge_passes < ASMIE_TOK_MAX_MERGE_PASSES) {
+        merge_passes++;
         size_t   best_pos   = *count_inout;
         int32_t  best_id    = -1;
         uint32_t best_rank  = UINT32_MAX;
@@ -456,7 +475,9 @@ static void tok_run_bpe_merges(const asmie_tokenizer_t *tok,
      * of its sub-pieces (handles Unigram vocabs missing intermediate 2-merges).
      */
     if (use_scores && *count_inout > start_idx + 1U) {
-        for (;;) {
+        size_t uni_passes = 0U;
+        while (uni_passes < ASMIE_TOK_MAX_MERGE_PASSES) {
+            uni_passes++;
             size_t  best_pos   = *count_inout;
             size_t  best_span  = 0U;
             int32_t best_id    = -1;
@@ -528,6 +549,10 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
                               size_t *out_count, bool add_bos) {
     if (!tok || (text_len > 0U && !text) || (max_ids > 0U && !out_ids)) {
         return ASMIE_ERR_INVALID_ARG;
+    }
+    if (text_len > ASMIE_TOK_MAX_INPUT_BYTES) {
+        if (out_count) *out_count = 0U;
+        return ASMIE_ERR_BOUNDS;
     }
     if (tok->type != ASMIE_TOK_RAW_BYTE && tok->type != ASMIE_TOK_NONE &&
         tok->vocab_size == 0U) {
@@ -701,6 +726,14 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
             }
         }
         i += clen;
+    }
+
+    /* Reject oversized initial BPE token stream before O(N^2) merge loop */
+    if (count > start_idx && (count - start_idx) > ASMIE_TOK_MAX_BPE_TOKENS) {
+        if (out_count) {
+            *out_count = 0U;
+        }
+        return ASMIE_ERR_BOUNDS;
     }
 
     /* Run in-place greedy BPE merges */

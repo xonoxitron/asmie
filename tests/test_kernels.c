@@ -734,25 +734,25 @@ static void test_quant_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
             fill_rand_q4_0(mq4, m * nb);
             fill_rand_q4_1(mq41, m * nb);
 
-            double l1_8 = 0.0, l1_4 = 0.0, l1_41 = 0.0;
+            double ml1_8 = 0.0, ml1_4 = 0.0, ml1_41 = 0.0;
             for (size_t r = 0; r < m; r++) {
                 double s = 0.0, l1 = 0.0;
                 ref_dequant_q8_0(wd, mq8 + r * nb, n);
                 for (size_t c = 0; c < n; c++) { s += wd[c] * xd[c]; l1 += fabs(wd[c] * xd[c]); }
                 ref8[r] = s;
-                if (l1 > l1_8) l1_8 = l1;
+                if (l1 > ml1_8) ml1_8 = l1;
 
                 s = 0.0; l1 = 0.0;
                 ref_dequant_q4_0(wd, mq4 + r * nb, n);
                 for (size_t c = 0; c < n; c++) { s += wd[c] * xd[c]; l1 += fabs(wd[c] * xd[c]); }
                 ref4[r] = s;
-                if (l1 > l1_4) l1_4 = l1;
+                if (l1 > ml1_4) ml1_4 = l1;
 
                 s = 0.0; l1 = 0.0;
                 ref_dequant_q4_1(wd, mq41 + r * nb, n);
                 for (size_t c = 0; c < n; c++) { s += wd[c] * xd[c]; l1 += fabs(wd[c] * xd[c]); }
                 ref41[r] = s;
-                if (l1 > l1_41) l1_41 = l1;
+                if (l1 > ml1_41) ml1_41 = l1;
             }
 
             k->gemv_q8_0_q8_0(y8, mq8, xq8, m, n);
@@ -760,9 +760,9 @@ static void test_quant_dots_and_gemv(const asmie_kops_t *k, const char *tag) {
             k->gemv_q4_1_q8_0(y41, mq41, xq8, m, n);
 
             double a8 = 0.0, a4 = 0.0, a41 = 0.0;
-            double re8  = vec_max_rel_err_scaled(y8,  ref8,  m, l1_8,  &a8);
-            double re4  = vec_max_rel_err_scaled(y4,  ref4,  m, l1_4,  &a4);
-            double re41 = vec_max_rel_err_scaled(y41, ref41, m, l1_41, &a41);
+            double re8  = vec_max_rel_err_scaled(y8,  ref8,  m, ml1_8,  &a8);
+            double re4  = vec_max_rel_err_scaled(y4,  ref4,  m, ml1_4,  &a4);
+            double re41 = vec_max_rel_err_scaled(y41, ref41, m, ml1_41, &a41);
             CHECK_COND(re8  < 1e-5, "[%s] gemv_q8_0_q8_0 (%zux%zu) rel=%.3e abs=%.3e (y0=%.6f r0=%.6f)",
                        tag, m, n, re8,  a8,  (double)y8[0],  ref8[0]);
             CHECK_COND(re4  < 1e-5, "[%s] gemv_q4_0_q8_0 (%zux%zu) rel=%.3e abs=%.3e (y0=%.6f r0=%.6f)",

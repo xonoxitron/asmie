@@ -189,6 +189,13 @@ static void a64_rope_sincos_f64(double angle, float *s_out, float *c_out) {
     *c_out = (float)c;
 }
 
+/* Forward declaration (hidden DSO visibility — invoked only via tail-branch
+ * from asmie_rope_f32_a64_neon when cos_row / sin_row are NULL). */
+#if ASMIE_CC_GCC || ASMIE_CC_CLANG
+__attribute__((visibility("hidden")))
+#endif
+void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p);
+
 void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p) {
     if (x == NULL || p == NULL || p->n_heads == 0U) {
         return;

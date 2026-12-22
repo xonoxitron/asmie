@@ -8,6 +8,8 @@
 
 <br/><br/>
 
+[![CI](https://img.shields.io/github/actions/workflow/status/xonoxitron/asmie/ci.yml?branch=main&style=flat-square&label=CI&labelColor=18181B&color=27272A)](https://github.com/xonoxitron/asmie/actions/workflows/ci.yml)
+[![Security](https://img.shields.io/github/actions/workflow/status/xonoxitron/asmie/security.yml?branch=main&style=flat-square&label=Security&labelColor=18181B&color=27272A)](https://github.com/xonoxitron/asmie/actions/workflows/security.yml)
 [![Core](https://img.shields.io/badge/Core-Pure%20ASM%20%2B%20C99-FF541F?style=flat-square&labelColor=18181B)](docs/ARCHITECTURE.md)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20Freestanding-27272A?style=flat-square&labelColor=18181B)](docs/ARCHITECTURE.md)
 [![Bare-Metal MCU](https://img.shields.io/badge/MCU-%3C24KB%20Flash%20%C2%B7%2014KB%20SRAM-27272A?style=flat-square&labelColor=18181B)](mcu/README.md)
@@ -21,6 +23,7 @@
 
 <p>
   <a href="#30-second-quickstart"><strong>30-Second Quickstart</strong></a> ·
+  <a href="#12-production-examples"><strong>Examples</strong></a> ·
   <a href="#six-arxiv-backed-breakthroughs"><strong>6 Breakthroughs</strong></a> ·
   <a href="#verified-benchmarks--bare-metal-footprint"><strong>Benchmarks</strong></a> ·
   <a href="#universal-model-formats"><strong>Formats</strong></a> ·
@@ -55,20 +58,26 @@ Modern LLM inference stacks force an artificial choice: bloated multi-gigabyte C
 
 ## 30-Second Quickstart
 
-### Linux & macOS (Apple Silicon & Intel) — 1-Command Live Demo
+### Linux & macOS (Apple Silicon & Intel) — 1-Line Install or Live Demo
 
 ```bash
-git clone https://github.com/asmie-ai/asmie.git
+# 1-line zero-stress install (auto-detects OS/CPU/compiler, builds, self-tests & installs to ~/.local)
+curl -fsSL https://raw.githubusercontent.com/xonoxitron/asmie/main/scripts/install.sh | bash
+```
+
+Or clone and run the 1-command live micro-LLM showcase:
+
+```bash
+git clone https://github.com/xonoxitron/asmie.git
 cd asmie
 
 # Build optimized native libasmie + asmie-cli & run a live micro-LLM showcase!
 make demo
 ```
 
-Install `asmie-cli`, `libasmie.a`, `libasmie.{so,dylib}`, headers, and `pkg-config` (`asmie.pc`) in one command:
+Install `asmie-cli`, `libasmie.a`, `libasmie.{so,dylib}`, headers, and `pkg-config` (`asmie.pc`) from a local checkout:
 
 ```bash
-# Auto-detect OS/CPU/compiler, build, run self-check tests & install to ~/.local
 ./scripts/install.sh
 
 # Or via Make directly (respects PREFIX & DESTDIR)
@@ -93,14 +102,21 @@ asmie-cli --model path/to/model.gguf --export-asmie model.asmie
 ### Windows (PowerShell — MinGW-w64 Win64 Assembly or MSVC)
 
 ```powershell
-git clone https://github.com/asmie-ai/asmie.git
+# 1-line zero-stress Windows install (auto-detects MinGW-w64 Win64 ASM, Clang, or MSVC)
+irm https://raw.githubusercontent.com/xonoxitron/asmie/main/scripts/install.ps1 | iex
+```
+
+Or clone and build directly:
+
+```powershell
+git clone https://github.com/xonoxitron/asmie.git
 cd asmie
 
 # Auto-detects MinGW-w64 (enables hand-written Win64 AVX2/SSE2 assembly!) or MSVC/Clang
 .\scripts\install.ps1
 
 # Or build directly with CMake + Ninja
-cmake -B build\win -G Ninja -DASMIE_BUILD_SHARED=ON
+cmake -B build\win -G Ninja -DASMIE_BUILD_SHARED=ON -DASMIE_BUILD_EXAMPLES=ON
 cmake --build build\win --parallel
 ctest --test-dir build\win --output-on-failure
 ```
@@ -254,6 +270,33 @@ cc -std=c99 -O3 app.c $(pkg-config --cflags --libs ~/.local/lib/pkgconfig/asmie.
 
 ---
 
+## 12 Production Examples
+
+ASMIE ships a **100% auto-testable**, zero-external-dependency suite of **12 mainstream examples** covering every major deployment pattern — build and live-test all 12 in one command:
+
+```bash
+make examples && make test-examples
+```
+
+| # | Mainstream Use Case | Path | Key ASMIE Capabilities |
+| :-: | :--- | :--- | :--- |
+| **01** | **Quickstart C99 Streaming** | [`examples/01_quickstart_c/quickstart.c`](examples/01_quickstart_c/quickstart.c) | 5-format auto-load, CPU ISA report, token streaming, TTFT & tok/s |
+| **02** | **Multi-Turn Chat REPL** | [`examples/02_interactive_chat/chat_repl.c`](examples/02_interactive_chat/chat_repl.c) | Rolling KV reuse + StreamingLLM attention-sink infinite context (`--script` testable) |
+| **03** | **Hardened OpenAI HTTP/1.1 + SSE Server** | [`examples/03_openai_http_server/http_server.c`](examples/03_openai_http_server/http_server.c) | Zero-dep `/v1/chat/completions` & `/v1/completions` SSE (`stream: true`), loopback default, constant-time Bearer auth, anti-Slowloris timeouts, anti-smuggling, per-IP rate limiting (`--selftest`) |
+| **04** | **RAG Embeddings & Batch Prefill** | [`examples/04_batch_and_rag_embeddings/batch_rag.c`](examples/04_batch_and_rag_embeddings/batch_rag.c) | Assembly `kops.vec_dot_f32` cosine top-k retrieval + tiled `asmie_eval_batch()` prefill |
+| **05** | **Speculative Decoding (All 3 Modes)** | [`examples/05_speculative_decoding/speculative_demo.c`](examples/05_speculative_decoding/speculative_demo.c) | Live N-Gram, LayerSkip & External Draft (`Q4_0` -> `F32`) bit-exact greedy parity & speedup |
+| **06** | **Universal 5-Format & XIP Export** | [`examples/06_universal_format_pipeline/format_pipeline.c`](examples/06_universal_format_pipeline/format_pipeline.c) | Magic probing, cross-format parity, 64B-aligned `.asmie` v1 export & CRC32 verification |
+| **07** | **Zero-`malloc` Embedded / RTOS XIP** | [`examples/07_zero_malloc_embedded/zero_malloc_static.c`](examples/07_zero_malloc_embedded/zero_malloc_static.c) | Zero heap: `asmie_liveness_plan()`, `asmie_io_from_memory()`, `asmie_ctx_init_static()`, `I8` ring KV |
+| **08** | **Out-of-Core Streaming (70B–671B+)** | [`examples/08_out_of_core_streaming/out_of_core_streaming.c`](examples/08_out_of_core_streaming/out_of_core_streaming.c) | `use_mmap=0, stream_layers=1` RAM-bounded layer streaming with `<1e-6` `mmap` parity |
+| **09** | **Standalone Assembly Math Engine** | [`examples/09_custom_assembly_kernels/direct_kernels.c`](examples/09_custom_assembly_kernels/direct_kernels.c) | Direct `asmie_kops_t` dispatch (zero LLM): `TQ1_58` LUT, `Q4_K`, tiled GEMM, FlashAttention |
+| **10** | **C++17/20 RAII Concurrent Pool** | [`examples/10_cpp_raii_concurrent/concurrent_workers.cpp`](examples/10_cpp_raii_concurrent/concurrent_workers.cpp) | Shared `asmie::Model` + multi-threaded `asmie::Context` workers (ASan & TSan race-free) |
+| **11** | **Zero-Pip Python Agent Pipeline** | [`examples/11_python_agent_pipeline/`](examples/11_python_agent_pipeline/) | `quickstart.py`, `streaming_chat.py`, `batch_eval_and_export.py` over pure stdlib `ctypes` |
+| **12** | **WASM SIMD128 (Node.js & Browser)** | [`examples/12_wasm_browser_node/`](examples/12_wasm_browser_node/) | Live Node.js V8 `wasm_simd128.wat` verifier + zero-CDN interactive browser playground |
+
+See [`examples/README.md`](examples/README.md) for exact build, `curl` SSE, Python, and CMake commands.
+
+---
+
 ## Six arXiv-Backed Breakthroughs
 
 Every optimization in ASMIE is derived mathematically in [`docs/RESEARCH.md`](docs/RESEARCH.md), designed down to exact SIMD register allocations in [`docs/ISA_MICROKERNELS.md`](docs/ISA_MICROKERNELS.md), and verified against an FP64 oracle in `tests/test_kernels.c`:
@@ -377,24 +420,25 @@ Zero OS, zero `libc`, zero `malloc`/`free` symbols — executing a real 2-layer 
 
 | Target MCU ELF | Active ASM Backend | Engine `.text` (Flash) | XIP Model Flash | Total Static SRAM (`.data+.bss`) | Runtime Arena Peak | Gate |
 | :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| **`asmie_cm4f.elf`** (Cortex-M4F, Hard-Float FPv4-SP) | `arm-cortex-m4f-dsp` | **19,288 B** (`18.84 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
-| **`asmie_cm4.elf`** (Cortex-M4, Thumb-2+DSP) | `arm-cortex-m4-dsp` | **21,012 B** (`20.52 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
-| **`asmie_cm0plus.elf`** (Cortex-M0+, Thumb-1) | `arm-cortex-m0plus-thumb1` | **24,332 B** (`23.76 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
+| **`asmie_cm4f.elf`** (Cortex-M4F, Hard-Float FPv4-SP) | `arm-cortex-m4f-dsp` | **19,332 B** (`18.88 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
+| **`asmie_cm4.elf`** (Cortex-M4, Thumb-2+DSP) | `arm-cortex-m4-dsp` | **21,052 B** (`20.56 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
+| **`asmie_cm0plus.elf`** (Cortex-M0+, Thumb-1) | `arm-cortex-m0plus-thumb1` | **24,384 B** (`23.81 KB`) | `42,480 B` | **14,560 B** (`14.22 KB`) | **7,152 B** | **PASS** (`<24 KB` / `<16 KB`) |
 
-### 12-Gate Production Verification Audit Summary
+### 13-Gate Production Verification & Security Audit Summary
 
-- **5,550 / 5,550** checks PASS across `make PROFILE=native test`, `make PROFILE=sanitize test` (**0 ASan / UBSan / LSan errors**, including **575** adversarial fuzz/security/truncation/path-traversal payloads), AND `make PROFILE=tsan test` (**0 ThreadSanitizer data races**).
-- **3,482 / 3,482** checks PASS on live QEMU **AArch64** (`-cpu max` SVE2, plus **2,144 / 2,144** kernel checks across all 6 CPU tiers including `cortex-a53` ARMv8.0 NEON with 0 SIGILL) AND **3,482 / 3,482** checks PASS on live QEMU **ARMv7-A** (`armv7a-neon-dsp`).
-- **475 / 475** WebAssembly SIMD128 kernel checks (`i8x16.swizzle`) PASS live in **Node.js V8**; **9 / 9** strict `make check-headers` profiles PASS with 0 warnings; `PROFILE=portable` verified **0 external libc/libm symbols**; **0 `TEXTREL`** & non-executable `GNU_STACK RW` across x86_64, AArch64 & ARMv7 `.so`.
-- **`0.000e+00`** bit-identical logits verified across **all 5 formats** (`.asmie`, GGUF v3, SafeTensors, ONNX protobuf, `llama2.c`) and zero-`malloc` XIP load.
-- **6 / 6** E2E DX gates (`tests/test_e2e_dx.sh`) PASS & 1-command `make demo`: BitNet `TQ1_58` decodes at **51,242.8 tok/s** (`46,985.5 tok/s` prefill, `0.28 ms` TTFT).
+- **5,677 / 5,677** checks PASS across `make PROFILE=native test`, `make PROFILE=sanitize test` (**0 ASan / UBSan / LSan errors**, including **1,575** adversarial security, truncation, path-traversal, and differential/mutation fuzz payloads), `make PROFILE=tsan test` (**0 ThreadSanitizer data races** across 6T shared-model torture), AND **Valgrind Memcheck** (**0 memory errors, 0 bytes leaked** across all 5 test binaries, `asmie-cli`, and all 10 C/C++ examples).
+- **Static Analysis & ELF Binary Hardening (`make audit`)**: **0 warnings/errors** under GCC `-fanalyzer`, `cppcheck`, and `shellcheck`; **FULL RELRO (`GNU_RELRO` + `BIND_NOW`), `GNU_STACK RW` (NX), PIE (`DYN`), 0 `TEXTREL`, and strictly 59 public `ASMIE_API` exports (0 leaks)** across `native`, `aarch64`, and `armv7` `.so`.
+- **3,601 / 3,601** checks PASS on live QEMU **AArch64** (`-cpu max` SVE2, plus **2,144 / 2,144** kernel checks across all 6 CPU tiers including `cortex-a53` ARMv8.0 NEON with 0 SIGILL) AND **3,601 / 3,601** checks PASS on live QEMU **ARMv7-A** (`armv7a-neon-dsp`).
+- **475 / 475** WebAssembly SIMD128 kernel checks (`i8x16.swizzle`) PASS live in **Node.js V8**; **9 / 9** strict `make check-headers` profiles PASS with 0 warnings; `PROFILE=portable` verified **0 external libc/libm symbols**; **`0.000e+00`** bit-identical logits across **all 5 formats** and zero-`malloc` XIP load.
+- **12 / 12** mainstream examples (`make test-examples`), **6 / 6** E2E DX gates (`tests/test_e2e_dx.sh`), out-of-tree CMake + Ninja + CTest (**101 / 101** targets, **5 / 5** suites), and 1-command `make demo` (**51,730.9 tok/s** decode) PASS.
 
 Reproduce every measurement on your own machine:
 
 ```bash
 make bench                  # Microkernel GFLOP/s, GB/s & end-to-end tok/s (portable vs SSE2 vs AVX2)
 make mcu                    # Bare-metal Cortex-M4F, M4 & M0+ ELFs + arm-none-eabi-size report
-make PROFILE=sanitize test  # Full 5,550-check ASan + UBSan + LSan numerical, format, runtime & security audit
+make PROFILE=sanitize test  # Full 5,677-check ASan + UBSan + LSan numerical, format, runtime & fuzz audit
+make audit                  # 9-target header ABI, GCC -fanalyzer, cppcheck, shellcheck & ELF hardening
 ```
 
 ---
@@ -442,10 +486,11 @@ asmie/
 │   ├── formats/            # Zero-dep loaders: .asmie, GGUF v2/v3, SafeTensors, ONNX, llama2.c
 │   ├── runtime/            # Universal forward graph (Dense/GQA/MLA/MoE/SSM) & speculative engine
 │   └── cli/                # Standalone asmie-cli frontend
-├── mcu/                    # Bare-metal Cortex-M4 & M0+ firmware, linker scripts & host simulator
+├── mcu/                    # Bare-metal Cortex-M4F, M4 & M0+ firmware, linker scripts & host sim
+├── examples/               # 12 mainstream production examples (HTTP/SSE, Chat, RAG, RTOS, Py/C++/WASM)
 ├── bindings/
 │   ├── python/asmie.py     # Zero-pip Python 3 stdlib ctypes binding
-│   └── cpp/asmie.hpp       # Header-only C++17 RAII binding
+│   └── cpp/asmie.hpp       # Header-only C++17/C++20 RAII binding
 ├── tools/                  # Zero-dep Python converter (convert_to_asmie.py) & model generator
 ├── scripts/                # Zero-stress installers (install.sh, install.ps1)
 ├── tests/ & benchmarks/    # FP64 oracle kernel tests, runtime/format tests & hardware benchmarks
@@ -465,7 +510,9 @@ asmie/
 | [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) | Reproducible hardware microkernel & end-to-end throughput benchmarks |
 | [`docs/PORTING.md`](docs/PORTING.md) | Port ASMIE to a new CPU ISA, OS, or microcontroller in under an hour |
 | [`mcu/README.md`](mcu/README.md) | Bare-metal Cortex-M4 & Cortex-M0+ Flash/SRAM tables & flashing guide |
+| [`examples/README.md`](examples/README.md) | 12 mainstream production examples (OpenAI HTTP/SSE, Chat REPL, RAG, RTOS, Python, C++, WASM) |
 | [`docs/BRAND_AND_SEO.md`](docs/BRAND_AND_SEO.md) | Visual identity, palette, GitHub metadata & launch playbook |
+| [`SECURITY.md`](SECURITY.md) | Threat model, parser anti-DoS, ELF hardening, HTTP server security & private disclosure |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contribution workflow, verification checklist & coding invariants |
 
 ---
@@ -474,6 +521,6 @@ asmie/
 
 Contributions of new ISA microkernels, architecture support, MCU optimizations, and benchmarks are warmly welcomed — see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`docs/PORTING.md`](docs/PORTING.md) to get started.
 
-Security issues should be reported privately per [`SECURITY.md`](SECURITY.md). Community interactions follow our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
+Security issues should be reported privately via [GitHub Private Vulnerability Reporting](https://github.com/xonoxitron/asmie/security/advisories/new) per [`SECURITY.md`](SECURITY.md). Community interactions follow our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).
 
 **ASMIE** is released under the **[MIT License](LICENSE)**.

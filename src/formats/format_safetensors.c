@@ -51,6 +51,9 @@ static asmie_status_t parse_safetensors_header(const char *json, size_t json_len
     st_entry_t *entries = NULL;
     size_t count = 0U, cap = 0U;
 
+    if (!json) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
     c.p = json;
     c.end = json + json_len;
 
@@ -356,7 +359,12 @@ asmie_status_t asmie_load_safetensors(asmie_model_t *model_out,
         fmt_arena_init(&model_out->meta_arena, opts->meta_buf, opts->meta_buf_bytes, 0U);
         model_out->owns_meta = 0U;
     } else {
-        void *mem = malloc(needed_arena);
+        void *mem;
+        if (needed_arena > FMT_MAX_META_ARENA_BYTES) {
+            st = ASMIE_ERR_OOM;
+            goto cleanup;
+        }
+        mem = malloc(needed_arena);
         if (!mem) {
             st = ASMIE_ERR_OOM;
             goto cleanup;

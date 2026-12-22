@@ -58,7 +58,7 @@ ASMIE_FILE_HEADER
  *    Builds k/128 `asmie_lut_block_tq1_58_t` (1056B) blocks using AVX2 vpsignb.
  *    ARG1=rdi(lut_out), ARG2=rsi(x), ARG3=rdx(k)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_lut_build_tq1_58_avx2
+ASMIE_FUNC_HIDDEN asmie_lut_build_tq1_58_avx2
     /* Local stack (32B): holds 32 quantized int8s for current 32-elem chunk */
     ASMIE_X64_PROLOGUE 3, 0, 10, 1, 32      /* xmm0..xmm15 */
 
@@ -211,7 +211,7 @@ ASMIE_FUNC_END asmie_lut_build_tq1_58_avx2
  *    Split-half nibble layout: qs[j]&0xF -> lut[j], qs[j]>>4 -> lut[j+32].
  *    Exact bit-for-bit integer accumulation!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_tq1_58_lut_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_tq1_58_lut_avx2
     ASMIE_X64_PROLOGUE 4, 2, 0, 1, 0        /* rbx, rbp; xmm0..xmm2 */
 
     vxorps      xmm0, xmm0, xmm0
@@ -297,7 +297,7 @@ ASMIE_FUNC_END asmie_vec_dot_tq1_58_lut_avx2
  *      ZERO multipliers, ZERO cross-lane extracts inside loop!
  *    Safely handles non-multiple-of-16 tail rows without OOB stores.
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_avx2
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_avx2
     /* Local 64B buffer for partial tail tile (<16 rows) safe store */
     ASMIE_X64_PROLOGUE 5, 2, 9, 1, 64       /* rbx, rbp; xmm0..xmm14 */
 
@@ -428,7 +428,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_avx2
  *    ARG1=rdi(out), ARG2=rsi(w_gate), ARG3=rdx(w_up), ARG4=rcx(lut),
  *    ARG5=r8(m), ARG6=r9(k)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_tq1_58_avx2
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_tq1_58_avx2
     ASMIE_X64_PROLOGUE 6, 3, 10, 1, 64      /* rbx, rbp, r12; xmm0..xmm15 */
 
     test        r8, r8

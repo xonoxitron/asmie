@@ -151,7 +151,7 @@ ASMIE_L(\lbl\()_probe_end):
     vmovaps     ymmword ptr [\r_dst + 448], ymm15
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_f32_avx2
     /* Local variables at [rsp + GF32_LOC_OFF + off]:
      *   +  0 : C_base      +  8 : A_base      + 16 : B_base
      *   + 24 : M           + 32 : N           + 40 : K
@@ -702,7 +702,7 @@ ASMIE_FUNC_END asmie_gemm_tiled_f32_avx2
     vfmadd231ps \acc3, ymm15, ymm12
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_q8_0_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_avx2
     /* Local vars at [rsp + GQ8_LOC_OFF + off]:
      *   +  0 : c_base    +  8 : a_base    + 16 : b_base
      *   + 24 : M         + 32 : N         + 40 : nb (K/32)
@@ -1188,7 +1188,7 @@ ASMIE_FUNC_END asmie_gemm_tiled_q8_0_q8_0_avx2
     vfmadd231ps \acc3, ymm15, ymm13
 .endm
 
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_q4_0_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_avx2
     /* Local vars at [rsp + GQ4_LOC_OFF + off]:
      *   +  0 : c_base    +  8 : a_base    + 16 : b_base
      *   + 24 : M         + 32 : N         + 40 : nb (K/32)

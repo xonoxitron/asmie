@@ -1,0 +1,91 @@
+/*
+ * ASMIE - Assembly Inference Engine
+ * ELF Shared Library Symbol Version Script
+ *
+ * Exports strictly the public ASMIE_API C ABI declared in include/asmie/*.h.
+ * Hides all internal helpers (fmt_*, asmie_kv_*, asmie_portable_*, raw .S
+ * microkernel entrypoints) to eliminate symbol interposition and DSO bloat.
+ */
+
+ASMIE_0.1 {
+    global:
+        /* asmie_platform.h */
+        asmie_cpu_detect_isa;
+        asmie_cpu_get_info;
+        asmie_isa_name;
+        asmie_status_str;
+        asmie_io_from_memory;
+        asmie_io_open_file;
+        asmie_io_open_mmap;
+        asmie_io_close;
+        asmie_threadpool_create;
+        asmie_threadpool_destroy;
+        asmie_threadpool_num_threads;
+        asmie_parallel_for;
+        asmie_time_ns;
+        asmie_cycle_count;
+
+        /* asmie_arena.h */
+        asmie_arena_init;
+        asmie_arena_alloc;
+        asmie_arena_calloc;
+        asmie_arena_mark;
+        asmie_arena_rewind;
+        asmie_arena_reset;
+        asmie_liveness_plan;
+        asmie_liveness_verify;
+
+        /* asmie_types.h */
+        asmie_dtype_info;
+        asmie_dtype_name;
+        asmie_dtype_row_bytes;
+
+        /* asmie_kernels.h */
+        asmie_kernels_init;
+        asmie_kernels_init_portable;
+        asmie_kernels_register_x86_64;
+        asmie_kernels_register_aarch64;
+        asmie_kernels_register_arm_mcu;
+        asmie_kernels_register_riscv;
+        asmie_kernels_register_wasm;
+
+        /* asmie_model.h */
+        asmie_tokenize;
+        asmie_detokenize;
+        asmie_model_free;
+        asmie_sampler_default_config;
+        asmie_sampler_init;
+        asmie_sampler_greedy;
+        asmie_sampler_sample;
+        asmie_ctx_default_params;
+        asmie_ctx_estimate_memory;
+        asmie_ctx_init_static;
+        asmie_ctx_create;
+        asmie_ctx_destroy;
+        asmie_ctx_deinit;
+        asmie_ctx_reset_kv;
+        asmie_eval_token;
+        asmie_eval_batch;
+        asmie_eval_speculative;
+
+        /* asmie_formats.h */
+        asmie_load_default_options;
+        asmie_format_probe;
+        asmie_format_name;
+        asmie_model_load_io;
+        asmie_model_load_file;
+        asmie_native_export_file;
+        asmie_load_native;
+        asmie_load_gguf;
+        asmie_load_safetensors;
+        asmie_load_onnx;
+        asmie_load_llama2c;
+
+        /* asmie.h */
+        asmie_gen_default_params;
+        asmie_generate_tokens;
+        asmie_generate_text;
+
+    local:
+        *;
+};

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/xonoxitron/asmie/security/advisories/new
+    about: Privately disclose parser bugs, memory-safety issues, or security vulnerabilities directly to maintainers.
+  - name: Questions & Community Discussions
+    url: https://github.com/xonoxitron/asmie/discussions
+    about: Ask porting, benchmarking, quantization, or integration questions with the community.

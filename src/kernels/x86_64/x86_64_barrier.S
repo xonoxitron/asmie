@@ -20,7 +20,7 @@
 ASMIE_FILE_HEADER
 
 /* void asmie_x86_64_spin_barrier_wait(asmie_barrier_t *b, uint32_t n_threads) */
-ASMIE_FUNC_BEGIN asmie_x86_64_spin_barrier_wait
+ASMIE_FUNC_HIDDEN asmie_x86_64_spin_barrier_wait
     ASMIE_X64_PROLOGUE 2, 0, 0, 0, 0
 
     test        rdi, rdi

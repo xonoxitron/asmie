@@ -100,7 +100,7 @@ ASMIE_L(gemv_expf_consts):
  *                                     const float *x, size_t n)
  *     x0=out, x1=w, x2=x, x3=n
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_a64_neon
     movi    v0.4s, #0
     movi    v1.4s, #0
     movi    v2.4s, #0
@@ -160,7 +160,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_a64_neon
  *                                  size_t m, size_t k)
  *     x0=y, x1=w, x2=x, x3=m, x4=k
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_a64_neon
     cbz     x3, ASMIE_L(gf32_exit)
     lsl     x5, x4, #2                      /* row_bytes = k * 4 */
 
@@ -308,7 +308,7 @@ ASMIE_FUNC_END asmie_gemv_f32_a64_neon
  *     void asmie_vec_dot_f16_a64_neon(float *out, const asmie_f16_t *w,
  *                                     const float *x, size_t n)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f16_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f16_a64_neon
     movi    v0.4s, #0
     movi    v1.4s, #0
 
@@ -358,7 +358,7 @@ ASMIE_FUNC_END asmie_vec_dot_f16_a64_neon
  *     void asmie_gemv_f16_a64_neon(float *y, const asmie_f16_t *w,
  *                                  const float *x, size_t m, size_t k)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_gemv_f16_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_f16_a64_neon
     cbz     x3, ASMIE_L(gf16_exit)
     lsl     x5, x4, #1                      /* row_bytes = k * 2 */
 
@@ -500,7 +500,7 @@ ASMIE_FUNC_END asmie_gemv_f16_a64_neon
 /* ----------------------------------------------------------------------------
  * 1.5 vec_dot_bf16 & gemv_bf16 (1-instruction shll/shll2 #16 BF16->F32!)
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_bf16_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_bf16_a64_neon
     movi    v0.4s, #0
     movi    v1.4s, #0
 
@@ -537,7 +537,7 @@ ASMIE_L(vdbf_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_bf16_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_gemv_bf16_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_bf16_a64_neon
     cbz     x3, ASMIE_L(gbf_exit)
     lsl     x5, x4, #1
 ASMIE_ALIGN_LOOP
@@ -585,7 +585,7 @@ ASMIE_FUNC_END asmie_gemv_bf16_a64_neon
  * 1.6 vec_dot_q8_0_q8_0 & gemv_q8_0_q8_0 (Baseline ARMv8.0 smull/smlal2)
  *     34B/block, QK=32. Max pairwise s16 sum = 2*128*127 = 32512 < 32767.
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_a64_neon
     lsr     x3, x3, #5                      /* nb = n / 32 */
     movi    v0.4s, #0
     cbz     x3, ASMIE_L(vdq8n_st)
@@ -618,7 +618,7 @@ ASMIE_L(vdq8n_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_gemv_q8_0_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_q8_0_q8_0_a64_neon
     cbz     x3, ASMIE_L(gq8n_exit)
     lsr     x4, x4, #5                      /* nb = k / 32 */
     mov     x5, #ASMIE_SIZEOF_BLOCK_Q8_0
@@ -762,7 +762,7 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_a64_neon
  * 1.7 vec_dot_q4_0_q8_0 & gemv_q4_0_q8_0 (Baseline ARMv8.0 smull + 3*smlal)
  *     18B/block, QK=32. Max 4*8*127 = 4064 << 32767 (single s16 acc!).
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_a64_neon
     lsr     x3, x3, #5
     movi    v0.4s, #0
     cbz     x3, ASMIE_L(vdq4n_st)
@@ -801,7 +801,7 @@ ASMIE_L(vdq4n_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_0_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_q8_0_a64_neon
     cbz     x3, ASMIE_L(gq4n_exit)
     lsr     x4, x4, #5
     mov     x5, #ASMIE_SIZEOF_BLOCK_Q4_0
@@ -962,7 +962,7 @@ ASMIE_FUNC_END asmie_gemv_q4_0_q8_0_a64_neon
  * 1.8 vec_dot_q4_k_q8_0 & gemv_q4_k_q8_0 (Baseline ARMv8.0 NEON, 144B/block)
  *     Exact GGML Q4_K super-block (256 elems = 8 sub-blocks of 32 x Q8_0).
  * ---------------------------------------------------------------------------- */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_k_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_k_q8_0_a64_neon
     lsr     x3, x3, #8                      /* nb = n / 256 */
     fmov    s0, wzr
     cbz     x3, ASMIE_L(vdq4kn_st)
@@ -1093,7 +1093,7 @@ ASMIE_L(vdq4kn_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_q4_k_q8_0_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_k_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_k_q8_0_a64_neon
     ASMIE_A64_PROLOGUE 3, 0, 1, 0
     cbz     x3, ASMIE_L(gq4kn_exit)
     mov     x19, x0                         /* y */
@@ -1127,7 +1127,7 @@ ASMIE_FUNC_END asmie_gemv_q4_k_q8_0_a64_neon
  * void asmie_lut_build_tq1_58_a64_neon(void *lut_out, const float *x, size_t k)
  *   x0=lut_out (asmie_lut_block_tq1_58_t[k/128]), x1=x, x2=k
  */
-ASMIE_FUNC_BEGIN asmie_lut_build_tq1_58_a64_neon
+ASMIE_FUNC_HIDDEN asmie_lut_build_tq1_58_a64_neon
     lsr     x3, x2, #7                      /* nb = k / 128 */
     cbz     x3, ASMIE_L(lutb_done)
 
@@ -1245,7 +1245,7 @@ ASMIE_FUNC_END asmie_lut_build_tq1_58_a64_neon
  *   Row-major asmie_block_tq1_58_t (34B) x asmie_lut_block_tq1_58_t (1056B)
  *   Zero multipliers in inner loop!
  */
-ASMIE_FUNC_BEGIN asmie_vec_dot_tq1_58_lut_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_dot_tq1_58_lut_a64_neon
     lsr     x3, x3, #7                      /* nb = n / 128 */
     fmov    s0, wzr
     cbz     x3, ASMIE_L(vdtq_st)
@@ -1292,7 +1292,7 @@ ASMIE_FUNC_END asmie_vec_dot_tq1_58_lut_a64_neon
  *   x0=y, x1=w_tiles (asmie_tile_tq1_58_t), x2=lut, x3=m, x4=k
  *   Flagship 16-row T-MAC NEON microkernel: tbl + saddw/saddw2 (ZERO multiplies!)
  */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_a64_neon
     cbz     x3, ASMIE_L(gtq_exit)
     lsr     x4, x4, #7                      /* nb = k / 128 */
     movi    v30.16b, #0x0f                  /* nibble mask */
@@ -1406,7 +1406,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_a64_neon
  *      x0=out, x1=w_gate, x2=w_up, x3=x, x4=m, x5=k
  * ============================================================================ */
 
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_f32_a64_neon
     cbz     x4, ASMIE_L(fguf32_exit)
     lsl     x6, x5, #2                      /* row_bytes */
 
@@ -1513,7 +1513,7 @@ ASMIE_L(fguf32_exit):
     ret
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_f32_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q8_0_a64_neon
     cbz     x4, ASMIE_L(fguq8n_exit)
     lsr     x5, x5, #5                      /* nb = k / 32 */
     mov     x6, #ASMIE_SIZEOF_BLOCK_Q8_0
@@ -1580,7 +1580,7 @@ ASMIE_L(fguq8n_exit):
     ret
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_q4_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q4_0_a64_neon
     cbz     x4, ASMIE_L(fguq4n_exit)
     lsr     x5, x5, #5
     mov     x6, #ASMIE_SIZEOF_BLOCK_Q4_0
@@ -1665,7 +1665,7 @@ ASMIE_A64_EXT_FP16
  *                                 const float *x, size_t n)
  * Native FP16 fmla v.8h flushed to FP32 every 32 elements (overflow-free!).
  */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f16_a64_fp16
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f16_a64_fp16
     movi    v0.4s, #0
     movi    v1.4s, #0
 
@@ -1740,7 +1740,7 @@ ASMIE_FUNC_END asmie_vec_dot_f16_a64_fp16
  * ============================================================================ */
 ASMIE_A64_EXT_DOTPROD
 
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_a64_dotprod
     lsr     x3, x3, #5
     movi    v0.4s, #0
     cbz     x3, ASMIE_L(vdq8d_st)
@@ -1767,7 +1767,7 @@ ASMIE_L(vdq8d_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_a64_dotprod
 
-ASMIE_FUNC_BEGIN asmie_gemv_q8_0_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_gemv_q8_0_q8_0_a64_dotprod
     cbz     x3, ASMIE_L(gq8d_exit)
     lsr     x4, x4, #5
     mov     x5, #ASMIE_SIZEOF_BLOCK_Q8_0
@@ -1892,7 +1892,7 @@ ASMIE_L(gq8d_exit):
     ret
 ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_a64_dotprod
 
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_a64_dotprod
     lsr     x3, x3, #5
     movi    v0.4s, #0
     cbz     x3, ASMIE_L(vdq4d_st)
@@ -1925,7 +1925,7 @@ ASMIE_L(vdq4d_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_a64_dotprod
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_0_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_q8_0_a64_dotprod
     cbz     x3, ASMIE_L(gq4d_exit)
     lsr     x4, x4, #5
     mov     x5, #ASMIE_SIZEOF_BLOCK_Q4_0
@@ -2073,7 +2073,7 @@ ASMIE_L(gq4d_exit):
 ASMIE_FUNC_END asmie_gemv_q4_0_q8_0_a64_dotprod
 
 /* DotProd Q4_K x Q8_0 (sdot directly on [0..15] nibbles!) */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_k_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_k_q8_0_a64_dotprod
     lsr     x3, x3, #8
     fmov    s0, wzr
     cbz     x3, ASMIE_L(vdq4kd_st)
@@ -2197,7 +2197,7 @@ ASMIE_L(vdq4kd_st):
     ret
 ASMIE_FUNC_END asmie_vec_dot_q4_k_q8_0_a64_dotprod
 
-ASMIE_FUNC_BEGIN asmie_gemv_q4_k_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_k_q8_0_a64_dotprod
     ASMIE_A64_PROLOGUE 3, 0, 1, 0
     cbz     x3, ASMIE_L(gq4kd_exit)
     mov     x19, x0
@@ -2224,7 +2224,7 @@ ASMIE_L(gq4kd_exit):
 ASMIE_FUNC_END asmie_gemv_q4_k_q8_0_a64_dotprod
 
 /* DotProd Fused Gate+Up SwiGLU Q8_0 and Q4_0 */
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q8_0_a64_dotprod
     cbz     x4, ASMIE_L(fguq8d_exit)
     lsr     x5, x5, #5
     mov     x6, #ASMIE_SIZEOF_BLOCK_Q8_0
@@ -2284,7 +2284,7 @@ ASMIE_L(fguq8d_exit):
     ret
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_a64_dotprod
 
-ASMIE_FUNC_BEGIN asmie_fused_gate_up_swiglu_q4_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q4_0_a64_dotprod
     cbz     x4, ASMIE_L(fguq4d_exit)
     lsr     x5, x5, #5
     mov     x6, #ASMIE_SIZEOF_BLOCK_Q4_0

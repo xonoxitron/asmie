@@ -128,8 +128,8 @@ static void test_arena_and_liveness(void) {
     void *p2 = asmie_arena_calloc(&arena, 128, 32);
     CHECK_MSG(p1 != NULL && ((uintptr_t)p1 % 64U) == 0U, "arena 64B alignment failed");
     CHECK_MSG(p2 != NULL && ((uintptr_t)p2 % 32U) == 0U, "arena 32B alignment failed");
-    int z_ok = 1;
-    for (size_t i = 0; i < 128; i++) {
+    int z_ok = (p2 != NULL);
+    for (size_t i = 0; p2 != NULL && i < 128; i++) {
         if (((uint8_t *)p2)[i] != 0) z_ok = 0;
     }
     CHECK_MSG(z_ok, "arena_calloc did not zero memory");
@@ -474,7 +474,9 @@ typedef struct synth_model_buf_s {
 static void *synth_alloc(synth_model_buf_t *sb, size_t size) {
     if (sb->n_ptrs == sb->cap_ptrs) {
         size_t ncap = (sb->cap_ptrs == 0U) ? 64U : sb->cap_ptrs * 2U;
-        sb->ptrs = (void **)realloc(sb->ptrs, ncap * sizeof(void *));
+        void **np   = (void **)realloc(sb->ptrs, ncap * sizeof(void *));
+        if (!np) abort();
+        sb->ptrs     = np;
         sb->cap_ptrs = ncap;
     }
     void *p = alloc_aligned(64, size);

@@ -179,9 +179,9 @@ def fnv1a_64(data):
 def f32_to_f16_bits(val):
     if math.isnan(val):
         return 0x7E00
-    if val > 65504.0:
+    if val >= 65520.0:
         return 0x7C00
-    if val < -65504.0:
+    if val <= -65520.0:
         return 0xFC00
     return struct.unpack("<H", struct.pack("<e", val))[0]
 
@@ -693,6 +693,8 @@ def pack_vocab_section(vocab):
     sblob = bytearray()
     for t in tokens:
         tb = t.encode("utf-8") if isinstance(t, str) else bytes(t)
+        if len(tb) > 65535:
+            raise ValueError(f"Vocabulary token length {len(tb)} exceeds 65535-byte uint16 limit")
         offsets.append(len(sblob))
         lens.append(len(tb))
         sblob.extend(tb)
@@ -1105,7 +1107,10 @@ def load_gguf_input(path):
     alignment = int(kv.get("general.alignment", 32))
     if alignment <= 0 or (alignment & (alignment - 1)) != 0:
         raise ValueError(f"Invalid GGUF alignment {alignment}")
-    arch_name = kv.get("general.architecture", b"llama").decode("utf-8")
+    arch_raw = kv.get("general.architecture", b"llama")
+    if not isinstance(arch_raw, (bytes, bytearray)):
+        raise ValueError("GGUF general.architecture must be a string")
+    arch_name = arch_raw.decode("utf-8")
     arch_map = {
         "llama": ARCH_LLAMA, "qwen2": ARCH_QWEN2, "gemma": ARCH_GEMMA,
         "gemma2": ARCH_GEMMA, "phi3": ARCH_PHI3, "gpt2": ARCH_GPT2,
@@ -1138,13 +1143,22 @@ def load_gguf_input(path):
     vocab = None
     if "tokenizer.ggml.tokens" in kv:
         toks = kv["tokenizer.ggml.tokens"]
-        tmod = kv.get("tokenizer.ggml.model", b"llama").decode("utf-8").lower()
+        if not isinstance(toks, list):
+            raise ValueError("GGUF tokenizer.ggml.tokens must be a string array")
+        tmod_raw = kv.get("tokenizer.ggml.model", b"llama")
+        if not isinstance(tmod_raw, (bytes, bytearray)):
+            raise ValueError("GGUF tokenizer.ggml.model must be a string")
+        tmod = tmod_raw.decode("utf-8").lower()
         ttype = TOK_BPE if tmod == "gpt2" else (TOK_WORDPIECE if tmod == "bert" else TOK_SPM)
+        scores_raw = kv.get("tokenizer.ggml.scores", [0.0] * len(toks))
+        merges_raw = kv.get("tokenizer.ggml.merges", [])
+        if not isinstance(scores_raw, list) or not isinstance(merges_raw, list):
+            raise ValueError("GGUF tokenizer scores/merges must be arrays")
         vocab = {
             "type": ttype,
             "tokens": toks,
-            "scores": kv.get("tokenizer.ggml.scores", [0.0] * len(toks)),
-            "merges": kv.get("tokenizer.ggml.merges", []),
+            "scores": scores_raw,
+            "merges": merges_raw,
             "bos_id": int(kv.get("tokenizer.ggml.bos_token_id", 1)),
             "eos_id": int(kv.get("tokenizer.ggml.eos_token_id", 2)),
             "pad_id": int(kv.get("tokenizer.ggml.padding_token_id", -1)),
@@ -1271,11 +1285,11 @@ def load_safetensors_input(path, config_path=None, tokenizer_path=None):
         vocab = _read_tokenizer_file(tokenizer_path, hp.get("vocab_size", 0))
     return hp, tensors, vocab
 
-def _pb_read_varint(buf, pos):
+def _pb_read_varint(buf, pos, end=None):
     val = 0
     shift = 0
-    end = len(buf)
-    while pos < end and shift < 64:
+    limit = len(buf) if end is None else end
+    while pos < limit and shift < 64:
         b = buf[pos]
         pos += 1
         if shift == 63 and b > 1:
@@ -1286,22 +1300,22 @@ def _pb_read_varint(buf, pos):
         shift += 7
     raise ValueError("Truncated or overlong protobuf varint")
 
-def _pb_skip(buf, pos, wt):
-    end = len(buf)
+def _pb_skip(buf, pos, wt, end=None):
+    limit = len(buf) if end is None else end
     if wt == 0:
-        _, pos = _pb_read_varint(buf, pos)
+        _, pos = _pb_read_varint(buf, pos, limit)
         return pos
     if wt == 1:
-        if pos + 8 > end:
+        if pos + 8 > limit:
             raise ValueError("Truncated protobuf fixed64")
         return pos + 8
     if wt == 2:
-        ln, pos = _pb_read_varint(buf, pos)
-        if pos + ln > end:
+        ln, pos = _pb_read_varint(buf, pos, limit)
+        if ln > limit - pos:
             raise ValueError("Truncated protobuf length-delimited field")
         return pos + ln
     if wt == 5:
-        if pos + 4 > end:
+        if pos + 4 > limit:
             raise ValueError("Truncated protobuf fixed32")
         return pos + 4
     raise ValueError(f"Bad protobuf wire type {wt}")
@@ -1310,24 +1324,30 @@ def load_onnx_input(path, config_path=None, tokenizer_path=None):
     with open(path, "rb") as f:
         raw = f.read()
     pos, end = 0, len(raw)
-    onnx_dmap = {1: DTYPE_F32, 2: DTYPE_U8, 3: DTYPE_I8, 5: DTYPE_I16, 6: DTYPE_I32, 10: DTYPE_F16, 16: DTYPE_BF16}
+    onnx_dmap = {
+        1: (DTYPE_F32, 4), 2: (DTYPE_U8, 1), 3: (DTYPE_I8, 1),
+        5: (DTYPE_I16, 2), 6: (DTYPE_I32, 4), 10: (DTYPE_F16, 2), 16: (DTYPE_BF16, 2),
+    }
     meta = {}
     tensors = []
     has_lm_head = False
+    saw_graph = False
 
     def parse_kv(s, e):
         k = v = ""
         while s < e:
-            tag, s = _pb_read_varint(raw, s)
+            tag, s = _pb_read_varint(raw, s, e)
             fn, wt = tag >> 3, tag & 7
             if wt == 2 and fn in (1, 2):
-                ln, s = _pb_read_varint(raw, s)
+                ln, s = _pb_read_varint(raw, s, e)
+                if ln > e - s:
+                    raise ValueError("Truncated ONNX metadata KV string")
                 txt = raw[s : s + ln].decode("utf-8", errors="ignore")
                 s += ln
                 if fn == 1: k = txt
                 else: v = txt
             else:
-                s = _pb_skip(raw, s, wt)
+                s = _pb_skip(raw, s, wt, e)
         return k, v
 
     def parse_tensor(s, e):
@@ -1337,74 +1357,102 @@ def load_onnx_input(path, config_path=None, tokenizer_path=None):
         rdata = None
         fdata = []
         while s < e:
-            tag, s = _pb_read_varint(raw, s)
+            tag, s = _pb_read_varint(raw, s, e)
             fn, wt = tag >> 3, tag & 7
             if fn == 1 and wt == 0:
-                dv, s = _pb_read_varint(raw, s)
+                dv, s = _pb_read_varint(raw, s, e)
                 dims.append(int(dv))
             elif fn == 1 and wt == 2:
-                ln, s = _pb_read_varint(raw, s)
+                ln, s = _pb_read_varint(raw, s, e)
+                if ln > e - s:
+                    raise ValueError("Truncated ONNX packed dims")
                 pe = s + ln
                 while s < pe:
-                    dv, s = _pb_read_varint(raw, s)
+                    dv, s = _pb_read_varint(raw, s, pe)
                     dims.append(int(dv))
             elif fn == 2 and wt == 0:
-                dt, s = _pb_read_varint(raw, s)
+                dt, s = _pb_read_varint(raw, s, e)
             elif fn == 4 and wt == 2:
-                ln, s = _pb_read_varint(raw, s)
+                ln, s = _pb_read_varint(raw, s, e)
+                if ln > e - s or (ln & 3) != 0:
+                    raise ValueError("Truncated or misaligned ONNX packed float_data")
                 rdata = raw[s : s + ln]
                 s += ln
             elif fn == 4 and wt == 5:
+                if s + 4 > e:
+                    raise ValueError("Truncated ONNX float_data element")
                 fdata.append(struct.unpack_from("<f", raw, s)[0])
                 s += 4
             elif fn == 8 and wt == 2:
-                ln, s = _pb_read_varint(raw, s)
+                ln, s = _pb_read_varint(raw, s, e)
+                if ln > e - s:
+                    raise ValueError("Truncated ONNX tensor name")
                 name = raw[s : s + ln].decode("utf-8")
                 s += ln
             elif fn == 9 and wt == 2:
-                ln, s = _pb_read_varint(raw, s)
+                ln, s = _pb_read_varint(raw, s, e)
+                if ln > e - s:
+                    raise ValueError("Truncated ONNX raw_data")
                 rdata = raw[s : s + ln]
                 s += ln
             else:
-                s = _pb_skip(raw, s, wt)
+                s = _pb_skip(raw, s, wt, e)
         if rdata is None and fdata:
             rdata = quantize_f32_bytes(fdata)
         return name, dims, dt, rdata
 
     while pos < end:
-        tag, pos = _pb_read_varint(raw, pos)
+        tag, pos = _pb_read_varint(raw, pos, end)
         fn, wt = tag >> 3, tag & 7
         if fn == 7 and wt == 2:
-            glen, pos = _pb_read_varint(raw, pos)
+            glen, pos = _pb_read_varint(raw, pos, end)
+            if glen > end - pos:
+                raise ValueError("Truncated ONNX GraphProto")
+            saw_graph = True
             ge = pos + glen
             gp = pos
             while gp < ge:
-                gtag, gp = _pb_read_varint(raw, gp)
+                gtag, gp = _pb_read_varint(raw, gp, ge)
                 gfn, gwt = gtag >> 3, gtag & 7
                 if gfn == 5 and gwt == 2:
-                    tlen, gp = _pb_read_varint(raw, gp)
+                    tlen, gp = _pb_read_varint(raw, gp, ge)
+                    if tlen > ge - gp:
+                        raise ValueError("Truncated ONNX TensorProto")
                     tname, dims, odt, rdata = parse_tensor(gp, gp + tlen)
                     gp += tlen
                     role, lidx, eidx = map_tensor_name_to_role(tname)
                     if role != ROLE_UNKNOWN and odt in onnx_dmap and rdata is not None:
+                        if len(dims) > 4 or any(d <= 0 or d > 0xFFFFFFFF for d in dims):
+                            raise ValueError(f"Invalid ONNX dims {dims} for {tname!r}")
+                        dt_id, elem_b = onnx_dmap[odt]
+                        ne = list(reversed(dims)) if dims else [1]
+                        n_elems = 1
+                        for d in ne:
+                            n_elems *= d
+                        if len(rdata) < n_elems * elem_b:
+                            raise ValueError(f"ONNX tensor {tname!r} data truncated ({len(rdata)} < {n_elems * elem_b})")
                         if role == ROLE_LM_HEAD:
                             has_lm_head = True
                         tensors.append({
                             "name": tname, "role": role, "layer_idx": lidx, "expert_idx": eidx,
-                            "dtype": onnx_dmap[odt], "flags": 0,
-                            "ne": list(reversed(dims)) if dims else [1],
-                            "data": rdata,
+                            "dtype": dt_id, "flags": 0,
+                            "ne": ne,
+                            "data": rdata[: n_elems * elem_b],
                         })
                 else:
-                    gp = _pb_skip(raw, gp, gwt)
+                    gp = _pb_skip(raw, gp, gwt, ge)
             pos = ge
         elif fn == 14 and wt == 2:
-            mlen, pos = _pb_read_varint(raw, pos)
+            mlen, pos = _pb_read_varint(raw, pos, end)
+            if mlen > end - pos:
+                raise ValueError("Truncated ONNX metadata_props")
             k, v = parse_kv(pos, pos + mlen)
             meta[k] = v
             pos += mlen
         else:
-            pos = _pb_skip(raw, pos, wt)
+            pos = _pb_skip(raw, pos, wt, end)
+    if not saw_graph:
+        raise ValueError("ONNX file missing GraphProto")
 
     base_dir = os.path.dirname(os.path.abspath(path))
     if not config_path:
@@ -1778,7 +1826,8 @@ def main():
 
         print(f"[asmie-convert] {args.input} ({fmt}) -> {args.output} "
               f"({len(blob)} bytes, {len(conv_tensors)} tensors, dtype={args.dtype}, align={args.align}B)")
-    except (OSError, ValueError, KeyError, struct.error, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError,
+            OverflowError, struct.error, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"[asmie-convert] error: {exc}", file=sys.stderr)
         sys.exit(1)
 

@@ -263,6 +263,9 @@ asmie_status_t asmie_generate_text(asmie_ctx_t *ctx,
     if (!ctx || !ctx->model || (prompt_len > 0U && !prompt)) {
         return ASMIE_ERR_INVALID_ARG;
     }
+    if (prompt_len > ((~(size_t)0U) / sizeof(int32_t)) - 2U) {
+        return ASMIE_ERR_OVERFLOW;
+    }
 
     int32_t  stack_ids[512];
     int32_t *ids_buf = stack_ids;
@@ -272,13 +275,14 @@ asmie_status_t asmie_generate_text(asmie_ctx_t *ctx,
 
 #if !ASMIE_FREESTANDING
     if (prompt_len + 2U > ids_cap) {
-        size_t want = prompt_len + 2U;
+        size_t   want = prompt_len + 2U;
         int32_t *hbuf = (int32_t *)malloc(want * sizeof(int32_t));
-        if (hbuf) {
-            ids_buf    = hbuf;
-            ids_cap    = want;
-            heap_alloc = 1;
+        if (!hbuf) {
+            return ASMIE_ERR_OOM;
         }
+        ids_buf    = hbuf;
+        ids_cap    = want;
+        heap_alloc = 1;
     }
 #endif
 
@@ -289,7 +293,11 @@ asmie_status_t asmie_generate_text(asmie_ctx_t *ctx,
     asmie_status_t st = asmie_tokenize(&ctx->model->tokenizer, prompt, prompt_len,
                                        ids_buf, ids_cap, &n_ids, add_bos);
     if (st == ASMIE_OK) {
-        st = asmie_generate_tokens(ctx, ids_buf, (uint32_t)n_ids, params, NULL, NULL);
+        if (n_ids > (size_t)UINT32_MAX) {
+            st = ASMIE_ERR_OVERFLOW;
+        } else {
+            st = asmie_generate_tokens(ctx, ids_buf, (uint32_t)n_ids, params, NULL, NULL);
+        }
     }
 
 #if !ASMIE_FREESTANDING

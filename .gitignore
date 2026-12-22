@@ -16,6 +16,7 @@ dist/
 *.bin
 *.hex
 *.map
+!pkg/libasmie.map
 *.wasm
 *.d
 

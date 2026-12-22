@@ -106,7 +106,7 @@ ASMIE_FUNC_END m4_accum_scaled_i32
  *    void asmie_vec_dot_q8_0_q8_0_m4(float *out, const void *w,
  *                                    const void *x_q8, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_m4
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_m4
 ASMIE_L(m4_q8_entry):
     ASMIE_THUMB2_PROLOGUE 1, 1, 0
     mov     r4, r0                          @ out
@@ -181,7 +181,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_m4
  *    void asmie_gemv_q8_0_q8_0_m4(float *y, const void *w, const void *x_q8,
  *                                 size_t m, size_t k)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_q8_0_q8_0_m4
+ASMIE_FUNC_HIDDEN asmie_gemv_q8_0_q8_0_m4
     ASMIE_THUMB2_PROLOGUE 1, 2, 16
     ASMIE_ARM32_LOAD_ARG5 r12               @ k
     mov     r4, r0                          @ y
@@ -334,7 +334,7 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_m4
  *    void asmie_vec_dot_q4_0_q8_0_m4(float *out, const void *w,
  *                                    const void *x_q8, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_m4
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_m4
 ASMIE_L(m4_q4_entry):
     ASMIE_THUMB2_PROLOGUE 1, 1, 0
     mov     r4, r0                          @ out
@@ -437,7 +437,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_m4
  *    void asmie_gemv_q4_0_q8_0_m4(float *y, const void *w, const void *x_q8,
  *                                 size_t m, size_t k)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_q4_0_q8_0_m4
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_q8_0_m4
     ASMIE_THUMB2_PROLOGUE 1, 0, 0
     ASMIE_ARM32_LOAD_ARG5 r8                @ k
     mov     r4, r0                          @ y
@@ -468,7 +468,7 @@ ASMIE_FUNC_END asmie_gemv_q4_0_q8_0_m4
  *    void asmie_vec_dot_tq1_58_lut_m4(float *out, const void *w_row,
  *                                     const void *lut, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_tq1_58_lut_m4
+ASMIE_FUNC_HIDDEN asmie_vec_dot_tq1_58_lut_m4
     ASMIE_THUMB2_PROLOGUE 1, 1, 0
     mov     r4, r0                          @ out
     mov     r5, r1                          @ w_row (asmie_block_tq1_58_t)
@@ -544,7 +544,7 @@ ASMIE_FUNC_END asmie_vec_dot_tq1_58_lut_m4
  *    void asmie_gemv_tq1_58_lut_m4(float *y, const void *w_tiles,
  *                                  const void *lut, size_t m, size_t k)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_m4
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_m4
     ASMIE_THUMB2_PROLOGUE 1, 1, 16
     ASMIE_ARM32_LOAD_ARG5 r12               @ k
     mov     r4, r0                          @ y
@@ -674,7 +674,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_m4
 /* ============================================================================
  * 7. vec_dot_f32 (VFP 4x unrolled + unaligned-safe fallback OR soft-float)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_m4
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_m4
 ASMIE_L(m4_vdf_entry):
 #if ASMIE_HAVE_ARM_FPU
     movs    r12, #0
@@ -750,7 +750,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_m4
 /* ============================================================================
  * 8. gemv_f32 (2-row unrolled VFP + unaligned-safe fallback OR soft-float)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_m4
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_m4
 #if ASMIE_HAVE_ARM_FPU
     ASMIE_THUMB2_PROLOGUE 1, 0, 0
     ASMIE_ARM32_LOAD_ARG5 r8                @ k
@@ -857,7 +857,7 @@ ASMIE_FUNC_END asmie_gemv_f32_m4
 /* ============================================================================
  * 9. vec_add_f32 (VFP 4x unrolled + unaligned-safe fallback OR soft-float)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_m4
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_m4
 #if ASMIE_HAVE_ARM_FPU
     cbz     r3, ASMIE_L(m4_vadd_done)
     orr     r12, r0, r1
@@ -931,7 +931,7 @@ ASMIE_FUNC_END asmie_vec_add_f32_m4
  *     void asmie_rmsnorm_f32_m4(float *out, const float *x,
  *                               const float *weight, size_t n, float eps)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_m4
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_f32_m4
 #if ASMIE_HAVE_ARM_FPU
     ASMIE_THUMB2_PROLOGUE 0, 0, 0
     ASMIE_ARM32_LOAD_F32_ARG5 s1, r12       @ s1 = eps (hardfp s0 OR softfp stack!)
@@ -1094,11 +1094,11 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_m4
  *     - Hosted multi-core ARMv7-A Linux: real ldrex/strex + dmb ish + wfe/sev
  * ============================================================================ */
 #if ASMIE_MCU || ASMIE_NO_THREADS
-ASMIE_FUNC_BEGIN asmie_arm_mcu_spin_barrier_wait_m4
+ASMIE_FUNC_HIDDEN asmie_arm_mcu_spin_barrier_wait_m4
     bx      lr
 ASMIE_FUNC_END asmie_arm_mcu_spin_barrier_wait_m4
 #else
-ASMIE_FUNC_BEGIN asmie_armv7_spin_barrier_wait
+ASMIE_FUNC_HIDDEN asmie_armv7_spin_barrier_wait
     cmp     r0, #0
     beq     ASMIE_L(v7_bar_done)
     cmp     r1, #1

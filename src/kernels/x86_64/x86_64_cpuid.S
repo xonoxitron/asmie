@@ -37,7 +37,7 @@ ASMIE_FILE_HEADER
 #define BIT_X86_AMX_INT8    14
 
 /* uint64_t asmie_x86_64_probe_isa_asm(void) */
-ASMIE_FUNC_BEGIN asmie_x86_64_probe_isa_asm
+ASMIE_FUNC_HIDDEN asmie_x86_64_probe_isa_asm
     /* Save rbx (clobbered by cpuid); use_avx=0 so safe on SSE2-only CPUs. */
     ASMIE_X64_PROLOGUE 1, 1, 0, 0, 0
 

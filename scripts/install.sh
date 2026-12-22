@@ -5,10 +5,10 @@
 # libasmie.{so,dylib,dll}, and asmie-cli, verifies the test suite, and installs
 # to PREFIX (default: $HOME/.local).
 #
-# Usage:
-#   ./scripts/install.sh [OPTIONS]
+# Works BOTH inside a local checkout AND piped directly over curl:
+#   curl -fsSL https://raw.githubusercontent.com/xonoxitron/asmie/main/scripts/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/xonoxitron/asmie/main/scripts/install.sh | bash -s -- --demo
 #   ./scripts/install.sh --prefix /usr/local
-#   ./scripts/install.sh --demo
 #   ./scripts/install.sh --uninstall
 
 set -eu
@@ -19,6 +19,16 @@ JOBS=""
 SKIP_TESTS=0
 RUN_DEMO=0
 UNINSTALL=0
+REPO_URL="${ASMIE_REPO_URL:-https://github.com/xonoxitron/asmie.git}"
+REPO_REF="${ASMIE_REF:-main}"
+TMP_CLONE=""
+
+cleanup() {
+    if [ -n "$TMP_CLONE" ] && [ -d "$TMP_CLONE" ]; then
+        rm -rf -- "$TMP_CLONE"
+    fi
+}
+trap cleanup EXIT HUP INT TERM
 
 usage() {
     cat << 'EOF'
@@ -26,6 +36,7 @@ ASMIE — Zero-Stress POSIX Installer (Linux / macOS / BSD / MSYS2)
 
 Usage:
   ./scripts/install.sh [OPTIONS]
+  curl -fsSL https://raw.githubusercontent.com/xonoxitron/asmie/main/scripts/install.sh | bash -s -- [OPTIONS]
 
 Options:
   --prefix <dir>      Install prefix (default: $HOME/.local)
@@ -33,12 +44,19 @@ Options:
                       aarch64 | armv7 | cortex-m4 | cortex-m4f | cortex-m0plus
                       (default: native)
   --jobs <N>          Parallel build jobs (default: auto-detected CPU count)
-  --skip-tests        Skip post-build self-check (`make test`)
-  --demo              Run 1-command live micro-LLM showcase (`make demo`)
+  --skip-tests        Skip post-build self-check (make test)
+  --demo              Run 1-command live micro-LLM showcase (make demo)
   --uninstall         Remove installed ASMIE files from PREFIX
   -h, --help          Show this help message
 
+Environment:
+  PREFIX              Default install prefix (overridden by --prefix)
+  CC                  Override C compiler (gcc | clang | cc)
+  ASMIE_REPO_URL      Git URL when running standalone via curl | bash
+  ASMIE_REF           Branch or tag to clone when running standalone (default: main)
+
 Examples:
+  curl -fsSL https://raw.githubusercontent.com/xonoxitron/asmie/main/scripts/install.sh | bash
   ./scripts/install.sh                        # Build, test & install to ~/.local
   ./scripts/install.sh --prefix /usr/local    # System-wide install (run with sudo)
   ./scripts/install.sh --demo                 # Build, test, install & run live demo
@@ -106,13 +124,43 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Locate repository root relative to this script
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+# Locate repository root (local checkout if run from file/cwd, else shallow clone for curl | bash)
+REPO_ROOT=""
+if [ -f "$0" ]; then
+    SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+    CAND_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+    if [ -f "$CAND_ROOT/Makefile" ] && [ -f "$CAND_ROOT/include/asmie/asmie.h" ]; then
+        REPO_ROOT="$CAND_ROOT"
+    fi
+fi
 
-if [ ! -f "$REPO_ROOT/Makefile" ] || [ ! -f "$REPO_ROOT/include/asmie/asmie.h" ]; then
-    log_err "Must be run from inside an ASMIE repository checkout."
-    exit 1
+if [ -z "$REPO_ROOT" ] && [ -f "./Makefile" ] && [ -f "./include/asmie/asmie.h" ]; then
+    REPO_ROOT=$(pwd)
+fi
+
+if [ "$UNINSTALL" -eq 1 ] && [ -z "$REPO_ROOT" ]; then
+    log_info "Uninstalling ASMIE from $PREFIX ..."
+    rm -f -- \
+        "$PREFIX/bin/asmie-cli" \
+        "$PREFIX/lib/libasmie.a" \
+        "$PREFIX/lib/libasmie.so" \
+        "$PREFIX/lib/libasmie.dylib" \
+        "$PREFIX/lib/libasmie.dll" \
+        "$PREFIX/lib/pkgconfig/asmie.pc"
+    rm -rf -- "$PREFIX/include/asmie"
+    log_info "Uninstall complete."
+    exit 0
+fi
+
+if [ -z "$REPO_ROOT" ]; then
+    if ! command -v git >/dev/null 2>&1; then
+        log_err "git is required for standalone install. Clone https://github.com/xonoxitron/asmie.git manually."
+        exit 1
+    fi
+    TMP_CLONE=$(mktemp -d "${TMPDIR:-/tmp}/asmie-install.XXXXXX")
+    log_info "Fetching ASMIE ($REPO_REF) from $REPO_URL ..."
+    git clone --depth 1 --branch "$REPO_REF" "$REPO_URL" "$TMP_CLONE/asmie"
+    REPO_ROOT="$TMP_CLONE/asmie"
 fi
 
 cd "$REPO_ROOT"
@@ -245,11 +293,10 @@ case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
     *)
         printf '\n  Add ASMIE CLI to your shell PATH:\n'
-        printf '    export PATH="%s/bin:$PATH"\n' "$PREFIX"
+        printf '    export PATH="%s/bin:%s"\n' "$PREFIX" "\$PATH"
         ;;
 esac
 
 printf '\n  Quick verification commands:\n'
-printf '    %s/bin/asmie-cli --info\n' "$PREFIX"
-printf '    python3 bindings/python/asmie.py --info\n'
-printf '    pkg-config --cflags --libs %s/lib/pkgconfig/asmie.pc\n' "$PREFIX"
+printf '    "%s/bin/asmie-cli" --info\n' "$PREFIX"
+printf '    pkg-config --cflags --libs "%s/lib/pkgconfig/asmie.pc"\n' "$PREFIX"

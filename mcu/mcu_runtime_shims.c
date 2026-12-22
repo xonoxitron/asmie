@@ -42,6 +42,27 @@ uint32_t mcu_cycles_read(void) {
  * 1. Freestanding Compiler Libcall Shims (-nostdlib safe)
  * ============================================================================ */
 
+void  *memcpy(void *ASMIE_RESTRICT dst, const void *ASMIE_RESTRICT src, size_t n);
+void  *memmove(void *dst, const void *src, size_t n);
+void  *memset(void *dst, int c, size_t n);
+int    memcmp(const void *a, const void *b, size_t n);
+size_t strlen(const char *s);
+
+#if defined(__ARM_EABI__)
+void __aeabi_memcpy(void *dst, const void *src, size_t n);
+void __aeabi_memcpy4(void *dst, const void *src, size_t n);
+void __aeabi_memcpy8(void *dst, const void *src, size_t n);
+void __aeabi_memmove(void *dst, const void *src, size_t n);
+void __aeabi_memmove4(void *dst, const void *src, size_t n);
+void __aeabi_memmove8(void *dst, const void *src, size_t n);
+void __aeabi_memset(void *dst, size_t n, int c);
+void __aeabi_memset4(void *dst, size_t n, int c);
+void __aeabi_memset8(void *dst, size_t n, int c);
+void __aeabi_memclr(void *dst, size_t n);
+void __aeabi_memclr4(void *dst, size_t n);
+void __aeabi_memclr8(void *dst, size_t n);
+#endif
+
 void *memcpy(void *ASMIE_RESTRICT dst, const void *ASMIE_RESTRICT src, size_t n) {
     volatile uint8_t       *d = (volatile uint8_t *)dst;
     const volatile uint8_t *s = (const volatile uint8_t *)src;

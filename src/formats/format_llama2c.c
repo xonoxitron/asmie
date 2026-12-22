@@ -480,7 +480,12 @@ asmie_status_t asmie_load_llama2c(asmie_model_t *model_out,
         fmt_arena_init(&model_out->meta_arena, opts->meta_buf, opts->meta_buf_bytes, 0U);
         model_out->owns_meta = 0U;
     } else {
-        void *mem = malloc(needed_arena);
+        void *mem;
+        if (needed_arena > FMT_MAX_META_ARENA_BYTES) {
+            st = ASMIE_ERR_OOM;
+            goto cleanup;
+        }
+        mem = malloc(needed_arena);
         if (!mem) {
             st = ASMIE_ERR_OOM;
             goto cleanup;

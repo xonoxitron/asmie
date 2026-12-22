@@ -7,6 +7,7 @@ project(asmie
 )
 
 include(GNUInstallDirs)
+include(CheckLanguage)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -22,6 +23,7 @@ option(ASMIE_MCU            "Build for bare-metal microcontroller SRAM/Flash pro
 option(ASMIE_CORTEX_M4F     "Enable Cortex-M4F hard-float FPv4-SP flags (requires ASMIE_MCU)" OFF)
 option(ASMIE_BUILD_SHARED   "Build shared library (libasmie.so/.dylib/.dll)" ON)
 option(ASMIE_BUILD_CLI      "Build asmie-cli executable" ON)
+option(ASMIE_BUILD_EXAMPLES "Build C and C++ examples in examples/" ON)
 option(ASMIE_BUILD_TESTS    "Build unit & numerical verification tests" ON)
 option(ASMIE_BUILD_BENCHES  "Build microkernel & throughput benchmarks" ON)
 option(ASMIE_SANITIZE       "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
@@ -37,6 +39,7 @@ endif()
 
 if(ASMIE_MCU OR ASMIE_FREESTANDING)
     set(ASMIE_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ASMIE_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 endif()
 
 if(ASMIE_MCU)
@@ -70,7 +73,7 @@ else()
     set(ASMIE_ARCH_DIR "portable")
 endif()
 
-message(STATUS "ASMIE v${PROJECT_VERSION} | arch=${ASMIE_ARCH_DIR} | asm=${ASMIE_USE_ASM} | shared=${ASMIE_BUILD_SHARED} | freestanding=${ASMIE_FREESTANDING} | mcu=${ASMIE_MCU}")
+message(STATUS "ASMIE v${PROJECT_VERSION} | arch=${ASMIE_ARCH_DIR} | asm=${ASMIE_USE_ASM} | shared=${ASMIE_BUILD_SHARED} | examples=${ASMIE_BUILD_EXAMPLES} | freestanding=${ASMIE_FREESTANDING} | mcu=${ASMIE_MCU}")
 
 # ============================================================================
 # Public Headers Interface Target (Always Available)
@@ -113,13 +116,22 @@ function(asmie_configure_lib_target target_name)
         elseif(ASMIE_MCU)
             target_compile_options(${target_name} PRIVATE -Os -ffunction-sections -fdata-sections)
         elseif(ASMIE_SANITIZE)
-            target_compile_options(${target_name} PRIVATE -O1 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:C>:-O1 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer -fstack-protector-strong -fvisibility=hidden>
+                $<$<COMPILE_LANGUAGE:ASM>:-O1 -g3>
+            )
             target_link_options(${target_name} PUBLIC -fsanitize=address,undefined)
         elseif(ASMIE_TSAN)
-            target_compile_options(${target_name} PRIVATE -O1 -g3 -fsanitize=thread -fno-omit-frame-pointer)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:C>:-O1 -g3 -fsanitize=thread -fno-omit-frame-pointer -fstack-protector-strong -fvisibility=hidden>
+                $<$<COMPILE_LANGUAGE:ASM>:-O1 -g3>
+            )
             target_link_options(${target_name} PUBLIC -fsanitize=thread)
         else()
-            target_compile_options(${target_name} PRIVATE -O3)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:C>:-O3 -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2>
+                $<$<COMPILE_LANGUAGE:ASM>:-O3>
+            )
         endif()
     elseif(MSVC)
         target_compile_options(${target_name} PRIVATE /W4)
@@ -168,6 +180,9 @@ set(ASMIE_INSTALL_TARGETS "")
 if(ASMIE_LIB_SRCS)
     add_library(asmie STATIC ${ASMIE_LIB_SRCS})
     asmie_configure_lib_target(asmie)
+    if(NOT ASMIE_FREESTANDING AND NOT ASMIE_MCU)
+        set_target_properties(asmie PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    endif()
     list(APPEND ASMIE_INSTALL_TARGETS asmie)
 
     if(ASMIE_BUILD_SHARED)
@@ -179,17 +194,89 @@ if(ASMIE_LIB_SRCS)
             VERSION ${PROJECT_VERSION}
             SOVERSION 0
             POSITION_INDEPENDENT_CODE ON
-            WINDOWS_EXPORT_ALL_SYMBOLS ON
+            C_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN ON
         )
+        if(UNIX AND NOT APPLE)
+            target_link_options(asmie_shared PRIVATE
+                -Wl,-z,relro,-z,now,-z,noexecstack
+            )
+            if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pkg/libasmie.map")
+                target_link_options(asmie_shared PRIVATE
+                    "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/pkg/libasmie.map"
+                )
+                set_target_properties(asmie_shared PROPERTIES
+                    LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pkg/libasmie.map"
+                )
+            endif()
+        endif()
         list(APPEND ASMIE_INSTALL_TARGETS asmie_shared)
     endif()
+
+    # Helper to apply ELF PIE + Full RELRO + NX stack hardening to hosted executables
+    function(asmie_harden_exe target_name)
+        set_target_properties(${target_name} PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        if(UNIX AND NOT APPLE AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+            target_link_options(${target_name} PRIVATE -pie -Wl,-z,relro,-z,now,-z,noexecstack)
+        endif()
+    endfunction()
 
     # CLI Executable (links static libasmie for zero runtime path issues)
     file(GLOB ASMIE_CLI_SRCS CONFIGURE_DEPENDS "src/cli/*.c")
     if(ASMIE_BUILD_CLI AND ASMIE_CLI_SRCS)
         add_executable(asmie-cli ${ASMIE_CLI_SRCS})
         target_link_libraries(asmie-cli PRIVATE asmie)
+        asmie_harden_exe(asmie-cli)
         list(APPEND ASMIE_INSTALL_TARGETS asmie-cli)
+    endif()
+
+    # Examples (C99 & C++17)
+    if(ASMIE_BUILD_EXAMPLES)
+        file(GLOB ASMIE_EXAMPLE_C_SRCS CONFIGURE_DEPENDS "examples/*/*.c")
+        foreach(ex_src ${ASMIE_EXAMPLE_C_SRCS})
+            get_filename_component(ex_name ${ex_src} NAME_WE)
+            if(WIN32 AND ex_name STREQUAL "http_server")
+                message(STATUS "ASMIE: skipping POSIX-only http_server example on Windows.")
+                continue()
+            endif()
+            add_executable(asmie_ex_${ex_name} ${ex_src})
+            set_target_properties(asmie_ex_${ex_name} PROPERTIES
+                OUTPUT_NAME ${ex_name}
+                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/examples"
+            )
+            target_link_libraries(asmie_ex_${ex_name} PRIVATE asmie)
+            asmie_harden_exe(asmie_ex_${ex_name})
+            if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+                target_compile_options(asmie_ex_${ex_name} PRIVATE -Wall -Wextra -Werror -pedantic -Wshadow)
+            endif()
+        endforeach()
+
+        file(GLOB ASMIE_EXAMPLE_CPP_SRCS CONFIGURE_DEPENDS "examples/*/*.cpp")
+        if(ASMIE_EXAMPLE_CPP_SRCS)
+            check_language(CXX)
+            if(CMAKE_CXX_COMPILER)
+                enable_language(CXX)
+                foreach(ex_src ${ASMIE_EXAMPLE_CPP_SRCS})
+                    get_filename_component(ex_name ${ex_src} NAME_WE)
+                    add_executable(asmie_ex_${ex_name} ${ex_src})
+                    set_target_properties(asmie_ex_${ex_name} PROPERTIES
+                        OUTPUT_NAME ${ex_name}
+                        CXX_STANDARD 17
+                        CXX_STANDARD_REQUIRED ON
+                        CXX_EXTENSIONS OFF
+                        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/examples"
+                    )
+                    target_include_directories(asmie_ex_${ex_name} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/bindings/cpp")
+                    target_link_libraries(asmie_ex_${ex_name} PRIVATE asmie)
+                    asmie_harden_exe(asmie_ex_${ex_name})
+                    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+                        target_compile_options(asmie_ex_${ex_name} PRIVATE -Wall -Wextra -Werror -pedantic -Wshadow)
+                    endif()
+                endforeach()
+            else()
+                message(STATUS "ASMIE: CXX compiler not available; skipping C++ examples.")
+            endif()
+        endif()
     endif()
 
     # Unit & Numerical Verification Tests
@@ -200,7 +287,10 @@ if(ASMIE_LIB_SRCS)
             get_filename_component(test_name ${test_src} NAME_WE)
             add_executable(${test_name} ${test_src})
             target_link_libraries(${test_name} PRIVATE asmie)
-            add_test(NAME ${test_name} COMMAND ${test_name})
+            add_test(NAME ${test_name}
+                COMMAND ${test_name}
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            )
         endforeach()
     endif()
 

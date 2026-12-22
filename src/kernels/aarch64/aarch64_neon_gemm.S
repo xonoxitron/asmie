@@ -34,7 +34,7 @@ ASMIE_FILE_HEADER
  * Callee-saved GPRs:
  *   x19=c, x20=a, x21=b, x22=m, x23=n, x24=k, x25=flags, x26=ldc, x27=lda, x28=ldb
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_f32_a64_neon
     cbz     x3, ASMIE_L(gemm_f32_null)
     ASMIE_A64_PROLOGUE 5, 4, 0, 0
     sub     sp, sp, #2560
@@ -445,7 +445,7 @@ ASMIE_A64_EXT_DOTPROD
  *                                             const asmie_gemm_params_t *p)
  * 2 tokens (A) x 2 rows (B) micro-tile using sdot; handles odd M/N tails & ACCUM.
  */
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_q8_0_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_a64_dotprod
     cbz     x3, ASMIE_L(gq8d_null)
     ASMIE_A64_PROLOGUE 5, 0, 0, 0
     mov     x19, x0                         /* C */
@@ -670,7 +670,7 @@ ASMIE_FUNC_END asmie_gemm_tiled_q8_0_q8_0_a64_dotprod
  *                                             const void *b_q4,
  *                                             const asmie_gemm_params_t *p)
  */
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_q4_0_q8_0_a64_dotprod
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_a64_dotprod
     cbz     x3, ASMIE_L(gq4d_null)
     ASMIE_A64_PROLOGUE 5, 0, 0, 0
     mov     x19, x0
@@ -830,7 +830,7 @@ ASMIE_A64_EXT_I8MM
  *                                          const asmie_gemm_params_t *p)
  * 2x2 tile via smmla: v_acc.4s = [a0.b0, a0.b1, a1.b0, a1.b1]!
  */
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_q8_0_q8_0_a64_i8mm
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_a64_i8mm
     cbz     x3, ASMIE_L(gq8m_null)
     ASMIE_A64_PROLOGUE 5, 0, 0, 0
     mov     x19, x0
@@ -1043,7 +1043,7 @@ ASMIE_FUNC_END asmie_gemm_tiled_q8_0_q8_0_a64_i8mm
  *                                          const asmie_gemm_params_t *p)
  * 2x2 tile via smmla unpacking B_q4 nibbles once for both A tokens!
  */
-ASMIE_FUNC_BEGIN asmie_gemm_tiled_q4_0_q8_0_a64_i8mm
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_a64_i8mm
     cbz     x3, ASMIE_L(gq4m_null)
     ASMIE_A64_PROLOGUE 5, 0, 0, 0
     mov     x19, x0

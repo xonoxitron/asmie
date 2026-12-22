@@ -18,7 +18,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -158,6 +157,8 @@ public:
         raw_.sampler.repeat_last_n  = last_n;
         return *this;
     }
+    GenParams &freq_penalty(float p) noexcept { raw_.sampler.freq_penalty = p; return *this; }
+    GenParams &presence_penalty(float p) noexcept { raw_.sampler.presence_penalty = p; return *this; }
     GenParams &seed(uint64_t s) noexcept { raw_.sampler.seed = s; return *this; }
 
     const asmie_gen_params_t &raw() const noexcept { return raw_; }
@@ -198,7 +199,6 @@ public:
                            const LoadOptions &opts = LoadOptions()) {
         Model m;
         m.model_ = std::make_unique<asmie_model_t>();
-        std::memset(m.model_.get(), 0, sizeof(asmie_model_t));
         check_status(asmie_model_load_file(m.model_.get(), path.c_str(), &opts.raw()),
                      "asmie_model_load_file");
         m.loaded_ = true;
@@ -217,7 +217,6 @@ public:
         check_status(asmie_io_from_memory(&io, data, size, io_flags), "asmie_io_from_memory");
         Model m;
         m.model_ = std::make_unique<asmie_model_t>();
-        std::memset(m.model_.get(), 0, sizeof(asmie_model_t));
         check_status(asmie_model_load_io(m.model_.get(), &io, &opts.raw()),
                      "asmie_model_load_io");
         m.loaded_ = true;
@@ -298,7 +297,7 @@ public:
         if (st == ASMIE_ERR_BOUNDS && len > sizeof(buf)) {
             std::string out(len + 1U, '\0');
             check_status(asmie_detokenize(&model_->tokenizer, token_id,
-                                          &out[0], out.size(), &len),
+                                          out.data(), out.size(), &len),
                          "asmie_detokenize");
             out.resize(len);
             return out;
@@ -427,8 +426,8 @@ public:
 
     float *eval_batch(const std::vector<int32_t> &tokens, uint32_t pos0) {
         ensure_valid();
-        if (tokens.empty()) {
-            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Context::eval_batch: empty token list");
+        if (tokens.empty() || tokens.size() > UINT32_MAX) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Context::eval_batch: invalid token count");
         }
         float *logits = nullptr;
         check_status(asmie_eval_batch(ctx_, tokens.data(),
@@ -442,6 +441,9 @@ public:
                                          const GenParams &params = GenParams(),
                                          TokenCallback on_token = {}) {
         ensure_valid();
+        if (prompt_tokens.size() > UINT32_MAX) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Context::generate_tokens: prompt too long");
+        }
         asmie_gen_params_t gp = params.raw();
         if (gp.max_new_tokens == 0U) {
             return {};

@@ -103,7 +103,7 @@ ASMIE_FUNC_END m0_accum_scaled_i32
  *    void asmie_vec_dot_tq1_58_lut_m0(float *out, const void *w_row,
  *                                     const void *lut, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_tq1_58_lut_m0
+ASMIE_FUNC_HIDDEN asmie_vec_dot_tq1_58_lut_m0
     ASMIE_M0_PROLOGUE 1, 1
     mov     r8, r0                          @ out
     mov     r9, r1                          @ w_row
@@ -187,7 +187,7 @@ ASMIE_FUNC_END asmie_vec_dot_tq1_58_lut_m0
  *   [sp + 24] : row r (0..rem-1)
  *   [sp + 28] : fp32 acc
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_tq1_58_lut_m0
+ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_m0
     ASMIE_M0_PROLOGUE 1, 1
     ASMIE_ARM32_LOAD_ARG5 r4                @ k
     sub     sp, sp, #32
@@ -331,7 +331,7 @@ ASMIE_FUNC_END asmie_gemv_tq1_58_lut_m0
  *    void asmie_vec_dot_q8_0_q8_0_m0(float *out, const void *w,
  *                                    const void *x_q8, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_m0
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_m0
     ASMIE_M0_PROLOGUE 1, 1
     mov     r8, r0                          @ out
     mov     r9, r1                          @ w
@@ -397,7 +397,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_m0
  *    void asmie_vec_dot_q4_0_q8_0_m0(float *out, const void *w,
  *                                    const void *x_q8, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_m0
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_m0
     ASMIE_M0_PROLOGUE 1, 1
     mov     r8, r0                          @ out
     mov     r9, r1                          @ w_q4
@@ -471,7 +471,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_m0
 /* ============================================================================
  * 5. spin_barrier_wait (Single-core Cortex-M0+: 2 bytes!)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_arm_mcu_spin_barrier_wait_m0
+ASMIE_FUNC_HIDDEN asmie_arm_mcu_spin_barrier_wait_m0
     bx      lr
 ASMIE_FUNC_END asmie_arm_mcu_spin_barrier_wait_m0
 

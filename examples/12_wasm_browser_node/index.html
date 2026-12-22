@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASMIE — WebAssembly SIMD128 Kernel Playground</title>
+<style>
+  :root {
+    --bg: #09090B;
+    --panel: #111114;
+    --panel-alt: #16161A;
+    --border: #27272A;
+    --text: #F4F4F5;
+    --muted: #A1A1AA;
+    --accent: #FF541F;
+    --accent-dim: rgba(255, 84, 31, 0.14);
+    --pass: #22C55E;
+    --fail: #EF4444;
+    --mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+    --sans: system-ui, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); line-height: 1.5;
+  }
+  .shell { max-width: 1120px; margin: 0 auto; padding: 36px 24px 64px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+    gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 24px; margin-bottom: 28px;
+  }
+  .eyebrow {
+    font-family: var(--mono); font-size: 11px; letter-spacing: 0.16em;
+    text-transform: uppercase; color: var(--accent); margin-bottom: 8px;
+  }
+  h1 {
+    margin: 0; font-size: clamp(26px, 4vw, 36px); font-weight: 700;
+    letter-spacing: -0.03em; line-height: 1.1;
+  }
+  .subtitle { color: var(--muted); margin: 8px 0 0; font-size: 14px; max-width: 680px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    font-family: var(--mono); font-size: 12px; padding: 6px 10px;
+    border: 1px solid var(--border); background: var(--panel); color: var(--muted);
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill.ok strong { color: var(--pass); }
+  .controls {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px;
+    background: var(--panel); border: 1px solid var(--border); padding: 16px 20px;
+    margin-bottom: 24px;
+  }
+  .field { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
+  select, input[type="number"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    padding: 7px 10px; font-family: var(--mono); font-size: 12px;
+  }
+  button {
+    background: var(--accent); color: #09090B; border: 1px solid var(--accent);
+    padding: 8px 18px; font-family: var(--mono); font-size: 12px; font-weight: 700;
+    letter-spacing: 0.06em; text-transform: uppercase; cursor: pointer;
+    transition: opacity 0.15s ease;
+  }
+  button:hover { opacity: 0.9; }
+  button.secondary {
+    background: transparent; color: var(--text); border-color: var(--border);
+  }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 12px; margin-bottom: 24px;
+  }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); padding: 16px 18px;
+  }
+  .kpi-label {
+    font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.1em; color: var(--muted);
+  }
+  .kpi-val {
+    font-family: var(--mono); font-size: 24px; font-weight: 700; margin-top: 6px;
+    color: var(--text);
+  }
+  .kpi-val.accent { color: var(--accent); }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); margin-bottom: 24px;
+    overflow-x: auto;
+  }
+  .card-head {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
+    font-family: var(--mono); font-size: 12px; text-transform: uppercase;
+    letter-spacing: 0.1em; color: var(--muted);
+  }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; }
+  th, td { padding: 11px 16px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; }
+  td.num, th.num { text-align: right; }
+  tr:last-child td { border-bottom: none; }
+  .badge {
+    display: inline-block; padding: 2px 8px; font-size: 11px; font-weight: 700;
+    border: 1px solid var(--border);
+  }
+  .badge.pass { color: var(--pass); border-color: rgba(34,197,94,0.4); background: rgba(34,197,94,0.08); }
+  .badge.fail { color: var(--fail); border-color: rgba(239,68,68,0.4); background: rgba(239,68,68,0.08); }
+  .bar-track {
+    width: 140px; height: 8px; background: var(--bg); border: 1px solid var(--border);
+    display: inline-block; vertical-align: middle; margin-right: 8px;
+  }
+  .bar-fill { height: 100%; background: var(--accent); }
+  pre {
+    margin: 0; padding: 16px 20px; font-family: var(--mono); font-size: 12px;
+    color: var(--muted); overflow-x: auto; max-height: 220px;
+  }
+  footer {
+    font-family: var(--mono); font-size: 11px; color: var(--muted);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+    border-top: 1px solid var(--border); padding-top: 16px;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div>
+      <div class="eyebrow">ASMIE v0.1.0 // WebAssembly 2.0 SIMD128 Silicon Playground</div>
+      <h1>Pure Assembly Microkernels in the Browser</h1>
+      <p class="subtitle">
+        Zero external CDN dependencies. Runs ASMIE's exact 3,268-byte WebAssembly SIMD128 binary
+        compiled from <code>src/kernels/wasm/wasm_simd128.wat</code> (<code>f32x4</code>,
+        <code>i32x4.dot_i16x8_s</code>, <code>i8x16.swizzle</code> T-MAC 1.58-bit LUT, and
+        Cody-Waite degree-6 <code>expf</code>) directly inside your browser engine.
+      </p>
+    </div>
+    <div class="pill-row">
+      <div class="pill ok" id="pill-simd">WASM SIMD128: <strong>CHECKING...</strong></div>
+      <div class="pill" id="pill-size">BINARY: <strong>3,268 B</strong></div>
+    </div>
+  </header>
+
+  <div class="controls">
+    <div class="field">
+      <label for="sel-kernel">KERNEL</label>
+      <select id="sel-kernel">
+        <option value="all">All 6 SIMD128 Exports</option>
+        <option value="vec_dot_f32">asmie_vec_dot_f32_wasm</option>
+        <option value="gemv_f32">asmie_gemv_f32_wasm</option>
+        <option value="vec_dot_q8_0">asmie_vec_dot_q8_0_q8_0_wasm</option>
+        <option value="gemv_tq1_58">asmie_gemv_tq1_58_lut_wasm (i8x16.swizzle)</option>
+        <option value="rmsnorm_f32">asmie_rmsnorm_f32_wasm</option>
+        <option value="swiglu_f32">asmie_swiglu_f32_wasm</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="inp-iters">ITERATIONS</label>
+      <input id="inp-iters" type="number" min="10" max="5000" value="300">
+    </div>
+    <button id="btn-run">Run Live Benchmark</button>
+    <button id="btn-verify" class="secondary">Quick Parity Check</button>
+  </div>
+
+  <div class="grid">
+    <div class="kpi">
+      <div class="kpi-label">Kernels Verified</div>
+      <div class="kpi-val" id="kpi-passed">— / 6</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Peak SIMD128 Speedup</div>
+      <div class="kpi-val accent" id="kpi-peak">—</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Worst Numerical Drift</div>
+      <div class="kpi-val" id="kpi-err">—</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">T-MAC LUT Throughput</div>
+      <div class="kpi-val" id="kpi-tmac">—</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <span>Live Execution Matrix (WASM SIMD128 vs Scalar JS Reference)</span>
+      <span id="run-status">IDLE</span>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Exported Microkernel</th>
+          <th>Instruction Path</th>
+          <th>Dims</th>
+          <th class="num">Max Abs Err</th>
+          <th class="num">JS (us)</th>
+          <th class="num">WASM (us)</th>
+          <th>Speedup</th>
+          <th>Parity</th>
+        </tr>
+      </thead>
+      <tbody id="results-body">
+        <tr><td colspan="8" style="color:var(--muted);">Click "Run Live Benchmark" to execute ASMIE SIMD128 kernels...</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <span>Telemetry Log</span>
+      <span>Linear Memory: 2.0 MiB (32 pages)</span>
+    </div>
+    <pre id="log-out">Ready. Embedded WASM binary assembled from src/kernels/wasm/wasm_simd128.wat.</pre>
+  </div>
+
+  <footer>
+    <span>ASMIE — Pure Cross-Platform Assembly LLM Inference Engine</span>
+    <span>Palette: Swiss Architectural Silicon (#09090B / #FF541F) // Zero External Dependencies</span>
+  </footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+
+  // Exact validated 3,268-byte WebAssembly 2.0 SIMD128 module from src/kernels/wasm/wasm_simd128.wat
+  const WASM_B64 =
+    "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";
+
+  function decodeB64(str) {
+    const bin = atob(str);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  function f32ToF16(val) {
+    const ab = new ArrayBuffer(4);
+    const dv = new DataView(ab);
+    dv.setFloat32(0, val, true);
+    const bits = dv.getUint32(0, true);
+    const sign = (bits >>> 16) & 0x8000;
+    const exp = (bits >>> 23) & 0xff;
+    const mant = bits & 0x007fffff;
+    if (exp === 0xff) return sign | 0x7c00 | (mant ? 0x0200 : 0);
+    const newExp = exp - 112;
+    if (newExp >= 31) return sign | 0x7c00;
+    if (newExp <= 0) {
+      if (newExp < -10) return sign;
+      const m = mant | 0x00800000;
+      const shift = 14 - newExp;
+      return sign | ((m + (1 << (shift - 1))) >>> shift);
+    }
+    return sign | (newExp << 10) | ((mant + 0x0fff) >>> 13);
+  }
+
+  function f16ToF32(h) {
+    const sign = (h & 0x8000) ? -1 : 1;
+    const exp = (h >>> 10) & 0x1f;
+    const mant = h & 0x03ff;
+    if (exp === 0) return sign * Math.pow(2, -14) * (mant / 1024);
+    if (exp === 31) return mant ? NaN : sign * Infinity;
+    return sign * Math.pow(2, exp - 15) * (1 + mant / 1024);
+  }
+
+  function makeRng(seed = 0xa51e1234) {
+    let s = seed >>> 0;
+    return () => {
+      s = (Math.imul(s ^ (s >>> 15), 0x85ebca6b) + 0x9e3779b9) >>> 0;
+      return (s / 0x100000000) * 2.0 - 1.0;
+    };
+  }
+
+  function maxAbsDiff(a, b) {
+    let m = 0;
+    for (let i = 0; i < a.length; i++) {
+      const d = Math.abs(a[i] - b[i]);
+      if (Number.isNaN(d)) return Infinity;
+      if (d > m) m = d;
+    }
+    return m;
+  }
+
+  const pillSimd = document.getElementById("pill-simd");
+  const logOut = document.getElementById("log-out");
+  const tbody = document.getElementById("results-body");
+  const runStatus = document.getElementById("run-status");
+
+  const wasmBytes = decodeB64(WASM_B64);
+  const simdSupported = typeof WebAssembly === "object" && WebAssembly.validate(wasmBytes);
+  pillSimd.innerHTML = simdSupported
+    ? 'WASM SIMD128: <strong>SUPPORTED</strong>'
+    : 'WASM SIMD128: <strong style="color:var(--fail)">UNSUPPORTED</strong>';
+
+  if (!simdSupported) {
+    logOut.textContent = "Your browser does not support WebAssembly SIMD128 (v128).";
+    return;
+  }
+
+  const memory = new WebAssembly.Memory({ initial: 32 });
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), { env: { memory } });
+  const ex = instance.exports;
+  const u8 = new Uint8Array(memory.buffer);
+  const f32 = new Float32Array(memory.buffer);
+  const dv = new DataView(memory.buffer);
+
+  function runSuite(selected, iters) {
+    const rng = makeRng(202612);
+    const rows = [];
+    const logs = [];
+    runStatus.textContent = "RUNNING...";
+
+    const run = (key, name, isa, dims, tol, fn) => {
+      if (selected !== "all" && selected !== key) return;
+      const r = fn();
+      const ok = r.err <= tol;
+      const speedup = r.wasmUs > 0 ? r.jsUs / r.wasmUs : 1.0;
+      rows.push({ key, name, isa, dims, err: r.err, jsUs: r.jsUs, wasmUs: r.wasmUs, speedup, ok, gops: r.gops || 0 });
+      logs.push(`[${ok ? "PASS" : "FAIL"}] ${name} (${dims}) err=${r.err.toExponential(2)} js=${r.jsUs.toFixed(2)}us wasm=${r.wasmUs.toFixed(2)}us (${speedup.toFixed(2)}x)`);
+    };
+
+    run("vec_dot_f32", "asmie_vec_dot_f32_wasm", "f32x4.mul + add (2x)", "N=1027", 1e-4, () => {
+      const N = 1027, outOff = 64, wOff = 256, xOff = 8192;
+      const w = new Float32Array(N), x = new Float32Array(N);
+      for (let i = 0; i < N; i++) { w[i] = rng(); x[i] = rng(); }
+      f32.set(w, wOff / 4); f32.set(x, xOff / 4);
+      let ref = 0;
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) { let s = 0; for (let i = 0; i < N; i++) s += w[i] * x[i]; ref = s; }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_vec_dot_f32_wasm(outOff, wOff, xOff, N);
+      const t2 = performance.now();
+      return { err: Math.abs(dv.getFloat32(outOff, true) - ref), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
+    });
+
+    run("gemv_f32", "asmie_gemv_f32_wasm", "4-row f32x4 GEMV", "131x259", 1e-4, () => {
+      const M = 131, K = 259, yOff = 64, xOff = 4096, wOff = 8192;
+      const w = new Float32Array(M * K), x = new Float32Array(K), yRef = new Float32Array(M);
+      for (let i = 0; i < M * K; i++) w[i] = rng() * 0.5;
+      for (let i = 0; i < K; i++) x[i] = rng();
+      f32.set(w, wOff / 4); f32.set(x, xOff / 4);
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) {
+        for (let r = 0; r < M; r++) {
+          let s = 0; const base = r * K;
+          for (let c = 0; c < K; c++) s += w[base + c] * x[c];
+          yRef[r] = s;
+        }
+      }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_gemv_f32_wasm(yOff, wOff, xOff, M, K);
+      const t2 = performance.now();
+      return { err: maxAbsDiff(f32.subarray(yOff / 4, yOff / 4 + M), yRef), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
+    });
+
+    run("vec_dot_q8_0", "asmie_vec_dot_q8_0_q8_0_wasm", "i32x4.dot_i16x8_s", "N=1024", 1e-3, () => {
+      const N = 1024, nb = N / 32, outOff = 64, wOff = 256, xOff = 4096;
+      for (let b = 0; b < nb; b++) {
+        const wp = wOff + b * 34, xp = xOff + b * 34;
+        dv.setUint16(wp, f32ToF16(0.05 + Math.abs(rng()) * 0.2), true);
+        dv.setUint16(xp, f32ToF16(0.05 + Math.abs(rng()) * 0.2), true);
+        for (let j = 0; j < 32; j++) {
+          dv.setInt8(wp + 2 + j, Math.round(rng() * 120));
+          dv.setInt8(xp + 2 + j, Math.round(rng() * 120));
+        }
+      }
+      let ref = 0;
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) {
+        let sum = 0;
+        for (let b = 0; b < nb; b++) {
+          const wp = wOff + b * 34, xp = xOff + b * 34;
+          let isum = 0;
+          for (let j = 0; j < 32; j++) isum += dv.getInt8(wp + 2 + j) * dv.getInt8(xp + 2 + j);
+          sum += isum * (f16ToF32(dv.getUint16(wp, true)) * f16ToF32(dv.getUint16(xp, true)));
+        }
+        ref = sum;
+      }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_vec_dot_q8_0_q8_0_wasm(outOff, wOff, xOff, N);
+      const t2 = performance.now();
+      return { err: Math.abs(dv.getFloat32(outOff, true) - ref), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
+    });
+
+    run("gemv_tq1_58", "asmie_gemv_tq1_58_lut_wasm", "i8x16.swizzle (0-MUL)", "64x512", 1e-3, () => {
+      const M = 64, K = 512, nb = K / 128, strips = M / 16;
+      const yOff = 64, lutOff = 4096, tileOff = 16384;
+      for (let kb = 0; kb < nb; kb++) {
+        const lp = lutOff + kb * 1056;
+        const q = new Int8Array(128);
+        for (let i = 0; i < 128; i++) q[i] = Math.round(rng() * 60);
+        dv.setFloat32(lp + 1024, 0.04 + Math.abs(rng()) * 0.1, true);
+        for (let p = 0; p < 64; p++) {
+          const a = q[2 * p], b = q[2 * p + 1];
+          const tbl = [-a - b, -a, -a + b, -b, 0, b, a - b, a, a + b, 0, 0, 0, 0, 0, 0, 0];
+          for (let e = 0; e < 16; e++) dv.setInt8(lp + p * 16 + e, tbl[e]);
+        }
+      }
+      for (let st = 0; st < strips; st++) {
+        for (let kb = 0; kb < nb; kb++) {
+          const tp = tileOff + (st * nb + kb) * 544;
+          for (let r = 0; r < 16; r++) dv.setUint16(tp + r * 2, f32ToF16(0.1 + Math.abs(rng()) * 0.4), true);
+          for (let g = 0; g < 16; g++) {
+            for (let b = 0; b < 32; b++) {
+              u8[tp + 32 + g * 32 + b] = (Math.floor((rng() + 1) * 4.49) % 9) | ((Math.floor((rng() + 1) * 4.49) % 9) << 4);
+            }
+          }
+        }
+      }
+      const yRef = new Float32Array(M);
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) {
+        yRef.fill(0);
+        for (let st = 0; st < strips; st++) {
+          for (let kb = 0; kb < nb; kb++) {
+            const tp = tileOff + (st * nb + kb) * 544, lp = lutOff + kb * 1056;
+            const dx = dv.getFloat32(lp + 1024, true);
+            const acc = new Int32Array(16);
+            for (let g = 0; g < 16; g++) {
+              const qb = tp + 32 + g * 32, lb = lp + g * 64;
+              for (let r = 0; r < 16; r++) {
+                const b0 = u8[qb + r], b1 = u8[qb + 16 + r];
+                acc[r] += dv.getInt8(lb + (b0 & 0x0f)) + dv.getInt8(lb + 16 + (b1 & 0x0f)) +
+                          dv.getInt8(lb + 32 + (b0 >>> 4)) + dv.getInt8(lb + 48 + (b1 >>> 4));
+              }
+            }
+            for (let r = 0; r < 16; r++) yRef[st * 16 + r] += acc[r] * f16ToF32(dv.getUint16(tp + r * 2, true)) * dx;
+          }
+        }
+      }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_gemv_tq1_58_lut_wasm(yOff, tileOff, lutOff, M, K);
+      const t2 = performance.now();
+      const wasmUs = (t2 - t1) * 1000 / iters;
+      return { err: maxAbsDiff(f32.subarray(yOff / 4, yOff / 4 + M), yRef), jsUs: (t1 - t0) * 1000 / iters, wasmUs, gops: (2 * M * K) / (wasmUs * 1000) };
+    });
+
+    run("rmsnorm_f32", "asmie_rmsnorm_f32_wasm", "2-pass f32x4 RMSNorm", "N=1027", 1e-5, () => {
+      const N = 1027, outOff = 64, xOff = 8192, wOff = 16384, eps = 1e-5;
+      const x = new Float32Array(N), w = new Float32Array(N), oRef = new Float32Array(N);
+      for (let i = 0; i < N; i++) { x[i] = rng() * 2.0; w[i] = 0.8 + rng() * 0.4; }
+      f32.set(x, xOff / 4); f32.set(w, wOff / 4);
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) {
+        let ss = 0; for (let i = 0; i < N; i++) ss += x[i] * x[i];
+        const inv = 1.0 / Math.sqrt(ss / N + eps);
+        for (let i = 0; i < N; i++) oRef[i] = x[i] * inv * w[i];
+      }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_rmsnorm_f32_wasm(outOff, xOff, wOff, N, eps);
+      const t2 = performance.now();
+      return { err: maxAbsDiff(f32.subarray(outOff / 4, outOff / 4 + N), oRef), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
+    });
+
+    run("swiglu_f32", "asmie_swiglu_f32_wasm", "Cody-Waite deg-6 expf", "N=1027", 1e-5, () => {
+      const N = 1027, outOff = 64, gOff = 8192, uOff = 16384;
+      const g = new Float32Array(N), u = new Float32Array(N), oRef = new Float32Array(N);
+      for (let i = 0; i < N; i++) { g[i] = rng() * 6.0; u[i] = rng() * 2.0; }
+      g[0] = -100.0;
+      f32.set(g, gOff / 4); f32.set(u, uOff / 4);
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) {
+        for (let i = 0; i < N; i++) oRef[i] = (g[i] < -88 ? 0 : g[i] / (1 + Math.exp(-g[i]))) * u[i];
+      }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_swiglu_f32_wasm(outOff, gOff, uOff, N);
+      const t2 = performance.now();
+      return { err: maxAbsDiff(f32.subarray(outOff / 4, outOff / 4 + N), oRef), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
+    });
+
+    const maxSp = Math.max(...rows.map(r => r.speedup), 1);
+    tbody.innerHTML = rows.map(r => {
+      const pct = Math.min(100, Math.round((r.speedup / maxSp) * 100));
+      return `<tr>
+        <td>${r.name}</td>
+        <td style="color:var(--muted)">${r.isa}</td>
+        <td>${r.dims}</td>
+        <td class="num">${r.err.toExponential(2)}</td>
+        <td class="num">${r.jsUs.toFixed(2)}</td>
+        <td class="num">${r.wasmUs.toFixed(2)}</td>
+        <td><span class="bar-track"><span class="bar-fill" style="width:${pct}%"></span></span>${r.speedup.toFixed(2)}x</td>
+        <td><span class="badge ${r.ok ? "pass" : "fail"}">${r.ok ? "PASS" : "FAIL"}</span></td>
+      </tr>`;
+    }).join("");
+
+    const nPass = rows.filter(r => r.ok).length;
+    document.getElementById("kpi-passed").textContent = `${nPass} / ${rows.length}`;
+    document.getElementById("kpi-peak").textContent = `${maxSp.toFixed(2)}x`;
+    document.getElementById("kpi-err").textContent = Math.max(...rows.map(r => r.err)).toExponential(2);
+    const tmac = rows.find(r => r.key === "gemv_tq1_58");
+    document.getElementById("kpi-tmac").textContent = tmac ? `${tmac.gops.toFixed(2)} GOPS` : "—";
+    runStatus.textContent = nPass === rows.length ? "ALL PASS" : "CHECK FAILURES";
+    logOut.textContent = logs.join("\n");
+  }
+
+  document.getElementById("btn-run").addEventListener("click", () => {
+    const sel = document.getElementById("sel-kernel").value;
+    const iters = Math.max(10, Math.min(5000, parseInt(document.getElementById("inp-iters").value, 10) || 300));
+    runSuite(sel, iters);
+  });
+  document.getElementById("btn-verify").addEventListener("click", () => {
+    runSuite("all", 25);
+  });
+
+  // Auto-run fast parity check on load
+  runSuite("all", 40);
+})();
+</script>
+</body>
+</html>

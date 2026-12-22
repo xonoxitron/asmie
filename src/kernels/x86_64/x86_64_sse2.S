@@ -82,7 +82,7 @@ ASMIE_L(\lbl_prefix\()_done):
 /* ============================================================================
  * 1. void asmie_vec_dot_f32_sse2(float *out, const float *w, const float *x, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_f32_sse2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_f32_sse2
     ASMIE_X64_PROLOGUE 4, 0, 3, 0, 0        /* uses xmm0..xmm8 (n_xmm=3 -> xmm6..xmm8) */
 
     xorps       xmm0, xmm0
@@ -174,7 +174,7 @@ ASMIE_FUNC_END asmie_vec_dot_f32_sse2
  * 2. void asmie_gemv_f32_sse2(float *y, const float *w, const float *x, size_t m, size_t k)
  *    4-row unrolled SSE2 GEMV (loads x once per 4 rows!) + 1-row tail.
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_gemv_f32_sse2
+ASMIE_FUNC_HIDDEN asmie_gemv_f32_sse2
     ASMIE_X64_PROLOGUE 5, 3, 5, 0, 0        /* rbx, rbp, r12; xmm6..xmm10 */
 
     test        rcx, rcx
@@ -368,7 +368,7 @@ ASMIE_FUNC_END asmie_gemv_f32_sse2
  * 3. void asmie_vec_dot_q8_0_q8_0_sse2(float *out, const void *w, const void *x, size_t n)
  *    Pure SSE2 signed int8 x int8 via (punpcklbw/hbw + psraw 8) + pmaddwd!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q8_0_q8_0_sse2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_sse2
     ASMIE_X64_PROLOGUE 4, 0, 3, 0, 0        /* xmm0..xmm8 */
 
     xorps       xmm0, xmm0                  /* float accumulator */
@@ -448,7 +448,7 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_sse2
  * 4. void asmie_vec_dot_q4_0_q8_0_sse2(float *out, const void *w, const void *x, size_t n)
  *    Pure SSE2 split-half Q4_0 x Q8_0 dot product.
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_dot_q4_0_q8_0_sse2
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_sse2
     ASMIE_X64_PROLOGUE 4, 0, 5, 0, 0        /* xmm0..xmm10 */
 
     xorps       xmm0, xmm0
@@ -534,7 +534,7 @@ ASMIE_FUNC_END asmie_vec_dot_q4_0_q8_0_sse2
  * 5. void asmie_rmsnorm_f32_sse2(float *out, const float *x, const float *w, size_t n, float eps)
  *    4P + 1F (xmm0 = eps)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_sse2
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_f32_sse2
     ASMIE_X64_PROLOGUE_4P_1F 0, 2, 0, 0     /* xmm0..xmm7 */
 
     test        rcx, rcx
@@ -699,7 +699,7 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_sse2
 /* ============================================================================
  * 6. void asmie_vec_add_f32_sse2(float *dst, const float *a, const float *b, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_sse2
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_sse2
     ASMIE_X64_PROLOGUE 4, 0, 0, 0, 0        /* uses only xmm0..xmm5 */
 
     xor         rax, rax
@@ -769,7 +769,7 @@ ASMIE_FUNC_END asmie_vec_add_f32_sse2
  * 7. void asmie_vec_fma_scale_f32_sse2(float *dst, const float *x, size_t n, float scale)
  *    dst[i] += x[i] * scale (3P + 1F in xmm0)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_fma_scale_f32_sse2
+ASMIE_FUNC_HIDDEN asmie_vec_fma_scale_f32_sse2
     ASMIE_X64_PROLOGUE_3P_1F 0, 0, 0, 0     /* uses only xmm0..xmm5 */
 
     shufps      xmm0, xmm0, 0x00            /* broadcast scale */

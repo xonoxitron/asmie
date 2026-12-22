@@ -644,7 +644,9 @@ typedef struct bench_model_s {
 static void *bm_alloc(bench_model_t *bm, size_t sz) {
     if (bm->n_allocs == bm->cap_allocs) {
         size_t nc = (bm->cap_allocs == 0U) ? 64U : bm->cap_allocs * 2U;
-        bm->allocs = (void **)realloc(bm->allocs, nc * sizeof(void *));
+        void **np = (void **)realloc(bm->allocs, nc * sizeof(void *));
+        if (!np) abort();
+        bm->allocs     = np;
         bm->cap_allocs = nc;
     }
     void *p = alloc_aligned(64, sz);

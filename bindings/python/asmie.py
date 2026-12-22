@@ -185,7 +185,7 @@ _SPEC_BY_NAME = {
 _ASMIE_TOKEN_CB = ctypes.CFUNCTYPE(
     ctypes.c_int,
     ctypes.c_int32,
-    ctypes.c_char_p,
+    ctypes.c_void_p,
     ctypes.c_size_t,
     ctypes.c_void_p,
 )
@@ -656,9 +656,13 @@ def load_library(lib_path: Optional[Union[str, os.PathLike]] = None) -> ctypes.C
     if _LIB_CACHE is not None and lib_path is None:
         return _LIB_CACHE
 
-    candidates: List[Path] = []
     if lib_path is not None:
-        candidates.append(Path(lib_path))
+        explicit = Path(lib_path)
+        if not explicit.is_file():
+            raise FileNotFoundError(f"Explicit ASMIE shared library not found: {explicit}")
+        return _bind_functions(ctypes.CDLL(str(explicit)))
+
+    candidates: List[Path] = []
     env_path = os.environ.get("ASMIE_LIB_PATH")
     if env_path:
         candidates.append(Path(env_path))
@@ -920,7 +924,10 @@ class AsmieModel:
         self.close()
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
         if not getattr(self, "_closed", True):
@@ -1131,7 +1138,10 @@ class AsmieContext:
         self.close()
 
     def __del__(self) -> None:
-        self.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self) -> None:
         if not getattr(self, "_closed", True) and self._ctx_ptr:
@@ -1206,6 +1216,9 @@ class AsmieContext:
         top_p: float = 0.95,
         min_p: float = 0.0,
         repeat_penalty: float = 1.0,
+        freq_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        repeat_last_n: int = 64,
         seed: int = 42,
         stop_token_id: int = -1,
         on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
@@ -1218,7 +1231,7 @@ class AsmieContext:
         cb_error: List[BaseException] = []
 
         @_ASMIE_TOKEN_CB
-        def _cb(token_id: int, piece_ptr: bytes, piece_len: int, _uctx: int) -> int:
+        def _cb(token_id: int, piece_ptr: int, piece_len: int, _uctx: int) -> int:
             try:
                 raw_bytes = (
                     ctypes.string_at(piece_ptr, piece_len)
@@ -1244,6 +1257,9 @@ class AsmieContext:
         gp.sampler.top_p = float(top_p)
         gp.sampler.min_p = float(min_p)
         gp.sampler.repeat_penalty = float(repeat_penalty)
+        gp.sampler.freq_penalty = float(freq_penalty)
+        gp.sampler.presence_penalty = float(presence_penalty)
+        gp.sampler.repeat_last_n = int(repeat_last_n)
         gp.sampler.seed = int(seed)
         gp.on_token = _cb
         gp.user_ctx = None
@@ -1267,8 +1283,12 @@ class AsmieContext:
         top_p: float = 0.95,
         min_p: float = 0.0,
         repeat_penalty: float = 1.0,
+        freq_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        repeat_last_n: int = 64,
         seed: int = 42,
         stop_token_id: int = -1,
+        on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
     ) -> List[int]:
         """Generate raw token IDs from a sequence of prompt token IDs."""
         self._ensure_open()
@@ -1282,6 +1302,7 @@ class AsmieContext:
         )
         out_arr = (ctypes.c_int32 * max_tokens)()
         n_gen = ctypes.c_uint32(0)
+        cb_error: List[BaseException] = []
 
         gp = self._lib.asmie_gen_default_params()
         gp.max_new_tokens = int(max_tokens)
@@ -1291,11 +1312,39 @@ class AsmieContext:
         gp.sampler.top_p = float(top_p)
         gp.sampler.min_p = float(min_p)
         gp.sampler.repeat_penalty = float(repeat_penalty)
+        gp.sampler.freq_penalty = float(freq_penalty)
+        gp.sampler.presence_penalty = float(presence_penalty)
+        gp.sampler.repeat_last_n = int(repeat_last_n)
         gp.sampler.seed = int(seed)
+
+        _cb_ref = None
+        if on_token is not None:
+            @_ASMIE_TOKEN_CB
+            def _cb(token_id: int, piece_ptr: int, piece_len: int, _uctx: int) -> int:
+                try:
+                    raw_bytes = (
+                        ctypes.string_at(piece_ptr, piece_len)
+                        if piece_ptr and piece_len > 0
+                        else b""
+                    )
+                    piece = raw_bytes.decode("utf-8", errors="replace")
+                    cont = on_token(int(token_id), piece)
+                    if cont is False:
+                        return 1
+                    return 0
+                except BaseException as exc:
+                    cb_error.append(exc)
+                    return 1
+
+            _cb_ref = _cb
+            gp.on_token = _cb_ref
+            gp.user_ctx = None
 
         st = self._lib.asmie_generate_tokens(
             self._ctx_ptr, in_arr, n_prompt, ctypes.byref(gp), out_arr, ctypes.byref(n_gen)
         )
+        if cb_error:
+            raise cb_error[0]
         _check(self._lib, st, "asmie_generate_tokens")
         return [int(out_arr[i]) for i in range(n_gen.value)]
 

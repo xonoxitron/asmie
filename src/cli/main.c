@@ -9,9 +9,24 @@
 
 #include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Sane CLI abuse-prevention limits */
+#define ASMIE_CLI_MAX_TOKENS       UINT32_C(65536)
+#define ASMIE_CLI_MAX_THREADS      UINT32_C(256)
+#define ASMIE_CLI_MAX_SEQ          UINT32_C(131072)
+#define ASMIE_CLI_MAX_DRAFT_K      UINT32_C(16)
+#define ASMIE_CLI_MAX_PROMPT_BYTES ((size_t)65536U)
+
+static volatile sig_atomic_t g_cli_interrupted = 0;
+
+static void cli_on_sigint(int sig) {
+    ASMIE_UNUSED(sig);
+    g_cli_interrupted = 1;
+}
 
 static const char *arch_name(asmie_arch_type_t arch) {
     switch (arch) {
@@ -315,6 +330,9 @@ typedef struct cli_stream_ctx_s {
 static int cli_on_token(int32_t token_id, const char *piece,
                         size_t piece_len, void *user_ctx) {
     ASMIE_UNUSED(token_id);
+    if (g_cli_interrupted) {
+        return 1;
+    }
     cli_stream_ctx_t *sc = (cli_stream_ctx_t *)user_ctx;
     if (sc->count == 0U) {
         sc->t_first_tok_ns = asmie_time_ns();
@@ -324,7 +342,7 @@ static int cli_on_token(int32_t token_id, const char *piece,
         fwrite(piece, 1U, piece_len, stdout);
         fflush(stdout);
     }
-    return 0;
+    return g_cli_interrupted ? 1 : 0;
 }
 
 int main(int argc, char **argv) {
@@ -438,6 +456,33 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (gparams.max_new_tokens > ASMIE_CLI_MAX_TOKENS) {
+        fprintf(stderr, "Error: --max-tokens (%u) exceeds limit (%u)\n",
+                gparams.max_new_tokens, ASMIE_CLI_MAX_TOKENS);
+        return 1;
+    }
+    if (cparams.n_threads > ASMIE_CLI_MAX_THREADS) {
+        fprintf(stderr, "Error: --threads (%u) exceeds limit (%u)\n",
+                cparams.n_threads, ASMIE_CLI_MAX_THREADS);
+        return 1;
+    }
+    if (cparams.max_seq_len > ASMIE_CLI_MAX_SEQ) {
+        fprintf(stderr, "Error: --ring-cap/--max-seq (%u) exceeds limit (%u)\n",
+                cparams.max_seq_len, ASMIE_CLI_MAX_SEQ);
+        return 1;
+    }
+    if (cparams.spec.draft_k > ASMIE_CLI_MAX_DRAFT_K) {
+        fprintf(stderr, "Error: --draft-k (%u) exceeds limit (%u)\n",
+                cparams.spec.draft_k, ASMIE_CLI_MAX_DRAFT_K);
+        return 1;
+    }
+    size_t prompt_len = strlen(prompt);
+    if (prompt_len > ASMIE_CLI_MAX_PROMPT_BYTES) {
+        fprintf(stderr, "Error: --prompt length (%zu bytes) exceeds limit (%zu bytes)\n",
+                prompt_len, ASMIE_CLI_MAX_PROMPT_BYTES);
+        return 1;
+    }
+
     if (cparams.kv_sink_len > 0U && cparams.max_seq_len > 0U &&
         cparams.kv_sink_len >= cparams.max_seq_len) {
         fprintf(stderr, "Error: --sink-len (%u) must be strictly less than --ring-cap (%u)\n",
@@ -490,9 +535,11 @@ int main(int argc, char **argv) {
     if (info_only) {
         print_cpu_info(cparams.isa_force_mask);
         print_model_info(&model, &cparams);
-        if (has_draft_model) asmie_model_free(&draft_model);
-        asmie_model_free(&model);
-        return 0;
+        if (!export_path) {
+            if (has_draft_model) asmie_model_free(&draft_model);
+            asmie_model_free(&model);
+            return 0;
+        }
     }
 
     if (export_path) {
@@ -524,6 +571,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    g_cli_interrupted = 0;
+    (void)signal(SIGINT, cli_on_sigint);
+
     cli_stream_ctx_t sctx;
     sctx.t_start_ns     = asmie_time_ns();
     sctx.t_first_tok_ns = 0U;
@@ -537,7 +587,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
-    st = asmie_generate_text(ctx, prompt, strlen(prompt), &gparams);
+    st = asmie_generate_text(ctx, prompt, prompt_len, &gparams);
     uint64_t t_done_ns = asmie_time_ns();
     fputc('\n', stdout);
     fflush(stdout);

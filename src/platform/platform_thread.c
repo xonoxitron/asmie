@@ -322,7 +322,8 @@ static void asmie_zero_bytes(void *ptr, size_t n) {
 asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
     uint32_t nt = n_threads;
     void *raw;
-    uintptr_t aligned_addr;
+    size_t mis;
+    size_t pad;
     asmie_threadpool_t *tp;
     uint32_t i;
 
@@ -336,9 +337,9 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
     if (raw == NULL) {
         return NULL;
     }
-    aligned_addr = ((uintptr_t)raw + (uintptr_t)(ASMIE_CACHELINE_SIZE - 1U)) &
-                   ~(uintptr_t)(ASMIE_CACHELINE_SIZE - 1U);
-    tp = (asmie_threadpool_t *)aligned_addr;
+    mis = (size_t)((uintptr_t)raw & (uintptr_t)(ASMIE_CACHELINE_SIZE - 1U));
+    pad = (mis != 0U) ? (ASMIE_CACHELINE_SIZE - mis) : 0U;
+    tp = (asmie_threadpool_t *)(void *)((uint8_t *)raw + pad);
     asmie_zero_bytes(tp, sizeof(*tp));
     tp->raw_alloc         = raw;
     tp->n_threads         = nt;
@@ -368,17 +369,32 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
         return NULL;
     }
 
-    tp->done_slots = (asmie_tp_done_slot_t *)(
-        ((uintptr_t)tp->done_raw + (uintptr_t)(ASMIE_CACHELINE_SIZE - 1U)) &
-        ~(uintptr_t)(ASMIE_CACHELINE_SIZE - 1U));
+    {
+        size_t done_mis = (size_t)((uintptr_t)tp->done_raw & (uintptr_t)(ASMIE_CACHELINE_SIZE - 1U));
+        size_t done_pad = (done_mis != 0U) ? (ASMIE_CACHELINE_SIZE - done_mis) : 0U;
+        tp->done_slots = (asmie_tp_done_slot_t *)(void *)((uint8_t *)tp->done_raw + done_pad);
+    }
     asmie_zero_bytes(tp->done_slots, sizeof(asmie_tp_done_slot_t) * (size_t)(nt - 1U));
 
 #if ASMIE_OS_WINDOWS
     InitializeCriticalSection(&tp->park_cs);
     InitializeConditionVariable(&tp->park_cv);
 #else
-    (void)pthread_mutex_init(&tp->park_mtx, NULL);
-    (void)pthread_cond_init(&tp->park_cv, NULL);
+    if (pthread_mutex_init(&tp->park_mtx, NULL) != 0) {
+        free(tp->done_raw);
+        free(tp->worker_args);
+        free(tp->workers);
+        free(raw);
+        return NULL;
+    }
+    if (pthread_cond_init(&tp->park_cv, NULL) != 0) {
+        (void)pthread_mutex_destroy(&tp->park_mtx);
+        free(tp->done_raw);
+        free(tp->worker_args);
+        free(tp->workers);
+        free(raw);
+        return NULL;
+    }
 #endif
 
     for (i = 1U; i < nt; ++i) {

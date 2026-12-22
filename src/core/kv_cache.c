@@ -227,8 +227,8 @@ asmie_status_t asmie_kv_init_static(asmie_kv_cache_t *kv,
         if (!ssm_base) {
             return ASMIE_ERR_OOM;
         }
-        kv->ssm_conv_state  = (float *)ssm_base;
-        kv->ssm_h_state     = (float *)(ssm_base + h_off);
+        kv->ssm_conv_state  = (float *)(void *)ssm_base;
+        kv->ssm_h_state     = (float *)(void *)(ssm_base + h_off);
         kv->ssm_state_bytes = total_ssm;
     }
 #endif

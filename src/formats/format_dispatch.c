@@ -1876,7 +1876,7 @@ int fmt_json_read_bool(fmt_json_cursor_t *c, int *out) {
 }
 
 static int fmt_json_skip_value_depth(fmt_json_cursor_t *c, int depth) {
-    if (depth > 64) return 0;
+    if (depth > FMT_MAX_JSON_DEPTH) return 0;
     fmt_json_skip_ws(c);
     if (c->p >= c->end) return 0;
 

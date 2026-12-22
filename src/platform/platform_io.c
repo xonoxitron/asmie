@@ -514,7 +514,11 @@ asmie_status_t asmie_io_open_file(asmie_io_t *io, const char *path) {
     if (path == NULL) {
         return ASMIE_ERR_INVALID_ARG;
     }
+#ifdef O_CLOEXEC
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+#else
     fd = open(path, O_RDONLY);
+#endif
     if (fd < 0) {
         return ASMIE_ERR_IO;
     }

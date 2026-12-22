@@ -6,7 +6,7 @@ includedir=${prefix}/include
 Name: asmie
 Description: ASMIE - Pure Cross-Platform Assembly LLM Inference Engine
 Version: @ASMIE_VERSION@
-URL: https://github.com/asmie-ai/asmie
+URL: https://github.com/xonoxitron/asmie
 Libs: "-L${libdir}" -lasmie
 Libs.private: @ASMIE_LIBS_PRIVATE@
 Cflags: "-I${includedir}"

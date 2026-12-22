@@ -82,7 +82,7 @@ ASMIE_FILE_HEADER
  *                                size_t n, float eps)
  *    4P + 1F (xmm0 = eps). In-place safe (out == x).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_f32_avx2
     ASMIE_X64_PROLOGUE_4P_1F 0, 3, 1, 0     /* xmm0..xmm8 */
 
     test        rcx, rcx
@@ -279,7 +279,7 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_avx2
  *    with exact AVX2 vpackssdw/vpacksswb + vpermq 0xD8 lane-order fix.
  *    Handles arbitrary n (zero-padded final block on n % 32 != 0) & w == NULL!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_quant_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_quant_q8_0_avx2
     ASMIE_X64_PROLOGUE_4P_1F 0, 6, 1, 0     /* xmm0..xmm11 */
 
     test        rcx, rcx
@@ -583,7 +583,7 @@ ASMIE_FUNC_END asmie_rmsnorm_quant_q8_0_avx2
  * 3. void asmie_swiglu_f32_avx2(float *out, const float *gate, const float *up, size_t n)
  *    out[i] = (gate[i] * up[i]) / (1.0f + expf(-gate[i]))  (in-place safe!)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_swiglu_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_swiglu_f32_avx2
     ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm0..xmm7 */
 
     xor         rax, rax
@@ -636,7 +636,7 @@ ASMIE_FUNC_END asmie_swiglu_f32_avx2
  * 4. void asmie_silu_f32_avx2(float *out, const float *x, size_t n)
  *    out[i] = x[i] / (1.0f + expf(-x[i]))  (in-place safe!)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_silu_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_silu_f32_avx2
     ASMIE_X64_PROLOGUE 3, 0, 2, 1, 0        /* xmm0..xmm7 */
 
     xor         rax, rax
@@ -685,7 +685,7 @@ ASMIE_FUNC_END asmie_silu_f32_avx2
  * 5. void asmie_softmax_f32_avx2(float *out, const float *x, size_t n)
  *    Safe 3-pass AVX2 softmax with degree-6 Cody-Waite expf (in-place safe!).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_softmax_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_softmax_f32_avx2
     ASMIE_X64_PROLOGUE 3, 0, 3, 1, 0        /* xmm0..xmm8 */
 
     test        rdx, rdx
@@ -851,7 +851,7 @@ ASMIE_FUNC_END asmie_softmax_f32_avx2
  *    Supports BOTH LLaMA interleaved (mode==0, vfmaddsub231ps) AND
  *    NeoX split-half (mode==1) when cos_row & sin_row are non-NULL.
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rope_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_rope_f32_avx2
     ASMIE_X64_PROLOGUE 2, 2, 1, 1, 0        /* rbx, rbp; xmm0..xmm6 */
 
     test        rdi, rdi
@@ -1021,7 +1021,7 @@ ASMIE_FUNC_END asmie_rope_f32_avx2
  *      - Full support for F32/F16/I8 KV, StreamingLLM ring, softcap, MLA v_head_dim
  *      - Strictly O(1) stack (496B); zero heap/arena scratch!
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_flash_attn_head_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_flash_attn_head_f32_avx2
     /* Local frame (496B):
      *   [rsp +   0 .. 127] : float    scores[32] -> p[32] -> p*v_scale[32]
      *   [rsp + 128 .. 383] : uint64_t phys_idx[32] -> const void *v_ptrs[32]
@@ -2028,7 +2028,7 @@ ASMIE_FUNC_END asmie_flash_attn_head_f32_avx2
  * 8. void asmie_quantize_row_q8_0_avx2(void *dst_q8, const float *src, size_t n)
  *    Uses vpermq 0xD8 lane-order fix. Handles arbitrary n (zero-padded final block).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_quantize_row_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_quantize_row_q8_0_avx2
     ASMIE_X64_PROLOGUE 3, 0, 5, 1, 0        /* xmm0..xmm10 */
 
     test        rdx, rdx
@@ -2161,7 +2161,7 @@ ASMIE_FUNC_END asmie_quantize_row_q8_0_avx2
  *     int16 bsums[16]). Computes bsums[16] directly from live quantized ymm0
  *     registers via vpmaddubsw(ones_u8) + 3x vphaddw! Handles arbitrary n tails.
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_quantize_row_q8_k_avx2
+ASMIE_FUNC_HIDDEN asmie_quantize_row_q8_k_avx2
     ASMIE_X64_PROLOGUE 3, 0, 7, 1, 0        /* xmm0..xmm12 */
 
     test        rdx, rdx
@@ -2333,7 +2333,7 @@ ASMIE_FUNC_END asmie_quantize_row_q8_k_avx2
  * 9. void asmie_dequantize_row_q4_0_avx2(float *dst, const void *src_q4, size_t n)
  *    Handles arbitrary n (exact tail without OOB writes on n % 32 != 0).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_dequantize_row_q4_0_avx2
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_q4_0_avx2
     ASMIE_X64_PROLOGUE 3, 0, 2, 1, 0        /* xmm0..xmm7 */
 
     test        rdx, rdx
@@ -2436,7 +2436,7 @@ ASMIE_FUNC_END asmie_dequantize_row_q4_0_avx2
  * 10. void asmie_dequantize_row_q8_0_avx2(float *dst, const void *src_q8, size_t n)
  *     Handles arbitrary n (exact tail without OOB writes on n % 32 != 0).
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_dequantize_row_q8_0_avx2
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_q8_0_avx2
     ASMIE_X64_PROLOGUE 3, 0, 0, 1, 0        /* xmm0..xmm4 */
 
     test        rdx, rdx
@@ -2502,7 +2502,7 @@ ASMIE_FUNC_END asmie_dequantize_row_q8_0_avx2
 /* ============================================================================
  * 11. void asmie_dequantize_row_f16_avx2(float *dst, const uint16_t *src, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_dequantize_row_f16_avx2
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_f16_avx2
     ASMIE_X64_PROLOGUE 3, 0, 0, 1, 0        /* xmm0..xmm3 */
 
     xor         rax, rax
@@ -2559,7 +2559,7 @@ ASMIE_FUNC_END asmie_dequantize_row_f16_avx2
 /* ============================================================================
  * 12. void asmie_dequantize_row_bf16_avx2(float *dst, const uint16_t *src, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_dequantize_row_bf16_avx2
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_bf16_avx2
     ASMIE_X64_PROLOGUE 3, 0, 0, 1, 0        /* xmm0..xmm3 */
 
     xor         rax, rax
@@ -2620,7 +2620,7 @@ ASMIE_FUNC_END asmie_dequantize_row_bf16_avx2
 /* ============================================================================
  * 13. void asmie_vec_add_f32_avx2(float *dst, const float *a, const float *b, size_t n)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_avx2
     ASMIE_X64_PROLOGUE 4, 0, 0, 1, 0        /* xmm0..xmm3 */
 
     xor         rax, rax
@@ -2685,7 +2685,7 @@ ASMIE_FUNC_END asmie_vec_add_f32_avx2
  * 14. void asmie_vec_fma_scale_f32_avx2(float *dst, const float *x, size_t n, float scale)
  *     dst[i] += x[i] * scale (3P + 1F in xmm0)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_fma_scale_f32_avx2
+ASMIE_FUNC_HIDDEN asmie_vec_fma_scale_f32_avx2
     ASMIE_X64_PROLOGUE_3P_1F 0, 0, 1, 0     /* xmm0..xmm4 */
 
     vbroadcastss ymm0, xmm0

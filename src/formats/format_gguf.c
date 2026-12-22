@@ -66,6 +66,7 @@ static asmie_dtype_t ggml_type_to_asmie(uint32_t ggml_type) {
 typedef struct gguf_reader_s {
     const asmie_io_t *io;
     uint64_t          pos;
+    uint64_t          skip_ops;
 } gguf_reader_t;
 
 static asmie_status_t gr_read(gguf_reader_t *r, void *dst, size_t n) {
@@ -163,9 +164,13 @@ static size_t gguf_scalar_size(uint32_t vtype) {
 
 static asmie_status_t gr_skip_value(gguf_reader_t *r, uint32_t vtype, int depth) {
     size_t sz;
-    if (depth > 16) {
+    if (depth > FMT_MAX_GGUF_DEPTH) {
         return ASMIE_ERR_FORMAT;
     }
+    if (r->skip_ops >= (uint64_t)FMT_MAX_GGUF_SKIP_OPS) {
+        return ASMIE_ERR_FORMAT;
+    }
+    ++r->skip_ops;
     sz = gguf_scalar_size(vtype);
     if (sz > 0U) {
         return gr_skip(r, (uint64_t)sz);
@@ -328,6 +333,7 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
 
     r.io = io;
     r.pos = 0U;
+    r.skip_ops = 0U;
 
     if ((st = gr_read(&r, magic, 4U)) != ASMIE_OK) return st;
     if (magic[0] != 'G' || magic[1] != 'G' || magic[2] != 'U' || magic[3] != 'F') {
@@ -786,7 +792,12 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         fmt_arena_init(&model_out->meta_arena, opts->meta_buf, opts->meta_buf_bytes, 0U);
         model_out->owns_meta = 0U;
     } else {
-        void *mem = malloc(needed_arena);
+        void *mem;
+        if (needed_arena > FMT_MAX_META_ARENA_BYTES) {
+            st = ASMIE_ERR_OOM;
+            goto cleanup;
+        }
+        mem = malloc(needed_arena);
         if (!mem) {
             st = ASMIE_ERR_OOM;
             goto cleanup;
@@ -814,6 +825,7 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         }
         tr.io = io;
         tr.pos = tmeta.tokens_arr_off;
+        tr.skip_ops = 0U;
         for (k = 0U; k < V; ++k) {
             uint64_t sl = 0U;
             if ((st = gr_u64(&tr, &sl)) != ASMIE_OK) goto fail_model;

@@ -6,10 +6,14 @@
 #   make lib                     Build build/$(PROFILE)/libasmie.a
 #   make shared                  Build build/$(PROFILE)/libasmie.{so,dylib,dll}
 #   make cli                     Build build/$(PROFILE)/asmie-cli
+#   make examples                Build all C/C++ examples into build/$(PROFILE)/examples/
+#   make test-examples           Build & live-verify all C/C++/Python/WASM examples
 #   make install [PREFIX=...]    Install libs, CLI, headers, and pkg-config file
 #   make uninstall [PREFIX=...]  Remove installed ASMIE files from PREFIX
-#   make mcu                     Build Cortex-M4/M0+ bare-metal firmware & print sizes
+#   make mcu                     Build Cortex-M4/M4F/M0+ bare-metal firmware & sizes
 #   make demo                    Zero-stress 1-command build + live model demo
+#   make audit                   Strict static analysis (headers, shellcheck, cppcheck,
+#                                -fanalyzer, ELF symbol visibility / TEXTREL / NX)
 #   make PROFILE=portable        Pure freestanding ISO C99 fallback (no asm)
 #   make PROFILE=sanitize        Host build with ASan + UBSan + debug symbols
 #   make PROFILE=tsan            Host build with ThreadSanitizer (-fsanitize=thread)
@@ -32,34 +36,50 @@ DESTDIR       ?=
 QEMU          ?=
 BUILD_DIR     := build/$(PROFILE)
 
-# Host OS detection for shared library & pkg-config conventions
+# Host OS detection for shared library, binary hardening & pkg-config conventions
 UNAME_S := $(shell uname -s 2>/dev/null || echo Unknown)
 ifeq ($(UNAME_S),Darwin)
-  SHLIB_EXT     := dylib
-  SHLIB_CFLAGS  := -fPIC -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -dynamiclib -Wl,-install_name,@rpath/libasmie.dylib
-  PC_LIBS_PRIV  := -lpthread
+  SHLIB_EXT       := dylib
+  SHLIB_CFLAGS    := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
+  SHLIB_LDFLAGS   := -dynamiclib -Wl,-install_name,@rpath/libasmie.dylib
+  SHLIB_DEPS      :=
+  HOST_HARDEN_CC  := -fstack-protector-strong -fvisibility=hidden
+  HOST_FORTIFY_CC := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+  HOST_HARDEN_LD  :=
+  PC_LIBS_PRIV    := -lpthread
 else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
-  SHLIB_EXT     := dll
-  SHLIB_CFLAGS  := -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -shared -Wl,--out-implib,$(BUILD_DIR)/libasmie.dll.a
-  PC_LIBS_PRIV  :=
+  SHLIB_EXT       := dll
+  SHLIB_CFLAGS    := -DASMIE_SHARED_BUILD=1
+  SHLIB_LDFLAGS   := -shared -Wl,--out-implib,$(BUILD_DIR)/libasmie.dll.a
+  SHLIB_DEPS      :=
+  HOST_HARDEN_CC  := -fstack-protector-strong
+  HOST_FORTIFY_CC := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+  HOST_HARDEN_LD  := -Wl,--nxcompat -Wl,--dynamicbase
+  PC_LIBS_PRIV    :=
 else
-  SHLIB_EXT     := so
-  SHLIB_CFLAGS  := -fPIC -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so
-  PC_LIBS_PRIV  := -lm -lpthread
+  SHLIB_EXT       := so
+  SHLIB_CFLAGS    := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
+  SHLIB_LDFLAGS   := -shared -Wl,-soname,libasmie.so -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
+  SHLIB_DEPS      := pkg/libasmie.map
+  HOST_HARDEN_CC  := -fPIE -fstack-protector-strong -fvisibility=hidden
+  HOST_FORTIFY_CC := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+  HOST_HARDEN_LD  := -pie -Wl,-z,relro,-z,now,-z,noexecstack
+  PC_LIBS_PRIV    := -lm -lpthread
 endif
 
-# Helper: allow explicit CC/AR overrides while replacing GNU Make's built-in defaults
-CC_IS_DEFAULT := $(filter default,$(origin CC))
-AR_IS_DEFAULT := $(filter default,$(origin AR))
-QEMU_SYSROOT  :=
+# Helper: allow explicit CC/CXX/AR overrides while replacing GNU Make's built-in defaults
+CC_IS_DEFAULT  := $(filter default,$(origin CC))
+CXX_IS_DEFAULT := $(filter default,$(origin CXX))
+AR_IS_DEFAULT  := $(filter default,$(origin AR))
+QEMU_SYSROOT   :=
 
 # Toolchain defaults per profile
 ifeq ($(PROFILE),native)
   ifneq ($(CC_IS_DEFAULT),)
     CC := gcc
+  endif
+  ifneq ($(CXX_IS_DEFAULT),)
+    CXX := g++
   endif
   ifneq ($(AR_IS_DEFAULT),)
     AR := ar
@@ -81,8 +101,9 @@ ifeq ($(PROFILE),native)
   else
     ASM_ARCH := portable
   endif
-  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 $(HOST_HARDEN_CC) $(HOST_FORTIFY_CC)
   LDFLAGS_PROF := $(PC_LIBS_PRIV)
+  EXE_LDFLAGS  := $(HOST_HARDEN_LD)
   BUILD_CLI    := 1
   BUILD_SHARED := 1
 else ifeq ($(PROFILE),portable)
@@ -96,11 +117,15 @@ else ifeq ($(PROFILE),portable)
   CFLAGS_OPT   := -O2 -ffreestanding -fno-builtin
   CFLAGS_PROF  := -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -DASMIE_USE_ASM=0
   LDFLAGS_PROF :=
+  EXE_LDFLAGS  :=
   BUILD_CLI    := 0
   BUILD_SHARED := 0
 else ifeq ($(PROFILE),sanitize)
   ifneq ($(CC_IS_DEFAULT),)
     CC := gcc
+  endif
+  ifneq ($(CXX_IS_DEFAULT),)
+    CXX := g++
   endif
   ifneq ($(AR_IS_DEFAULT),)
     AR := ar
@@ -116,13 +141,17 @@ else ifeq ($(PROFILE),sanitize)
     ASM_ARCH := portable
   endif
   CFLAGS_OPT   := -O1 -g3 -fsanitize=address,undefined -fno-omit-frame-pointer
-  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 $(HOST_HARDEN_CC)
   LDFLAGS_PROF := -fsanitize=address,undefined $(PC_LIBS_PRIV)
+  EXE_LDFLAGS  := $(HOST_HARDEN_LD)
   BUILD_CLI    := 1
   BUILD_SHARED := 1
 else ifeq ($(PROFILE),tsan)
   ifneq ($(CC_IS_DEFAULT),)
     CC := gcc
+  endif
+  ifneq ($(CXX_IS_DEFAULT),)
+    CXX := g++
   endif
   ifneq ($(AR_IS_DEFAULT),)
     AR := ar
@@ -138,13 +167,17 @@ else ifeq ($(PROFILE),tsan)
     ASM_ARCH := portable
   endif
   CFLAGS_OPT   := -O1 -g3 -fsanitize=thread -fno-omit-frame-pointer
-  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  CFLAGS_PROF  := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 $(HOST_HARDEN_CC)
   LDFLAGS_PROF := -fsanitize=thread $(PC_LIBS_PRIV)
+  EXE_LDFLAGS  := $(HOST_HARDEN_LD)
   BUILD_CLI    := 1
   BUILD_SHARED := 1
 else ifeq ($(PROFILE),aarch64)
   ifneq ($(CC_IS_DEFAULT),)
     CC := aarch64-linux-gnu-gcc
+  endif
+  ifneq ($(CXX_IS_DEFAULT),)
+    CXX := aarch64-linux-gnu-g++
   endif
   ifneq ($(AR_IS_DEFAULT),)
     AR := aarch64-linux-gnu-ar
@@ -152,17 +185,22 @@ else ifeq ($(PROFILE),aarch64)
   ASM_ARCH      := aarch64
   QEMU_SYSROOT  := /usr/aarch64-linux-gnu
   SHLIB_EXT     := so
-  SHLIB_CFLAGS  := -fPIC -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so
+  SHLIB_CFLAGS  := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
+  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
+  SHLIB_DEPS    := pkg/libasmie.map
   PC_LIBS_PRIV  := -lm -lpthread
   CFLAGS_OPT    := -O3 -march=armv8-a
-  CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 -fPIE -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
   LDFLAGS_PROF  := -lm -lpthread
+  EXE_LDFLAGS   := -pie -Wl,-z,relro,-z,now,-z,noexecstack
   BUILD_CLI     := 1
   BUILD_SHARED  := 1
 else ifeq ($(PROFILE),armv7)
   ifneq ($(CC_IS_DEFAULT),)
     CC := arm-linux-gnueabihf-gcc
+  endif
+  ifneq ($(CXX_IS_DEFAULT),)
+    CXX := arm-linux-gnueabihf-g++
   endif
   ifneq ($(AR_IS_DEFAULT),)
     AR := arm-linux-gnueabihf-ar
@@ -170,12 +208,14 @@ else ifeq ($(PROFILE),armv7)
   ASM_ARCH      := armv7
   QEMU_SYSROOT  := /usr/arm-linux-gnueabihf
   SHLIB_EXT     := so
-  SHLIB_CFLAGS  := -fPIC -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so
+  SHLIB_CFLAGS  := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
+  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
+  SHLIB_DEPS    := pkg/libasmie.map
   PC_LIBS_PRIV  := -lm -lpthread
   CFLAGS_OPT    := -O3 -march=armv7-a -mfpu=neon -mfloat-abi=hard
-  CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1
+  CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 -fPIE -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
   LDFLAGS_PROF  := -lm -lpthread
+  EXE_LDFLAGS   := -pie -Wl,-z,relro,-z,now,-z,noexecstack
   BUILD_CLI     := 1
   BUILD_SHARED  := 1
 else ifeq ($(PROFILE),cortex-m4)
@@ -242,6 +282,7 @@ endif
 
 CPPFLAGS := -Iinclude -Isrc/kernels/common
 CFLAGS   := -std=c99 -Wall -Wextra -Werror -pedantic $(CFLAGS_OPT) $(CFLAGS_PROF)
+CXXFLAGS := -Iinclude -Ibindings/cpp -std=c++17 -Wall -Wextra -Werror -pedantic -Wshadow $(CFLAGS_OPT) $(CFLAGS_PROF)
 ASFLAGS  := -Iinclude -Isrc/kernels/common $(CFLAGS_OPT) $(CFLAGS_PROF)
 
 # Modular source discovery
@@ -282,10 +323,15 @@ LIB_OBJS   := $(patsubst %.c,$(BUILD_DIR)/%.o,$(LIB_C_SRCS)) \
 SHLIB_OBJS := $(patsubst %.c,$(BUILD_DIR)/pic/%.o,$(LIB_C_SRCS)) \
               $(patsubst %.S,$(BUILD_DIR)/pic/%.o,$(LIB_S_SRCS))
 
-CLI_SRCS   := $(wildcard src/cli/*.c)
-TEST_SRCS  := $(wildcard tests/test_*.c)
-BENCH_SRCS := $(wildcard benchmarks/bench_*.c)
-HDR_FILES  := $(wildcard include/asmie/*.h)
+CLI_SRCS       := $(wildcard src/cli/*.c)
+TEST_SRCS      := $(wildcard tests/test_*.c)
+BENCH_SRCS     := $(wildcard benchmarks/bench_*.c)
+EXAMPLE_C_SRCS := $(sort $(wildcard examples/*/*.c))
+ifeq ($(SHLIB_EXT),dll)
+  EXAMPLE_C_SRCS := $(filter-out %/http_server.c,$(EXAMPLE_C_SRCS))
+endif
+EXAMPLE_CPP_SRCS := $(sort $(wildcard examples/*/*.cpp))
+HDR_FILES      := $(wildcard include/asmie/*.h)
 
 LIB_TARGET   := $(BUILD_DIR)/libasmie.a
 SHLIB_TARGET := $(BUILD_DIR)/libasmie.$(SHLIB_EXT)
@@ -293,8 +339,11 @@ PC_TARGET    := $(BUILD_DIR)/asmie.pc
 CLI_TARGET   := $(BUILD_DIR)/asmie-cli
 TEST_BINS    := $(patsubst tests/%.c,$(BUILD_DIR)/tests/%,$(TEST_SRCS))
 BENCH_BINS   := $(patsubst benchmarks/%.c,$(BUILD_DIR)/benchmarks/%,$(BENCH_SRCS))
+EXAMPLE_C_BINS   := $(foreach s,$(EXAMPLE_C_SRCS),$(BUILD_DIR)/examples/$(basename $(notdir $(s))))
+EXAMPLE_CPP_BINS := $(foreach s,$(EXAMPLE_CPP_SRCS),$(BUILD_DIR)/examples/$(basename $(notdir $(s))))
+EXAMPLE_BINS     := $(EXAMPLE_C_BINS) $(EXAMPLE_CPP_BINS)
 
-.PHONY: all lib shared cli pc install uninstall mcu demo test bench check-headers clean help FORCE
+.PHONY: all lib shared cli examples test-examples pc install uninstall mcu demo audit test bench check-headers clean help FORCE
 
 all: lib \
      $(if $(filter 1,$(BUILD_SHARED)),$(if $(LIB_OBJS),shared)) \
@@ -313,7 +362,7 @@ $(LIB_TARGET): $(LIB_OBJS)
 
 shared: $(SHLIB_TARGET)
 
-$(SHLIB_TARGET): $(SHLIB_OBJS)
+$(SHLIB_TARGET): $(SHLIB_OBJS) $(SHLIB_DEPS)
 	@if [ "$(BUILD_SHARED)" != "1" ]; then \
 		echo "[INFO] Shared library disabled for PROFILE=$(PROFILE) (bare-metal/freestanding)."; \
 	elif [ -n "$(SHLIB_OBJS)" ]; then \
@@ -344,8 +393,111 @@ cli: $(CLI_TARGET)
 
 $(CLI_TARGET): $(CLI_SRCS) $(LIB_TARGET)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(CLI_SRCS) $(LIB_TARGET) $(LDFLAGS_PROF) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(CLI_SRCS) $(LIB_TARGET) $(EXE_LDFLAGS) $(LDFLAGS_PROF) -o $@
 	@echo "[LD]  $@"
+
+# ---- Examples (C99 & C++17) ----
+define EXAMPLE_C_RULE
+$(BUILD_DIR)/examples/$(basename $(notdir $(1))): $(1) $(LIB_TARGET)
+	@mkdir -p $$(dir $$@)
+	$$(CC) $$(CPPFLAGS) $$(CFLAGS) -Wshadow $$< $$(LIB_TARGET) $$(EXE_LDFLAGS) $$(LDFLAGS_PROF) -o $$@
+	@echo "[EX]  $$@"
+endef
+
+define EXAMPLE_CPP_RULE
+$(BUILD_DIR)/examples/$(basename $(notdir $(1))): $(1) $(LIB_TARGET)
+	@mkdir -p $$(dir $$@)
+	$$(CXX) $$(CXXFLAGS) $$< $$(LIB_TARGET) $$(EXE_LDFLAGS) $$(LDFLAGS_PROF) -o $$@
+	@echo "[EX]  $$@"
+endef
+
+$(foreach s,$(EXAMPLE_C_SRCS),$(eval $(call EXAMPLE_C_RULE,$(s))))
+$(foreach s,$(EXAMPLE_CPP_SRCS),$(eval $(call EXAMPLE_CPP_RULE,$(s))))
+
+examples: $(if $(filter 1,$(BUILD_CLI)),$(EXAMPLE_BINS))
+	@if [ "$(BUILD_CLI)" != "1" ]; then \
+		echo "[INFO] Examples disabled for PROFILE=$(PROFILE) (bare-metal/freestanding)."; \
+	elif [ -z "$(EXAMPLE_BINS)" ]; then \
+		echo "[INFO] No C/C++ example sources found in examples/."; \
+	else \
+		echo "[EX]  Built $(words $(EXAMPLE_BINS)) examples into $(BUILD_DIR)/examples/"; \
+	fi
+
+# Run all built C/C++, Python, and Node.js WASM examples against temporary models
+test-examples: examples $(if $(filter 1,$(BUILD_SHARED)),shared)
+	@if [ "$(BUILD_CLI)" != "1" ]; then \
+		echo "[INFO] test-examples skipped for PROFILE=$(PROFILE)."; \
+		exit 0; \
+	fi; \
+	set -e; \
+	EX_DIR=$$(mktemp -d /tmp/asmie_ex_run_XXXXXX); \
+	trap 'rm -rf "$$EX_DIR"' EXIT; \
+	echo "=== [EXAMPLES] Generating temporary multi-format models in $$EX_DIR ==="; \
+	python3 tools/gen_test_models.py --out-dir "$$EX_DIR" >/dev/null; \
+	M_F32="$$EX_DIR/tiny_llama_f32.asmie"; \
+	M_Q4="$$EX_DIR/tiny_llama_q4_0.asmie"; \
+	M_GGUF="$$EX_DIR/tiny_llama.gguf"; \
+	M_TQ="$$EX_DIR/bitnet_tq1_58.asmie"; \
+	M_MCU="$$EX_DIR/mcu_micro_llm.asmie"; \
+	if [ -x "$(BUILD_DIR)/examples/quickstart" ]; then \
+		echo "[EX 01] quickstart"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/quickstart" --model "$$M_GGUF" --prompt "Hello ASMIE" --max-tokens 16 --temp 0; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/chat_repl" ]; then \
+		echo "[EX 02] chat_repl (--script)"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/chat_repl" --model "$$M_F32" --sink-len 4 --ring-cap 32 --max-tokens 12 --script "Hello|/stats|Tell me more|/reset|Hi"; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/http_server" ]; then \
+		echo "[EX 03] http_server (--selftest)"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/http_server" --model "$$M_F32" --selftest; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/batch_rag" ]; then \
+		echo "[EX 04] batch_rag"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/batch_rag" --model "$$M_F32" --query "microcontrollers" --top-k 2 --max-tokens 16; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/speculative_demo" ]; then \
+		echo "[EX 05] speculative_demo"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/speculative_demo" --model "$$M_F32" --draft-model "$$M_Q4" --max-tokens 20; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/format_pipeline" ]; then \
+		echo "[EX 06] format_pipeline"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/format_pipeline" --model "$$M_GGUF" --compare "$$M_F32"; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/zero_malloc_static" ]; then \
+		echo "[EX 07] zero_malloc_static"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/zero_malloc_static" --model "$$M_MCU" --max-tokens 40 --ring-cap 32 --sink-len 4; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/out_of_core_streaming" ]; then \
+		echo "[EX 08] out_of_core_streaming"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/out_of_core_streaming" --model "$$M_F32" --max-tokens 16; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/direct_kernels" ]; then \
+		echo "[EX 09] direct_kernels"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/direct_kernels" --iters 100; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/concurrent_workers" ]; then \
+		echo "[EX 10] concurrent_workers (C++17 RAII)"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/concurrent_workers" --model "$$M_TQ" --workers 4 --max-tokens 16; \
+	fi; \
+	if [ -z "$(QEMU)" ] && [ -f "$(SHLIB_TARGET)" ]; then \
+		if [ -f examples/11_python_agent_pipeline/quickstart.py ]; then \
+			echo "[EX 11a] quickstart.py"; \
+			ASMIE_LIB_PATH="$(CURDIR)/$(SHLIB_TARGET)" PYTHONPATH="$(CURDIR)/bindings/python" python3 examples/11_python_agent_pipeline/quickstart.py --model "$$M_F32"; \
+		fi; \
+		if [ -f examples/11_python_agent_pipeline/streaming_chat.py ]; then \
+			echo "[EX 11b] streaming_chat.py"; \
+			ASMIE_LIB_PATH="$(CURDIR)/$(SHLIB_TARGET)" PYTHONPATH="$(CURDIR)/bindings/python" python3 examples/11_python_agent_pipeline/streaming_chat.py --model "$$M_F32" --script "Hello|Again"; \
+		fi; \
+		if [ -f examples/11_python_agent_pipeline/batch_eval_and_export.py ]; then \
+			echo "[EX 11c] batch_eval_and_export.py"; \
+			ASMIE_LIB_PATH="$(CURDIR)/$(SHLIB_TARGET)" PYTHONPATH="$(CURDIR)/bindings/python" python3 examples/11_python_agent_pipeline/batch_eval_and_export.py --model "$$M_F32" --compare "$$M_GGUF"; \
+		fi; \
+		if [ -f examples/12_wasm_browser_node/run_wasm_simd.mjs ] && command -v node >/dev/null 2>&1; then \
+			echo "[EX 12] run_wasm_simd.mjs (Node.js V8 WASM SIMD128)"; \
+			node examples/12_wasm_browser_node/run_wasm_simd.mjs; \
+		fi; \
+	fi; \
+	echo "=== [EXAMPLES] ALL AVAILABLE EXAMPLES PASSED! ==="
 
 pc: $(PC_TARGET)
 
@@ -413,13 +565,66 @@ demo:
 	echo "=== [3/3] Running live bare-metal assembly generation ==="; \
 	./build/native/asmie-cli --model "$$DEMO_MODEL" --prompt "Hello ASMIE" --max-tokens 32 --temp 0
 
+# Deep static & ABI hygiene audit (headers, shellcheck, cppcheck, -fanalyzer, ELF symbols)
+audit: check-headers all
+	@set -e; \
+	AUD_DIR=$$(mktemp -d /tmp/asmie_audit_XXXXXX); \
+	trap 'rm -rf "$$AUD_DIR"' EXIT; \
+	echo "=== [AUDIT 1/5] Standalone brutal header check (C99 + C++20) ==="; \
+	for h in $(notdir $(HDR_FILES)); do \
+		printf '#include "asmie/%s"\nint asmie_h_ok(void) { return 0; }\n' "$$h" > "$$AUD_DIR/t.c"; \
+		gcc -std=c99 -Wall -Wextra -Werror -pedantic -Wundef -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wcast-qual -Iinclude -c "$$AUD_DIR/t.c" -o "$$AUD_DIR/t.o"; \
+		g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Wundef -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Iinclude -x c++ -c "$$AUD_DIR/t.c" -o "$$AUD_DIR/t.o"; \
+	done; \
+	echo "  [OK] All $(words $(HDR_FILES)) headers passed standalone C99 + C++20 brutal checks"; \
+	echo "=== [AUDIT 2/5] ELF binary hardening (RELRO, BIND_NOW, NX, PIE, 0 TEXTREL, symbols) ==="; \
+	if [ "$(UNAME_S)" = "Linux" ] && [ -f "$(SHLIB_TARGET)" ]; then \
+		BAD_SYMS=$$(nm -D --defined-only "$(SHLIB_TARGET)" | awk '{print $$3}' | grep -v '^asmie_' | grep -v '^ASMIE_' || true); \
+		if [ -n "$$BAD_SYMS" ]; then \
+			echo "[FAIL] Leaked non-ASMIE symbols in $(SHLIB_TARGET): $$BAD_SYMS"; \
+			exit 1; \
+		fi; \
+		readelf -d "$(SHLIB_TARGET)" | grep -q TEXTREL && { echo "[FAIL] TEXTREL in $(SHLIB_TARGET)"; exit 1; } || true; \
+		readelf -d "$(SHLIB_TARGET)" | grep -q BIND_NOW || { echo "[FAIL] Missing BIND_NOW in $(SHLIB_TARGET)"; exit 1; }; \
+		readelf -Wl "$(SHLIB_TARGET)" | grep -q GNU_RELRO || { echo "[FAIL] Missing GNU_RELRO in $(SHLIB_TARGET)"; exit 1; }; \
+		readelf -Wl "$(SHLIB_TARGET)" | awk '/GNU_STACK/{if ($$7 != "RW") exit 1}'; \
+		echo "  [OK] $(SHLIB_TARGET): $$(nm -D --defined-only "$(SHLIB_TARGET)" | grep -c ' T ') ASMIE_API symbols, FULL RELRO, NX, 0 TEXTREL"; \
+	fi; \
+	if [ "$(UNAME_S)" = "Linux" ] && [ -f "$(CLI_TARGET)" ]; then \
+		readelf -h "$(CLI_TARGET)" | grep -q 'Type:[[:space:]]*DYN' || { echo "[FAIL] $(CLI_TARGET) is not PIE (DYN)"; exit 1; }; \
+		readelf -d "$(CLI_TARGET)" | grep -q BIND_NOW || { echo "[FAIL] Missing BIND_NOW in $(CLI_TARGET)"; exit 1; }; \
+		readelf -Wl "$(CLI_TARGET)" | grep -q GNU_RELRO || { echo "[FAIL] Missing GNU_RELRO in $(CLI_TARGET)"; exit 1; }; \
+		readelf -Wl "$(CLI_TARGET)" | awk '/GNU_STACK/{if ($$7 != "RW") exit 1}'; \
+		echo "  [OK] $(CLI_TARGET): PIE (DYN), FULL RELRO, BIND_NOW, NX stack"; \
+	fi; \
+	echo "=== [AUDIT 3/5] shellcheck ==="; \
+	if command -v shellcheck >/dev/null 2>&1; then \
+		shellcheck scripts/install.sh tests/test_e2e_dx.sh; \
+		echo "  [OK] shellcheck passed"; \
+	else \
+		echo "  [SKIP] shellcheck not installed"; \
+	fi; \
+	echo "=== [AUDIT 4/5] cppcheck ==="; \
+	if command -v cppcheck >/dev/null 2>&1; then \
+		cppcheck -j$$(nproc 2>/dev/null || echo 4) --language=c --enable=warning,performance,portability --std=c99 --inline-suppr --error-exitcode=1 -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 --suppress=missingIncludeSystem -Iinclude -Isrc/kernels/common --quiet src/; \
+		echo "  [OK] cppcheck passed"; \
+	else \
+		echo "  [SKIP] cppcheck not installed"; \
+	fi; \
+	echo "=== [AUDIT 5/5] gcc -fanalyzer on core/formats/platform/runtime ==="; \
+	for f in src/platform/*.c src/core/*.c src/formats/*.c src/runtime/*.c; do \
+		gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -fanalyzer -Iinclude -Isrc/kernels/common -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 -c "$$f" -o "$$AUD_DIR/a.o"; \
+	done; \
+	echo "  [OK] gcc -fanalyzer clean across all platform/core/formats/runtime C files"; \
+	echo "=== [AUDIT] ALL CHECKS PASSED ==="
+
 $(BUILD_DIR)/tests/%: tests/%.c $(LIB_TARGET)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB_TARGET) $(LDFLAGS_PROF) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB_TARGET) $(EXE_LDFLAGS) $(LDFLAGS_PROF) -o $@
 
 $(BUILD_DIR)/benchmarks/%: benchmarks/%.c $(LIB_TARGET)
 	@mkdir -p $(dir $@)
-	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB_TARGET) $(LDFLAGS_PROF) -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) $< $(LIB_TARGET) $(EXE_LDFLAGS) $(LDFLAGS_PROF) -o $@
 
 test: $(TEST_BINS)
 	@if [ -z "$(TEST_BINS)" ]; then \
@@ -477,10 +682,13 @@ help:
 	@echo "  make lib             Static library (libasmie.a)"
 	@echo "  make shared          Shared library (libasmie.$(SHLIB_EXT))"
 	@echo "  make cli             Standalone CLI (asmie-cli)"
+	@echo "  make examples        Build C/C++ examples into $(BUILD_DIR)/examples/"
+	@echo "  make test-examples   Run all C/C++/Python/WASM examples live"
 	@echo "  make install         Install to PREFIX (default: $(PREFIX))"
 	@echo "  make uninstall       Uninstall from PREFIX"
-	@echo "  make mcu             Build Cortex-M4/M0+ firmware & report Flash/SRAM"
+	@echo "  make mcu             Build Cortex-M4/M4F/M0+ firmware & report Flash/SRAM"
 	@echo "  make demo            1-command build + live micro-LLM inference demo"
+	@echo "  make audit           Static analysis + ELF visibility + -fanalyzer"
 	@echo "  make check-headers   Verify headers across all 9 language/ISA targets"
 	@echo "  make test [QEMU=...] Build & run test suite (supports QEMU runner)"
 	@echo "  make bench [QEMU=..] Build & run benchmarks"

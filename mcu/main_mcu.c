@@ -224,8 +224,8 @@ int main(void) {
     asmie_model_free(&g_model);
     asmie_io_close(&g_io);
 #endif
-    mcu_halt(0);
-    return 0;
+    mcu_halt(rc);
+    return rc;
 
 fail:
     put_kv("[ERR] rc=", (uint32_t)rc);

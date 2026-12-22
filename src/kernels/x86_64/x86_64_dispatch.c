@@ -118,25 +118,24 @@ extern void asmie_gemv_tq1_58_lut_avx512(float *y, const void *w_tiles, const vo
                                          size_t m, size_t k);
 extern void asmie_vec_add_f32_avx512(float *dst, const float *a, const float *b, size_t n);
 
+/* ---- Portable Fallback Kernels (Zero Mutable Global State!) ---- */
+extern void asmie_portable_rope_f32(float *x, const asmie_rope_params_t *p);
+extern void asmie_portable_flash_attn_head_f32(float *out, const float *q,
+                                               const asmie_attn_params_t *p);
+
 /* ----------------------------------------------------------------------------
- * Safe Fallback Trampolines for Optional Portable Modes
+ * Safe Fallback Trampolines for Optional Portable Modes (100% Thread-Safe!)
  *   - rope_f32: falls back to portable C when cos_row/sin_row are NULL
  *   - flash_attn_head_f32: AVX2 fast path for F32/F16/I8 KV; portable fallback
  *     for Q8_0/Q4_0 KV caches
  * ---------------------------------------------------------------------------- */
-static void (*s_fallback_rope_f32)(float *x, const asmie_rope_params_t *p) = NULL;
-static void (*s_fallback_flash_attn_f32)(float *out, const float *q,
-                                         const asmie_attn_params_t *p) = NULL;
-
 static void asmie_rope_f32_avx2_trampoline(float *x, const asmie_rope_params_t *p) {
     if (ASMIE_LIKELY(p != NULL && p->cos_row != NULL && p->sin_row != NULL &&
                      (p->mode == 0U || p->mode == 1U))) {
         asmie_rope_f32_avx2(x, p);
         return;
     }
-    if (s_fallback_rope_f32 != NULL) {
-        s_fallback_rope_f32(x, p);
-    }
+    asmie_portable_rope_f32(x, p);
 }
 
 static void asmie_flash_attn_f32_avx2_trampoline(float *out, const float *q,
@@ -148,9 +147,7 @@ static void asmie_flash_attn_f32_avx2_trampoline(float *out, const float *q,
         asmie_flash_attn_head_f32_avx2(out, q, p);
         return;
     }
-    if (s_fallback_flash_attn_f32 != NULL) {
-        s_fallback_flash_attn_f32(out, q, p);
-    }
+    asmie_portable_flash_attn_head_f32(out, q, p);
 }
 
 void asmie_kernels_register_x86_64(asmie_kops_t *kops, uint64_t isa_flags) {
@@ -161,15 +158,6 @@ void asmie_kernels_register_x86_64(asmie_kops_t *kops, uint64_t isa_flags) {
 
     if (kops == NULL) {
         return;
-    }
-
-    /* Preserve portable reference hooks for rare fallback paths */
-    if (kops->rope_f32 != NULL && kops->rope_f32 != asmie_rope_f32_avx2_trampoline) {
-        s_fallback_rope_f32 = kops->rope_f32;
-    }
-    if (kops->flash_attn_head_f32 != NULL &&
-        kops->flash_attn_head_f32 != asmie_flash_attn_f32_avx2_trampoline) {
-        s_fallback_flash_attn_f32 = kops->flash_attn_head_f32;
     }
 
     /* Layer 0: Lock-free assembly spin barrier (valid on all x86-64 CPUs).

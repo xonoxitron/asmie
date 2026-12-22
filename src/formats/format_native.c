@@ -326,8 +326,7 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
         return ASMIE_ERR_INVALID_ARG;
 #else
         /* Compute exact metadata arena footprint with overflow protection */
-        needed_arena = 0U;
-        if (model_out->cfg.n_layers > 0U) {
+        {
             size_t lbytes = 0U;
             if (!fmt_size_mul_checked((size_t)model_out->cfg.n_layers, sizeof(asmie_layer_weights_t), &lbytes) ||
                 lbytes > SIZE_MAX - 32U) {
@@ -384,8 +383,8 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
                 }
             }
         }
-        if (needed_arena == 0U) {
-            needed_arena = 64U;
+        if (needed_arena > FMT_MAX_META_ARENA_BYTES) {
+            return ASMIE_ERR_OOM;
         }
         {
             void *mem = malloc(needed_arena);
@@ -398,32 +397,30 @@ asmie_status_t asmie_load_native(asmie_model_t *model_out,
 #endif
     }
 
-    /* Allocate layer & expert descriptor arrays from meta_arena */
-    if (model_out->cfg.n_layers > 0U) {
-        model_out->layers = (asmie_layer_weights_t *)fmt_arena_calloc(
-            &model_out->meta_arena,
-            (size_t)model_out->cfg.n_layers * sizeof(asmie_layer_weights_t),
-            16U);
-        if (!model_out->layers) {
-            st = ASMIE_ERR_OOM;
-            goto fail;
-        }
+    /* Allocate layer & expert descriptor arrays from meta_arena (n_layers >= 1 validated above) */
+    model_out->layers = (asmie_layer_weights_t *)fmt_arena_calloc(
+        &model_out->meta_arena,
+        (size_t)model_out->cfg.n_layers * sizeof(asmie_layer_weights_t),
+        16U);
+    if (!model_out->layers) {
+        st = ASMIE_ERR_OOM;
+        goto fail;
+    }
 #if !ASMIE_ARCH_ARM_CORTEX_M
-        if (model_out->cfg.n_experts > 0U) {
-            uint32_t l;
-            for (l = 0U; l < model_out->cfg.n_layers; ++l) {
-                model_out->layers[l].experts = (asmie_moe_expert_t *)fmt_arena_calloc(
-                    &model_out->meta_arena,
-                    (size_t)model_out->cfg.n_experts * sizeof(asmie_moe_expert_t),
-                    16U);
-                if (!model_out->layers[l].experts) {
-                    st = ASMIE_ERR_OOM;
-                    goto fail;
-                }
+    if (model_out->cfg.n_experts > 0U) {
+        uint32_t l;
+        for (l = 0U; l < model_out->cfg.n_layers; ++l) {
+            model_out->layers[l].experts = (asmie_moe_expert_t *)fmt_arena_calloc(
+                &model_out->meta_arena,
+                (size_t)model_out->cfg.n_experts * sizeof(asmie_moe_expert_t),
+                16U);
+            if (!model_out->layers[l].experts) {
+                st = ASMIE_ERR_OOM;
+                goto fail;
             }
         }
-#endif
     }
+#endif
 
     /* Bind Embedded XIP Vocabulary Section (zero copies when XIP/mmap!) */
     if (((hdr.flags & ASMIE_FILE_FLAG_HAS_VOCAB) != 0U) &&

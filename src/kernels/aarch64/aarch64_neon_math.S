@@ -94,7 +94,7 @@ ASMIE_L(a64_f32_127):
  *                                    const float *weight, size_t n, float eps)
  *    x0=out, x1=x, x2=weight, x3=n, s0=eps
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_f32_a64_neon
     cbz     x3, ASMIE_L(rms_done)
 
     /* Pass 1: sum of squares (4-way unrolled = 16 floats/iter) */
@@ -244,7 +244,7 @@ ASMIE_FUNC_END asmie_rmsnorm_f32_a64_neon
  *                                           const float *weight, size_t n, float eps)
  *    x0=out_q8, x1=x, x2=weight, x3=n (multiple of 32), s0=eps
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rmsnorm_quant_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_rmsnorm_quant_q8_0_a64_neon
     cbz     x3, ASMIE_L(rmsq_done)
 
     /* Pass 1: sum of squares (supports arbitrary n, including n % 32 != 0!) */
@@ -484,7 +484,7 @@ ASMIE_FUNC_END asmie_rmsnorm_quant_q8_0_a64_neon
  *                                   const float *up, size_t n)
  *    x0=out, x1=gate, x2=up, x3=n
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_swiglu_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_swiglu_f32_a64_neon
     cbz     x3, ASMIE_L(swi_done)
     A64_LOAD_EXPF_CONSTS x9
 
@@ -528,7 +528,7 @@ ASMIE_FUNC_END asmie_swiglu_f32_a64_neon
  *    void asmie_silu_f32_a64_neon(float *out, const float *x, size_t n)
  *    x0=out, x1=x, x2=n
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_silu_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_silu_f32_a64_neon
     cbz     x2, ASMIE_L(silu_done)
     A64_LOAD_EXPF_CONSTS x9
 
@@ -568,7 +568,7 @@ ASMIE_FUNC_END asmie_silu_f32_a64_neon
  *    void asmie_softmax_f32_a64_neon(float *out, const float *x, size_t n)
  *    x0=out, x1=x, x2=n
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_softmax_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_softmax_f32_a64_neon
     cbz     x2, ASMIE_L(sm_done)
 
     /* Pass 1: find max(x[0..n-1]) seeded with x[0] */
@@ -711,7 +711,7 @@ ASMIE_FUNC_END asmie_softmax_f32_a64_neon
  *    void asmie_rope_f32_a64_neon(float *x, const asmie_rope_params_t *p)
  *    x0=x, x1=p
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_rope_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_rope_f32_a64_neon
     cbz     x0, ASMIE_L(rope_done)
     cbz     x1, ASMIE_L(rope_done)
     ldr     x2, [x1, #ASMIE_OFF_ROPE_COS_ROW]
@@ -839,7 +839,7 @@ ASMIE_FUNC_END asmie_rope_f32_a64_neon
  *    void asmie_quantize_row_q8_0_a64_neon(void *dst_q8, const float *src, size_t n)
  *    x0=dst_q8, x1=src, x2=n (multiple of 32)
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_quantize_row_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_quantize_row_q8_0_a64_neon
     cbz     x2, ASMIE_L(qq8_done)
     lsr     x3, x2, #5                      /* full 32-elem blocks */
     and     x5, x2, #31                     /* trailing <32 elements */
@@ -972,7 +972,7 @@ ASMIE_FUNC_END asmie_quantize_row_q8_0_a64_neon
 /* ============================================================================
  * 8. dequantize_row_f16 / dequantize_row_q8_0 / dequantize_row_q4_0
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_dequantize_row_f16_a64_neon
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_f16_a64_neon
     cmp     x2, #8
     b.lo    ASMIE_L(dqf16_1)
 ASMIE_ALIGN_LOOP
@@ -996,7 +996,7 @@ ASMIE_L(dqf16_done):
     ret
 ASMIE_FUNC_END asmie_dequantize_row_f16_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_dequantize_row_q8_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_q8_0_a64_neon
     cbz     x2, ASMIE_L(dqq8_done)
     and     x4, x2, #31                     /* tail < 32 */
     lsr     x2, x2, #5
@@ -1060,7 +1060,7 @@ ASMIE_L(dqq8_done):
     ret
 ASMIE_FUNC_END asmie_dequantize_row_q8_0_a64_neon
 
-ASMIE_FUNC_BEGIN asmie_dequantize_row_q4_0_a64_neon
+ASMIE_FUNC_HIDDEN asmie_dequantize_row_q4_0_a64_neon
     cbz     x2, ASMIE_L(dqq4_done)
     and     x4, x2, #31                     /* tail < 32 */
     lsr     x2, x2, #5
@@ -1178,7 +1178,7 @@ ASMIE_FUNC_END asmie_dequantize_row_q4_0_a64_neon
  *                                    const float *b, size_t n)
  *    x0=dst, x1=a, x2=b, x3=n
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_add_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_add_f32_a64_neon
     cmp     x3, #16
     b.lo    ASMIE_L(vadd_4)
 ASMIE_ALIGN_LOOP
@@ -1229,7 +1229,7 @@ ASMIE_FUNC_END asmie_vec_add_f32_a64_neon
  *                                           size_t n, float scale)
  *     x0=dst, x1=x, x2=n, s0=scale
  * ============================================================================ */
-ASMIE_FUNC_BEGIN asmie_vec_fma_scale_f32_a64_neon
+ASMIE_FUNC_HIDDEN asmie_vec_fma_scale_f32_a64_neon
     dup     v16.4s, v0.s[0]
 
     cmp     x2, #16
