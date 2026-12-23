@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE (Assembly Inference Engine) v0.2.0 - Zero-Dependency Python 3 ctypes Binding.
+ASMIE (Assembly Inference Engine) v0.3.0 - Zero-Dependency Python 3 ctypes Binding.
 
 Requires ZERO pip packages (100% Python 3 standard library). Loads `libasmie.so`
 (Linux/BSD), `libasmie.dylib` (macOS), or `libasmie.dll` / `asmie.dll` (Windows).
@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "AsmieError",
     "CpuInfo",
@@ -35,9 +35,12 @@ __all__ = [
     "PerfStats",
     "OpProfileEntry",
     "OpProfile",
+    "NanoHeader",
     "AsmieGrammar",
     "AsmieModel",
     "AsmieContext",
+    "AsmieNanoModel",
+    "AsmieNanoContext",
     "load_library",
     "cpu_info",
     "detect_isa",
@@ -51,6 +54,11 @@ __all__ = [
     "ct_memeq",
     "secure_zero",
     "sandbox_lock",
+    "nano_backend_name",
+    "nano_sram_required",
+    "nano_build_demo_blob",
+    "nano_argmax",
+    "nano_sample",
     "generate",
     # Status codes
     "OK",
@@ -111,11 +119,20 @@ __all__ = [
     "SANDBOX_LAYER_RLIMIT",
     "SANDBOX_LAYER_SECCOMP",
     "SANDBOX_LAYER_LANDLOCK",
+    "NANO_MAGIC",
+    "NANO_VERSION",
+    "NANO_FMT_TQ2",
+    "NANO_FMT_Q4",
+    "NANO_FLAG_HAS_CRC32",
+    "NANO_FLAG_TIE_EMB",
+    "NANO_FLAG_XIP_FLASH",
+    "NANO_CTX_FLAG_ZEROIZE_ON_RESET",
+    "NANO_OK",
     "ISA_PORTABLE",
 ]
 
 # ============================================================================
-# 1. Frozen ABI Constants (Synced with include/asmie/*.h v0.2.0)
+# 1. Frozen ABI Constants (Synced with include/asmie/*.h v0.3.0)
 # ============================================================================
 
 OK = 0
@@ -198,6 +215,24 @@ SANDBOX_LAYER_RLIMIT = 1 << 1
 SANDBOX_LAYER_SECCOMP = 1 << 2
 SANDBOX_LAYER_LANDLOCK = 1 << 3
 
+# ASMIE-NANO constants (include/asmie/asmie_nano.h v0.3.0)
+NANO_MAGIC = 0x4E4D5341  # "ASMN" little-endian
+NANO_VERSION = 1
+NANO_FMT_TQ2 = 1
+NANO_FMT_Q4 = 2
+NANO_FLAG_HAS_CRC32 = 1 << 0
+NANO_FLAG_TIE_EMB = 1 << 1
+NANO_FLAG_XIP_FLASH = 1 << 2
+NANO_CTX_FLAG_ZEROIZE_ON_RESET = 1 << 0
+NANO_OK = 0
+NANO_ERR_INVALID_ARG = -1
+NANO_ERR_OOM = -2
+NANO_ERR_FORMAT = -4
+NANO_ERR_UNSUPPORTED = -5
+NANO_ERR_CORRUPT = -6
+NANO_ERR_BOUNDS = -8
+NANO_ERR_OVERFLOW = -11
+
 # ISA bitmask flags (include/asmie/asmie_platform.h)
 ISA_NONE = 0
 ISA_PORTABLE = 1 << 0
@@ -258,7 +293,7 @@ _SPEC_BY_NAME = {
 }
 
 # ============================================================================
-# 2. Exact C Struct Mirrors (ABI-Verified Against include/asmie/*.h v0.2.0)
+# 2. Exact C Struct Mirrors (ABI-Verified Against include/asmie/*.h v0.3.0)
 # ============================================================================
 
 _ASMIE_TOKEN_CB = ctypes.CFUNCTYPE(
@@ -626,6 +661,63 @@ class _CAsmieCtx(ctypes.Structure):
         ("owns_backing_ram", ctypes.c_uint32),
         ("owns_tp", ctypes.c_uint32),
         ("op_profile", _CAsmieOpProfile),
+        ("last_embedding", ctypes.POINTER(ctypes.c_float)),
+        ("has_embedding", ctypes.c_uint32),
+    ]
+
+
+class _CAsmieNanoHdr(ctypes.Structure):
+    _fields_ = [
+        ("magic", ctypes.c_uint32),
+        ("version", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("dim", ctypes.c_uint16),
+        ("hidden", ctypes.c_uint16),
+        ("vocab", ctypes.c_uint16),
+        ("ctx_len", ctypes.c_uint16),
+        ("n_layers", ctypes.c_uint8),
+        ("n_heads", ctypes.c_uint8),
+        ("n_kv_heads", ctypes.c_uint8),
+        ("weight_fmt", ctypes.c_uint8),
+        ("act_shift", ctypes.c_uint8),
+        ("rope_base_shift", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint16),
+        ("data_bytes", ctypes.c_uint32),
+        ("crc32", ctypes.c_uint32),
+    ]
+
+
+class _CAsmieNanoModel(ctypes.Structure):
+    _fields_ = [
+        ("blob", ctypes.POINTER(ctypes.c_uint8)),
+        ("blob_bytes", ctypes.c_uint32),
+        ("hdr", _CAsmieNanoHdr),
+        ("off_tok_emb", ctypes.c_uint32),
+        ("off_layers", ctypes.c_uint32),
+        ("layer_stride", ctypes.c_uint32),
+        ("off_final_norm", ctypes.c_uint32),
+        ("off_lm_head", ctypes.c_uint32),
+    ]
+
+
+class _CAsmieNanoCtx(ctypes.Structure):
+    _fields_ = [
+        ("model", ctypes.POINTER(_CAsmieNanoModel)),
+        ("sram", ctypes.POINTER(ctypes.c_uint8)),
+        ("sram_bytes", ctypes.c_uint32),
+        ("x", ctypes.POINTER(ctypes.c_int8)),
+        ("xb", ctypes.POINTER(ctypes.c_int8)),
+        ("xb2", ctypes.POINTER(ctypes.c_int8)),
+        ("q", ctypes.POINTER(ctypes.c_int8)),
+        ("hb", ctypes.POINTER(ctypes.c_int8)),
+        ("hb2", ctypes.POINTER(ctypes.c_int8)),
+        ("kv_k", ctypes.POINTER(ctypes.c_int8)),
+        ("kv_v", ctypes.POINTER(ctypes.c_int8)),
+        ("scratch32", ctypes.POINTER(ctypes.c_int32)),
+        ("cur_pos", ctypes.c_uint16),
+        ("flags", ctypes.c_uint16),
+        ("tokens_done", ctypes.c_uint32),
+        ("gemv_calls", ctypes.c_uint32),
     ]
 
 
@@ -871,6 +963,82 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.asmie_ctx_reset_profile.argtypes = [ctypes.POINTER(_CAsmieCtx)]
         lib.asmie_ctx_reset_profile.restype = None
 
+    if hasattr(lib, "asmie_ctx_get_embedding"):
+        lib.asmie_ctx_get_embedding.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.asmie_ctx_get_embedding.restype = ctypes.c_int
+
+    # ASMIE-NANO Pure Fixed-Point Zero-Float Tiny-LLM API (v0.3.0)
+    if hasattr(lib, "asmie_nano_sram_required"):
+        lib.asmie_nano_sram_required.argtypes = [ctypes.POINTER(_CAsmieNanoHdr)]
+        lib.asmie_nano_sram_required.restype = ctypes.c_uint32
+
+    if hasattr(lib, "asmie_nano_model_init"):
+        lib.asmie_nano_model_init.argtypes = [
+            ctypes.POINTER(_CAsmieNanoModel),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_nano_model_init.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_nano_ctx_init"):
+        lib.asmie_nano_ctx_init.argtypes = [
+            ctypes.POINTER(_CAsmieNanoCtx),
+            ctypes.POINTER(_CAsmieNanoModel),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_nano_ctx_init.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_nano_ctx_reset"):
+        lib.asmie_nano_ctx_reset.argtypes = [ctypes.POINTER(_CAsmieNanoCtx)]
+        lib.asmie_nano_ctx_reset.restype = None
+
+    if hasattr(lib, "asmie_nano_ctx_zeroize"):
+        lib.asmie_nano_ctx_zeroize.argtypes = [ctypes.POINTER(_CAsmieNanoCtx)]
+        lib.asmie_nano_ctx_zeroize.restype = None
+
+    if hasattr(lib, "asmie_nano_forward"):
+        lib.asmie_nano_forward.argtypes = [
+            ctypes.POINTER(_CAsmieNanoCtx),
+            ctypes.c_uint16,
+            ctypes.POINTER(ctypes.c_int32),
+        ]
+        lib.asmie_nano_forward.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_nano_argmax"):
+        lib.asmie_nano_argmax.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint16,
+        ]
+        lib.asmie_nano_argmax.restype = ctypes.c_uint16
+
+    if hasattr(lib, "asmie_nano_sample"):
+        lib.asmie_nano_sample.argtypes = [
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint16,
+            ctypes.c_uint16,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.asmie_nano_sample.restype = ctypes.c_uint16
+
+    if hasattr(lib, "asmie_nano_build_demo_blob"):
+        lib.asmie_nano_build_demo_blob.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.POINTER(_CAsmieNanoHdr),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_nano_build_demo_blob.restype = ctypes.c_uint32
+
+    if hasattr(lib, "asmie_nano_backend_name"):
+        lib.asmie_nano_backend_name.argtypes = []
+        lib.asmie_nano_backend_name.restype = ctypes.c_char_p
+
     # Forward & Generation
     lib.asmie_eval_token.argtypes = [
         ctypes.POINTER(_CAsmieCtx),
@@ -1075,6 +1243,67 @@ class OpProfile:
     sample: OpProfileEntry
     other: OpProfileEntry
     tokens_profiled: int
+
+
+@dataclasses.dataclass(frozen=True)
+class NanoHeader:
+    magic: int
+    version: int
+    flags: int
+    dim: int
+    hidden: int
+    vocab: int
+    ctx_len: int
+    n_layers: int
+    n_heads: int
+    n_kv_heads: int
+    weight_fmt: int
+    act_shift: int
+    rope_base_shift: int
+    reserved: int
+    data_bytes: int
+    crc32: int
+
+    def to_c(self) -> _CAsmieNanoHdr:
+        return _CAsmieNanoHdr(
+            magic=int(self.magic),
+            version=int(self.version),
+            flags=int(self.flags),
+            dim=int(self.dim),
+            hidden=int(self.hidden),
+            vocab=int(self.vocab),
+            ctx_len=int(self.ctx_len),
+            n_layers=int(self.n_layers),
+            n_heads=int(self.n_heads),
+            n_kv_heads=int(self.n_kv_heads),
+            weight_fmt=int(self.weight_fmt),
+            act_shift=int(self.act_shift),
+            rope_base_shift=int(self.rope_base_shift),
+            reserved=int(self.reserved),
+            data_bytes=int(self.data_bytes),
+            crc32=int(self.crc32),
+        )
+
+    @classmethod
+    def from_c(cls, raw: _CAsmieNanoHdr) -> "NanoHeader":
+        return cls(
+            magic=int(raw.magic),
+            version=int(raw.version),
+            flags=int(raw.flags),
+            dim=int(raw.dim),
+            hidden=int(raw.hidden),
+            vocab=int(raw.vocab),
+            ctx_len=int(raw.ctx_len),
+            n_layers=int(raw.n_layers),
+            n_heads=int(raw.n_heads),
+            n_kv_heads=int(raw.n_kv_heads),
+            weight_fmt=int(raw.weight_fmt),
+            act_shift=int(raw.act_shift),
+            rope_base_shift=int(raw.rope_base_shift),
+            reserved=int(raw.reserved),
+            data_bytes=int(raw.data_bytes),
+            crc32=int(raw.crc32),
+        )
 
 
 def detect_isa(lib: Optional[ctypes.CDLL] = None) -> int:
@@ -1667,6 +1896,29 @@ class AsmieContext:
         self._ensure_open()
         self._lib.asmie_ctx_reset_profile(self._ctx_ptr)
 
+    def get_embedding(self) -> List[float]:
+        """Return L2-normalized final post-norm hidden state from the latest eval step."""
+        self._ensure_open()
+        dim = self._model.hidden_size
+        out_arr = (ctypes.c_float * dim)()
+        out_dim = ctypes.c_uint32(0)
+        st = self._lib.asmie_ctx_get_embedding(
+            self._ctx_ptr, out_arr, dim, ctypes.byref(out_dim)
+        )
+        _check(self._lib, st, "asmie_ctx_get_embedding")
+        return [float(out_arr[i]) for i in range(out_dim.value)]
+
+    def embed(self, text: str, *, add_bos: bool = True) -> List[float]:
+        """Tokenize `text`, evaluate it from pos 0, and return its L2-normalized embedding."""
+        self._ensure_open()
+        self.reset_kv()
+        ids = self._model.tokenize(text, add_bos=add_bos)
+        if ids:
+            self.eval_batch(ids, 0)
+        else:
+            self.eval_token(0, 0)
+        return self.get_embedding()
+
     def perf(self) -> PerfStats:
         self._ensure_open()
         p = self._ctx_ptr.contents.perf
@@ -1864,6 +2116,206 @@ class AsmieContext:
             raise cb_error[0]
         _check(self._lib, st, "asmie_generate_tokens")
         return [int(out_arr[i]) for i in range(n_gen.value)]
+
+
+# ============================================================================
+# 6. ASMIE-NANO Pure Fixed-Point Zero-Float Tiny-LLM Wrapper (v0.3.0)
+# ============================================================================
+
+
+def nano_backend_name(lib: Optional[ctypes.CDLL] = None) -> str:
+    """Return active ASMIE-NANO integer GEMV backend name."""
+    c = lib or load_library()
+    raw = c.asmie_nano_backend_name()
+    return raw.decode("utf-8", errors="replace") if raw else "unknown"
+
+
+def nano_sram_required(
+    hdr: Union[NanoHeader, _CAsmieNanoHdr], lib: Optional[ctypes.CDLL] = None
+) -> int:
+    """Return exact static SRAM bytes required for an ASMN nano header."""
+    c = lib or load_library()
+    c_hdr = hdr.to_c() if isinstance(hdr, NanoHeader) else hdr
+    return int(c.asmie_nano_sram_required(ctypes.byref(c_hdr)))
+
+
+def nano_build_demo_blob(
+    *,
+    cfg: Optional[Union[NanoHeader, _CAsmieNanoHdr]] = None,
+    seed: int = 0x41534D4E,
+    lib: Optional[ctypes.CDLL] = None,
+) -> bytes:
+    """Synthesize a deterministic valid ASMN binary blob (<3 KB Flash / <2 KB SRAM by default)."""
+    c = lib or load_library()
+    c_cfg = cfg.to_c() if isinstance(cfg, NanoHeader) else cfg
+    cfg_ptr = ctypes.byref(c_cfg) if c_cfg is not None else None
+    need = int(c.asmie_nano_build_demo_blob(None, 0, cfg_ptr, int(seed)))
+    if need == 0:
+        raise AsmieError(ERR_INVALID_ARG, "asmie_nano_build_demo_blob: invalid configuration")
+    buf = (ctypes.c_uint8 * need)()
+    written = int(c.asmie_nano_build_demo_blob(buf, need, cfg_ptr, int(seed)))
+    if written != need:
+        raise AsmieError(ERR_INTERNAL, "asmie_nano_build_demo_blob: unexpected output size")
+    return bytes(buf)
+
+
+def nano_argmax(logits: Sequence[int], lib: Optional[ctypes.CDLL] = None) -> int:
+    """Deterministic greedy argmax over integer nano logits."""
+    c = lib or load_library()
+    n = len(logits)
+    if n == 0 or n > 65535:
+        raise ValueError("nano_argmax() requires 1..65535 logits")
+    arr = (ctypes.c_int32 * n)(*(int(v) for v in logits))
+    return int(c.asmie_nano_argmax(arr, n))
+
+
+def nano_sample(
+    logits: Sequence[int],
+    top_k: int,
+    rng_state: int,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[int, int]:
+    """Deterministic integer top-K nano sampler. Returns (token_id, next_rng_state)."""
+    c = lib or load_library()
+    n = len(logits)
+    if n == 0 or n > 65535:
+        raise ValueError("nano_sample() requires 1..65535 logits")
+    arr = (ctypes.c_int32 * n)(*(int(v) for v in logits))
+    state = ctypes.c_uint32(int(rng_state) & 0xFFFFFFFF)
+    tok = int(c.asmie_nano_sample(arr, n, int(top_k), ctypes.byref(state)))
+    return (tok, int(state.value))
+
+
+class AsmieNanoModel:
+    """Zero-float XIP ASMN nano model handle (<3 KB Flash / <2 KB SRAM)."""
+
+    def __init__(
+        self,
+        blob: Union[bytes, bytearray, memoryview],
+        *,
+        lib_path: Optional[Union[str, os.PathLike]] = None,
+    ) -> None:
+        raw_bytes = bytes(blob)
+        if not raw_bytes:
+            raise ValueError("AsmieNanoModel requires non-empty ASMN blob bytes")
+        self._lib = load_library(lib_path)
+        self._blob_buf = (ctypes.c_uint8 * len(raw_bytes)).from_buffer_copy(raw_bytes)
+        self._model = _CAsmieNanoModel()
+        st = int(
+            self._lib.asmie_nano_model_init(
+                ctypes.byref(self._model), self._blob_buf, len(raw_bytes)
+            )
+        )
+        _check(self._lib, st, "asmie_nano_model_init")
+
+    @classmethod
+    def demo(
+        cls,
+        *,
+        seed: int = 0x41534D4E,
+        cfg: Optional[Union[NanoHeader, _CAsmieNanoHdr]] = None,
+        lib_path: Optional[Union[str, os.PathLike]] = None,
+    ) -> "AsmieNanoModel":
+        lib = load_library(lib_path)
+        blob = nano_build_demo_blob(cfg=cfg, seed=seed, lib=lib)
+        return cls(blob, lib_path=lib_path)
+
+    def __enter__(self) -> "AsmieNanoModel":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        return None
+
+    @property
+    def header(self) -> NanoHeader:
+        return NanoHeader.from_c(self._model.hdr)
+
+    @property
+    def blob_bytes(self) -> int:
+        return int(self._model.blob_bytes)
+
+    @property
+    def sram_required(self) -> int:
+        return int(self._lib.asmie_nano_sram_required(ctypes.byref(self._model.hdr)))
+
+
+class AsmieNanoContext:
+    """Zero-float fixed-point static-SRAM execution context for AsmieNanoModel."""
+
+    def __init__(
+        self,
+        model: AsmieNanoModel,
+        *,
+        sram_bytes: Optional[int] = None,
+    ) -> None:
+        self._model = model
+        self._lib = model._lib
+        need = model.sram_required
+        cap = need if sram_bytes is None else int(sram_bytes)
+        if cap <= 0:
+            raise ValueError("sram_bytes must be positive")
+        self._sram_buf = (ctypes.c_uint8 * cap)()
+        self._ctx = _CAsmieNanoCtx()
+        self._closed = False
+        st = int(
+            self._lib.asmie_nano_ctx_init(
+                ctypes.byref(self._ctx),
+                ctypes.byref(model._model),
+                self._sram_buf,
+                cap,
+            )
+        )
+        _check(self._lib, st, "asmie_nano_ctx_init")
+
+    def __enter__(self) -> "AsmieNanoContext":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not getattr(self, "_closed", True):
+            self._lib.asmie_nano_ctx_zeroize(ctypes.byref(self._ctx))
+            self._closed = True
+
+    def reset(self) -> None:
+        self._lib.asmie_nano_ctx_reset(ctypes.byref(self._ctx))
+
+    def zeroize(self) -> None:
+        self._lib.asmie_nano_ctx_zeroize(ctypes.byref(self._ctx))
+
+    def forward(self, token_id: int) -> List[int]:
+        vocab = int(self._model._model.hdr.vocab)
+        logits = (ctypes.c_int32 * vocab)()
+        st = int(
+            self._lib.asmie_nano_forward(
+                ctypes.byref(self._ctx), int(token_id), logits
+            )
+        )
+        _check(self._lib, st, "asmie_nano_forward")
+        return [int(logits[i]) for i in range(vocab)]
+
+    @property
+    def cur_pos(self) -> int:
+        return int(self._ctx.cur_pos)
+
+    @property
+    def tokens_done(self) -> int:
+        return int(self._ctx.tokens_done)
+
+    @property
+    def gemv_calls(self) -> int:
+        return int(self._ctx.gemv_calls)
+
+    @property
+    def sram_bytes(self) -> int:
+        return int(self._ctx.sram_bytes)
 
 
 def generate(

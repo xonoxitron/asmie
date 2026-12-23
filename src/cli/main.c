@@ -259,6 +259,8 @@ static void print_usage(const char *prog) {
         "  --stream                      Enable out-of-core layer streaming\n"
         "  --info                        Print CPU/ISA info (and model + RAM budget if --model set)\n"
         "  --host-features               Print detected host CPU/ISA capabilities and exit\n"
+        "  --embed                       Emit L2-normalized prompt embedding vector (text or --json)\n"
+        "  --nano-bench                  Run built-in ASMIE-NANO (<2 KB SRAM) integer benchmark\n"
         "  --json                        Emit strict machine-readable JSON on stdout\n"
         "\n"
         "Generation, Sampling & Constrained Decoding Options:\n"
@@ -825,7 +827,231 @@ static int write_receipt_file(FILE *fp,
 }
 
 /* ============================================================================
- * 5. Main Entrypoint
+ * 5. Built-In ASMIE-NANO (<2 KB SRAM) Benchmark & Prompt Embedding Handlers
+ * ============================================================================ */
+
+static int run_nano_bench(uint32_t n_tokens, uint64_t seed, int json_output, int use_zeroize) {
+    uint8_t blob_buf[4096];
+    uint32_t blob_bytes = asmie_nano_build_demo_blob(
+        blob_buf, (uint32_t)sizeof(blob_buf), NULL, (uint32_t)(seed & UINT64_C(0xFFFFFFFF)));
+    if (blob_bytes == 0U || blob_bytes > (uint32_t)sizeof(blob_buf)) {
+        fprintf(stderr, "Error: asmie_nano_build_demo_blob() failed\n");
+        return 1;
+    }
+
+    asmie_nano_model_t nmodel;
+    int nst = asmie_nano_model_init(&nmodel, blob_buf, blob_bytes);
+    if (nst != ASMIE_NANO_OK) {
+        fprintf(stderr, "Error: asmie_nano_model_init() failed (%d)\n", nst);
+        return 1;
+    }
+
+    uint32_t sram_req = asmie_nano_sram_required(&nmodel.hdr);
+    uint8_t  sram_buf[2048];
+    if (sram_req == 0U || sram_req > (uint32_t)sizeof(sram_buf)) {
+        fprintf(stderr, "Error: nano SRAM requirement (%u B) exceeds 2048 B cap\n", sram_req);
+        return 1;
+    }
+
+    asmie_nano_ctx_t nctx;
+    nst = asmie_nano_ctx_init(&nctx, &nmodel, sram_buf, (uint32_t)sizeof(sram_buf));
+    if (nst != ASMIE_NANO_OK) {
+        fprintf(stderr, "Error: asmie_nano_ctx_init() failed (%d)\n", nst);
+        return 1;
+    }
+
+    uint32_t steps = (n_tokens > 0U) ? n_tokens : 64U;
+    uint16_t cur_tok = (uint16_t)(1U % (uint32_t)nmodel.hdr.vocab);
+    uint32_t hash = UINT32_C(2166136261);
+
+    uint64_t t0_ns  = asmie_time_ns();
+    uint64_t c0_cyc = asmie_cycle_count();
+    uint32_t s;
+    for (s = 0U; s < steps; s++) {
+        nst = asmie_nano_forward(&nctx, cur_tok, NULL);
+        if (nst != ASMIE_NANO_OK) {
+            fprintf(stderr, "Error: asmie_nano_forward() failed at step %u (%d)\n", s, nst);
+            asmie_nano_ctx_zeroize(&nctx);
+            return 1;
+        }
+        cur_tok = asmie_nano_argmax(nctx.scratch32, nmodel.hdr.vocab);
+        hash ^= (uint32_t)(cur_tok & 0xFFU);
+        hash *= UINT32_C(16777619);
+    }
+    uint64_t t1_ns  = asmie_time_ns();
+    uint64_t c1_cyc = asmie_cycle_count();
+
+    uint64_t elapsed_ns = (t1_ns >= t0_ns) ? (t1_ns - t0_ns) : 0U;
+    uint64_t elapsed_cyc = (c1_cyc >= c0_cyc) ? (c1_cyc - c0_cyc) : 0U;
+    double   wall_ms = (double)elapsed_ns / 1e6;
+    double   tok_s   = (elapsed_ns > 0U) ? ((double)steps * 1e9 / (double)elapsed_ns) : 0.0;
+    uint64_t cyc_per_tok = (steps > 0U) ? (elapsed_cyc / (uint64_t)steps) : 0U;
+    const char *backend = asmie_nano_backend_name();
+    const char *wfmt = (nmodel.hdr.weight_fmt == ASMIE_NANO_FMT_TQ2) ? "tq2" : "q4";
+    uint32_t gemv_calls = nctx.gemv_calls;
+
+    if (use_zeroize) {
+        asmie_nano_ctx_zeroize(&nctx);
+    }
+
+    if (json_output) {
+        fputs("{\n  \"version\": ", stdout);
+        json_write_escaped(stdout, ASMIE_VERSION_STRING);
+        fputs(",\n  \"engine\": \"asmie-nano\",\n  \"backend\": ", stdout);
+        json_write_escaped(stdout, backend ? backend : "nano-c99");
+        fprintf(stdout, ",\n  \"flash_bytes\": %u,\n", blob_bytes);
+        fprintf(stdout, "  \"sram_bytes\": %u,\n", sram_req);
+        fprintf(stdout, "  \"dim\": %u,\n", (unsigned int)nmodel.hdr.dim);
+        fprintf(stdout, "  \"hidden\": %u,\n", (unsigned int)nmodel.hdr.hidden);
+        fprintf(stdout, "  \"vocab\": %u,\n", (unsigned int)nmodel.hdr.vocab);
+        fprintf(stdout, "  \"n_layers\": %u,\n", (unsigned int)nmodel.hdr.n_layers);
+        fprintf(stdout, "  \"n_heads\": %u,\n", (unsigned int)nmodel.hdr.n_heads);
+        fprintf(stdout, "  \"n_kv_heads\": %u,\n", (unsigned int)nmodel.hdr.n_kv_heads);
+        fprintf(stdout, "  \"ctx_len\": %u,\n", (unsigned int)nmodel.hdr.ctx_len);
+        fprintf(stdout, "  \"weight_fmt\": \"%s\",\n", wfmt);
+        fprintf(stdout, "  \"tokens\": %u,\n", steps);
+        fprintf(stdout, "  \"gemv_calls\": %u,\n", gemv_calls);
+        fprintf(stdout, "  \"wall_ms\": %.4f,\n", wall_ms);
+        fprintf(stdout, "  \"tok_s\": %.2f,\n", tok_s);
+        fprintf(stdout, "  \"cycles_total\": %llu,\n", (unsigned long long)elapsed_cyc);
+        fprintf(stdout, "  \"cycles_per_tok\": %llu,\n", (unsigned long long)cyc_per_tok);
+        fprintf(stdout, "  \"token_hash\": \"0x%08X\"\n}\n", hash);
+        fflush(stdout);
+    } else {
+        printf("ASMIE-NANO v%s Benchmark\n", ASMIE_VERSION_STRING);
+        printf("  Backend       : %s (weight_fmt=%s)\n",
+               backend ? backend : "nano-c99", wfmt);
+        printf("  Footprint     : flash=%u B (< 3 KB) | sram=%u B (< 2 KB)\n",
+               blob_bytes, sram_req);
+        printf("  Geometry      : L=%u D=%u H=%u heads=%u/%u vocab=%u ctx=%u\n",
+               (unsigned int)nmodel.hdr.n_layers,
+               (unsigned int)nmodel.hdr.dim,
+               (unsigned int)nmodel.hdr.hidden,
+               (unsigned int)nmodel.hdr.n_heads,
+               (unsigned int)nmodel.hdr.n_kv_heads,
+               (unsigned int)nmodel.hdr.vocab,
+               (unsigned int)nmodel.hdr.ctx_len);
+        printf("  Performance   : tokens=%u | gemv=%u | wall=%.4f ms | speed=%.1f tok/s | cyc/tok=%llu | hash=0x%08X\n",
+               steps, gemv_calls, wall_ms, tok_s, (unsigned long long)cyc_per_tok, hash);
+    }
+    return 0;
+}
+
+static int run_embed_mode(asmie_ctx_t *ctx,
+                          const asmie_model_t *model,
+                          const char *model_path,
+                          const char *prompt,
+                          size_t prompt_len,
+                          int json_output,
+                          int use_zeroize) {
+    uint32_t dim = model->cfg.hidden_size;
+    if (dim == 0U) {
+        fprintf(stderr, "Error: invalid model hidden_size=0 for --embed\n");
+        return 1;
+    }
+
+    size_t   ids_cap = (prompt_len > 0U) ? (prompt_len + 2U) : 4U;
+    int32_t *ids_buf = (int32_t *)malloc(ids_cap * sizeof(int32_t));
+    float   *emb_buf = (float *)malloc((size_t)dim * sizeof(float));
+    if (!ids_buf || !emb_buf) {
+        fprintf(stderr, "Error: out of memory allocating embedding buffers\n");
+        free(ids_buf);
+        free(emb_buf);
+        return 1;
+    }
+
+    size_t n_ids = 0U;
+    bool add_bos = (model->tokenizer.type != ASMIE_TOK_NONE &&
+                    model->tokenizer.vocab_size > 0U &&
+                    model->tokenizer.bos_id >= 0);
+
+    uint64_t t0 = asmie_time_ns();
+    asmie_status_t st = asmie_tokenize(&model->tokenizer, prompt, prompt_len,
+                                       ids_buf, ids_cap, &n_ids, add_bos);
+    if (st == ASMIE_OK) {
+        if (n_ids == 0U) {
+            int32_t seed_tok = (model->tokenizer.type != ASMIE_TOK_NONE &&
+                                model->tokenizer.vocab_size > 0U &&
+                                model->tokenizer.bos_id >= 0 &&
+                                (uint32_t)model->tokenizer.bos_id < model->cfg.vocab_size)
+                                   ? model->tokenizer.bos_id
+                                   : 0;
+            ids_buf[0] = seed_tok;
+            n_ids = 1U;
+        }
+        if (ctx->kv.sink_len == 0U && ctx->kv.max_seq_len > 0U &&
+            n_ids > (size_t)ctx->kv.max_seq_len) {
+            n_ids = (size_t)ctx->kv.max_seq_len;
+        }
+        if (n_ids > (size_t)UINT32_MAX) {
+            st = ASMIE_ERR_OVERFLOW;
+        } else {
+            st = asmie_eval_batch(ctx, ids_buf, (uint32_t)n_ids, 0U, NULL);
+        }
+    }
+
+    uint32_t out_dim = 0U;
+    if (st == ASMIE_OK) {
+        st = asmie_ctx_get_embedding(ctx, emb_buf, dim, &out_dim);
+    }
+    uint64_t t1 = asmie_time_ns();
+
+    if (st != ASMIE_OK) {
+        fprintf(stderr, "Error: --embed failed: %s (%d)\n", asmie_status_str(st), (int)st);
+        if (use_zeroize) {
+            asmie_secure_zero(ids_buf, ids_cap * sizeof(int32_t));
+            asmie_secure_zero(emb_buf, (size_t)dim * sizeof(float));
+        }
+        free(ids_buf);
+        free(emb_buf);
+        return 1;
+    }
+
+    double wall_ms = (t1 >= t0) ? ((double)(t1 - t0) / 1e6) : 0.0;
+    uint32_t k;
+    if (json_output) {
+        fputs("{\n  \"version\": ", stdout);
+        json_write_escaped(stdout, ASMIE_VERSION_STRING);
+        fputs(",\n  \"model\": ", stdout);
+        json_write_escaped(stdout, model_path);
+        fputs(",\n  \"backend\": ", stdout);
+        json_write_escaped(stdout, ctx->kops.backend_name ? ctx->kops.backend_name : "portable-c99");
+        fputs(",\n  \"prompt\": ", stdout);
+        json_write_escaped_len(stdout, prompt, prompt_len);
+        fprintf(stdout, ",\n  \"prompt_tokens\": %zu,\n", n_ids);
+        fprintf(stdout, "  \"dim\": %u,\n", out_dim);
+        fprintf(stdout, "  \"l2_normalized\": true,\n");
+        fprintf(stdout, "  \"wall_ms\": %.4f,\n", wall_ms);
+        fputs("  \"embedding\": [", stdout);
+        for (k = 0U; k < out_dim; k++) {
+            float v = isfinite(emb_buf[k]) ? emb_buf[k] : 0.0f;
+            fprintf(stdout, "%s%.7g", (k > 0U) ? ", " : "", (double)v);
+        }
+        fputs("]\n}\n", stdout);
+        fflush(stdout);
+    } else {
+        for (k = 0U; k < out_dim; k++) {
+            float v = isfinite(emb_buf[k]) ? emb_buf[k] : 0.0f;
+            fprintf(stdout, "%s%.7g", (k > 0U) ? " " : "", (double)v);
+        }
+        fputc('\n', stdout);
+        fflush(stdout);
+        fprintf(stderr, "[asmie] embed backend=%s | dim=%u | tokens=%zu | wall=%.3f ms\n",
+                ctx->kops.backend_name ? ctx->kops.backend_name : "portable-c99",
+                out_dim, n_ids, wall_ms);
+    }
+
+    if (use_zeroize) {
+        asmie_secure_zero(ids_buf, ids_cap * sizeof(int32_t));
+        asmie_secure_zero(emb_buf, (size_t)dim * sizeof(float));
+    }
+    free(ids_buf);
+    free(emb_buf);
+    return 0;
+}
+
+/* ============================================================================
+ * 6. Main Entrypoint
  * ============================================================================ */
 
 int main(int argc, char **argv) {
@@ -837,6 +1063,8 @@ int main(int argc, char **argv) {
     const char *prompt           = "";
     int         info_only        = 0;
     int         host_features    = 0;
+    int         embed_mode       = 0;
+    int         nano_bench       = 0;
     int         json_output      = 0;
     int         json_mode        = 0;
     int         use_sandbox      = 0;
@@ -866,6 +1094,10 @@ int main(int argc, char **argv) {
             info_only = 1;
         } else if (strcmp(arg, "--host-features") == 0) {
             host_features = 1;
+        } else if (strcmp(arg, "--embed") == 0) {
+            embed_mode = 1;
+        } else if (strcmp(arg, "--nano-bench") == 0) {
+            nano_bench = 1;
         } else if (strcmp(arg, "--json") == 0) {
             json_output = 1;
         } else if (strcmp(arg, "--json-mode") == 0) {
@@ -1041,6 +1273,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (nano_bench) {
+        return run_nano_bench(gparams.max_new_tokens, gparams.sampler.seed,
+                              json_output, use_zeroize);
+    }
+
     if (info_only && !model_path) {
         if (json_output) {
             print_info_json(&ci, &checked_kops, NULL, NULL, &cparams);
@@ -1051,7 +1288,7 @@ int main(int argc, char **argv) {
     }
 
     if (!model_path) {
-        fprintf(stderr, "Error: --model <path> is required (or pass --host-features / --info / --help)\n");
+        fprintf(stderr, "Error: --model <path> is required (or pass --host-features / --nano-bench / --info / --help)\n");
         return 2;
     }
 
@@ -1247,6 +1484,17 @@ int main(int argc, char **argv) {
         if (has_draft_model) asmie_model_free(&draft_model);
         asmie_model_free(&model);
         return 1;
+    }
+
+    if (embed_mode) {
+        int emb_rc = run_embed_mode(ctx, &model, model_path, prompt, prompt_len,
+                                    json_output, use_zeroize);
+        if (key_len > 0U) asmie_secure_zero(key_buf, sizeof(key_buf));
+        if (receipt_fp) fclose(receipt_fp);
+        asmie_ctx_destroy(ctx);
+        if (has_draft_model) asmie_model_free(&draft_model);
+        asmie_model_free(&model);
+        return emb_rc;
     }
 
     asmie_grammar_t grammar;

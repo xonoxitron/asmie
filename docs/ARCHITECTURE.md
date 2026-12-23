@@ -76,6 +76,7 @@ Every header in `include/asmie/` includes ONLY ISO C99 freestanding standard hea
 | `asmie_kernels.h` | Fixed-offset parameter structs (`gemm`, `rope`, `attn`, `ssm`), `asmie_kops_t` dispatch vtable, `asmie_kernels_init()` & per-ISA registration hooks | `asmie_platform.h`, `asmie_types.h` |
 | `asmie_model.h` | Universal `asmie_model_config_t` (Dense/GQA/MLA/MoE/Mamba/RWKV), layer weights, quantized sink-ring KV cache, zero-malloc tokenizer, sampler, speculative decoder, `asmie_ctx_t` | `asmie_platform.h`, `asmie_types.h`, `asmie_arena.h`, `asmie_kernels.h` |
 | `asmie_formats.h` | Format probe & unified loader (`GGUF`, `SafeTensors`, `ONNX`, `llama2.c`, `.asmie`), exact `.asmie` v1 XIP binary container structs & exporter | `asmie_platform.h`, `asmie_types.h`, `asmie_model.h` |
+| `asmie_nano.h` | Standalone zero-float pure-integer tiny-LLM engine ABI (`ASMN` 32B header, `TQ2`/`Q4` XIP Flash weights, `< 2 KB` SRAM, 8/16/32/64-bit AVR/RV32EC/Cortex-M0+ portable) | *(none; standalone `<stdint.h>/<stddef.h>/<stdbool.h>` only)* |
 | `asmie.h` | Single-header user-facing umbrella & high-level streaming generation API | All headers above |
 
 ---
@@ -193,7 +194,12 @@ Every block struct is **naturally aligned with zero compiler padding** (safe eve
 - **Fail-Closed ISA Dispatch**: `asmie_cpu_check_isa()` and `asmie_kernels_init_checked()` validate requested ISA override masks against host CPUID/HWCAP before installing assembly kernels, rejecting unsupported bits with `ASMIE_ERR_UNSUPPORTED` rather than risking `SIGILL`.
 - **Cryptographic Integrity, Zeroization & Sandboxing**: Freestanding FIPS 180-4 SHA-256 (`asmie_sha256`, `asmie_io_sha256`, `asmie_sha256_hex`), RFC 2104 HMAC-SHA256 (`asmie_hmac_sha256`), constant-time compare (`asmie_ct_memeq`), compiler-barrier memory erasure (`asmie_secure_zero`, `asmie_ctx_zeroize`, `ASMIE_CTX_FLAG_ZEROIZE_ON_FREE`), and opt-in Linux `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*` + `seccomp-bpf` + `Landlock` confinement (`asmie_sandbox_lock`).
 - **Zero-Malloc Constrained Decoding & Per-Op Profiling**: Fixed-size freestanding RFC 8259 JSON / closed-set ENUM grammar FSM (`asmie_grammar_t`) + pre-sampling `asmie_logit_proc_cb` hook, plus opt-in `ASMIE_CTX_FLAG_PROFILE` per-op cycle/latency telemetry (`asmie_op_profile_t`, compiled out on Cortex-M for `0 B` MCU overhead).
-- **Chained ELF Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1` frozen and chains `ASMIE_0.2` (`} ASMIE_0.1;`) for all 17 new `v0.2.0` public `ASMIE_API` entrypoints.
+- **Chained ELF Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1` and `ASMIE_0.2` frozen and chains `ASMIE_0.3` (`} ASMIE_0.2;`) across all **87** public `ASMIE_API` entrypoints.
+
+### 4.5 ASMIE-NANO Zero-Float Engine & Local Embeddings (`v0.3.0`)
+
+- **ASMIE-NANO (`include/asmie/asmie_nano.h`, `src/nano/asmie_nano.c`, `src/kernels/arm_mcu/arm_{cm0plus,cm4}_nano.S`)**: 100% pure integer fixed-point tiny-LLM engine with zero `float`/`double` types, zero `libgcc`/`libc`/`malloc`, Harvard Flash XIP reads (`ASMIE_NANO_FLASH_READ_U8`), 2-bit zero-multiply ternary weights (`TQ2`: 4 trits/byte) and 4-bit symmetric weights (`Q4`), running in **2,896-2,956 B Flash `.text` (< 3 KB)** and **1,528 B static SRAM (< 2 KB)** across ARM Cortex-M0+, Cortex-M3 (8 KB SRAM), Cortex-M4 DSP, AVR ATmega328P, WCH CH32V003 RV32EC, Nordic nRF9160 cellular modems, and ESP32-C3.
+- **Zero-Malloc Embeddings (`asmie_ctx_get_embedding`)**: Extracts the L2-normalized post-final-norm hidden state from `ctx->last_embedding` inside the static workspace arena (`0 B` added on Cortex-M via `#if !ASMIE_ARCH_ARM_CORTEX_M`) for local hybrid RAG vector search and OpenAI `/v1/embeddings` sidecars.
 
 ---
 

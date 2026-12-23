@@ -1,21 +1,28 @@
 ---
 name: asmie
-description: Build, run, verify, benchmark, and integrate ASMIE (Assembly Inference Engine v0.2.0) via its agent-native --json CLI, zero-dependency stdio MCP server, C99/C++17/Python bindings, structured JSON/enum decoding, SHA-256 receipts, and Linux sandbox.
+description: Build, pick models, serve, verify, benchmark, and integrate ASMIE (Assembly Inference Engine v0.3.0) via asmie-up, its agent-native --json CLI, OpenAI+Ollama sidecar, stdio MCP server, <3 KB Nano-MCU engine, 6 zero-dep SDKs, embeddings, structured JSON decoding, SHA-256 receipts, and Linux sandbox.
 ---
 
-# ASMIE: Agent Skill Reference (`v0.2.0`)
+# ASMIE: Agent Skill Reference (`v0.3.0`)
 
-Use this skill when building, invoking, automating, benchmarking, or embedding **ASMIE (Assembly Inference Engine)** in AI agent pipelines, CI/CD gates, edge deployments, or bare-metal microcontroller targets.
+Use this skill when picking models, building, invoking, serving, automating, benchmarking, or embedding **ASMIE (Assembly Inference Engine)** in AI agent pipelines, CI/CD gates, edge deployments, cellular IoT modems, or bare-metal microcontroller targets.
 
 ---
 
-## 1. Quick Build & 1-Command Verification
+## 1. Quick Build, Model Picker (`asmie-up`) & Verification
 
 ```bash
-# Build native library, shared lib, CLI & all 14 examples
+# Build native library, shared lib, CLI & all 22 examples
 make PROFILE=native all shared examples
 
-# Run live showcase or full 14-example verification
+# Probe silicon, pick best-fit model from 14-model catalog, or launch OpenAI+Ollama sidecar
+make doctor
+make recommend
+./scripts/asmie-up recommend --target nano-mcu --json
+./scripts/asmie-up run demo-micro --prompt "Explain ASMIE:"
+make serve    # Drop-in OpenAI (/v1/*) + Ollama (/api/*) + Prometheus (/metrics) on :11434
+
+# Run live showcase or full 22-example verification
 make demo
 make test-examples
 ```
@@ -36,7 +43,13 @@ make test-examples
 # 1. Inspect host CPU features, ISA matrix & active assembly backend as JSON
 ./build/native/asmie-cli --host-features --json
 
-# 2. Verify model SHA-256 before loading, enforce RFC 8259 JSON output,
+# 2. Extract L2-normalized prompt embeddings (for local RAG or /v1/embeddings)
+./build/native/asmie-cli --model model.asmie --prompt "bare-metal assembly" --embed --json
+
+# 3. Run the built-in <2 KB SRAM / <3 KB Flash ASMIE-NANO benchmark
+./build/native/asmie-cli --nano-bench --json
+
+# 4. Verify model SHA-256 before loading, enforce RFC 8259 JSON output,
 #    scrub sensitive RAM on exit, lock Linux sandbox, profile per-op cycles,
 #    and write an HMAC-SHA256 authenticated execution receipt
 ./build/native/asmie-cli \
@@ -48,7 +61,7 @@ make test-examples
   --receipt /tmp/receipt.json --receipt-key "$ASMIE_RECEIPT_KEY" \
   --json
 
-# 3. Export any GGUF/SafeTensors/ONNX/llama2.c model to atomic, symlink-safe
+# 5. Export any GGUF/SafeTensors/ONNX/llama2.c model to atomic, symlink-safe
 #    64B-aligned XIP .asmie v1 with trailing SHA-256 digest
 ./build/native/asmie-cli \
   --model model.gguf \
@@ -57,30 +70,26 @@ make test-examples
 
 ---
 
-## 3. Zero-Dependency Stdio MCP Server (`Example 13`)
-
-Build and run ASMIE's pure C99 JSON-RPC 2.0 stdio MCP server:
+## 3. Stdio MCP Server (`Example 13`) & OpenAI/Ollama Sidecar (`Example 22`)
 
 ```bash
-# Self-test all 5 tools + schema validation
+# Pure C99 JSON-RPC 2.0 stdio MCP server (5 strict read-only tools + --sandbox)
 ./build/native/examples/mcp_server --model model.asmie --selftest
-
-# Launch as an MCP stdio tool provider (optional --sandbox locks syscalls after model load)
 ./build/native/examples/mcp_server --model model.asmie --sandbox
+
+# Zero-pip Python 3 stdlib OpenAI + Ollama + Prometheus sidecar
+python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --model model.asmie --selftest
+python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --model model.asmie --port 11434
 ```
 
-Exposed strict read-only tools (rejecting unknown fields with `-32602`):
-1. `asmie_info`: Engine version, active backend, model format & architecture metadata
-2. `asmie_host_features`: Host CPU ISA mask, feature list, cache & vector width
-3. `asmie_estimate_memory`: Exact deterministic activation/KV/arena RAM budget
-4. `asmie_verify_model`: Streaming SHA-256 digest verification of loaded model
-5. `asmie_generate`: Bounded deterministic or constrained (`json_mode`) token generation
+MCP tools (rejecting unknown fields with `-32602`): `asmie_info`, `asmie_host_features`, `asmie_estimate_memory`, `asmie_verify_model`, `asmie_generate`.
+Sidecar endpoints: `/v1/models`, `/v1/chat/completions` (SSE + `json_object` + tool envelopes), `/v1/completions`, `/v1/embeddings`, `/api/tags`, `/api/generate`, `/api/chat`, `/api/show`, `/api/version`, `/healthz`, `/readyz`, `/metrics`.
 
 ---
 
-## 4. Embedding Quick Reference
+## 4. Zero-Dependency Embedding Quick Reference (6 SDKs)
 
-### Python 3 (`ctypes`, Zero `pip` Dependencies)
+### Python 3 (`bindings/python/asmie.py`, Zero `pip`)
 
 ```python
 import sys
@@ -92,8 +101,13 @@ with asmie.AsmieModel("model.asmie", verify_sha256=True) as model:
     digest_hex = model.sha256()
     with asmie.AsmieContext(model, threads=4, kv_dtype="i8",
                             zeroize_on_free=True, profile=True) as ctx:
+        vec = ctx.embed("Status check")
         out = ctx.generate("Status:", max_tokens=32, temperature=0.0, json_mode=True)
         prof = ctx.op_profile()
+
+with asmie.AsmieNanoModel.demo() as nm:
+    with asmie.AsmieNanoContext(nm) as nctx:
+        tok = asmie.nano_argmax(nctx.forward(1))
 ```
 
 ### C++17 / C++20 Header-Only RAII (`bindings/cpp/asmie.hpp`)
@@ -105,12 +119,23 @@ auto model = asmie::Model::load_file("model.asmie",
                  asmie::LoadOptions().verify_sha256(true));
 auto ctx   = asmie::Context::create(model,
                  asmie::ContextParams().n_threads(4).zeroize_on_free(true).profile(true));
+ctx.eval_batch(model.tokenize("Status check"), 0U);
+auto emb   = ctx.get_embedding();
 auto gram  = asmie::Grammar::json();
 auto out   = ctx.generate_text("Status:",
                  asmie::GenParams().max_new_tokens(32).temperature(0.0f).grammar(gram, model));
-auto prof  = ctx.op_profile();
 ctx.zeroize();
+
+auto nm   = asmie::NanoModel::demo();
+auto nctx = asmie::NanoContext::create(nm);
+auto tok  = asmie::nano_argmax(nctx.forward(1U));
 ```
+
+### Node.js / Bun / Deno, Go & Rust (Zero External Packages)
+
+- **Node / Bun / Deno (`bindings/node/`)**: `node bindings/node/test_node.mjs` / `bun bindings/node/test_node.mjs` (ESM + `asmie.d.ts` + direct WASM32/WASM64 SIMD128 kernel bridge).
+- **Go (`bindings/go/`)**: `CGO_LDFLAGS="-L$(pwd)/build/native -lasmie -lm -lpthread" LD_LIBRARY_PATH="$(pwd)/build/native" go test -race -v ./...`
+- **Rust (`bindings/rust/`)**: `cargo test` (`#![no_std]` nano + `std` RAII auto-zeroize `Drop`).
 
 ---
 
@@ -128,9 +153,10 @@ ctx.zeroize();
 
 ## 6. Cross-Compilation & Bare-Metal MCU Quick Reference
 
-- **Pure Freestanding C99**: `make PROFILE=portable lib` (`0` external libc/libm symbols)
-- **AArch64 (BTI + SVE2/I8MM/DotProd/NEON)**: `make PROFILE=aarch64 all test QEMU="qemu-aarch64-static -cpu max"`
-- **ARMv7-A (Hard-Float NEON)**: `make PROFILE=armv7 all test QEMU="qemu-arm-static"`
-- **Bare-Metal Cortex-M4F / M4 / M0+**: `make -C mcu clean all size verify-isa verify-qemu run-sim` (`19,264 / 20,996 / 24,404 B` `.text < 24 KB`, `14,576 B` SRAM `< 16 KB`)
+- **Pure Freestanding C99**: `make PROFILE=portable lib` (`315` defined internal symbols, `0` unresolved libc/libm symbols)
+- **AArch64 (BTI + SVE2/I8MM/DotProd/NEON)**: `make PROFILE=aarch64 all test QEMU="qemu-aarch64-static -cpu max"` (`5,208/5,208`)
+- **ARMv7-A (Hard-Float NEON)**: `make PROFILE=armv7 all test QEMU="qemu-arm-static"` (`4,239/4,239`)
+- **Bare-Metal `ASMIE-NANO` (`<3 KB` Flash / `<2 KB` SRAM)**: `make mcu-nano && make -C mcu verify-nano-isa verify-nano-qemu run-nano-sim` (`2,956 / 2,896 / 2,952 B` `.text`, `1,528 B` SRAM, `hash=0x3031887E`)
+- **Bare-Metal Full-Float Cortex-M4F / M4 / M0+**: `make -C mcu clean all size verify-isa verify-qemu run-sim` (`19,304 / 21,032 / 24,388 B` `.text < 24 KB`, `14,576 B` SRAM `< 16 KB`, `hash=0x055A04D5`)
 - **WebAssembly (WASM32 + WASM64 Memory64 SIMD128)**: `node examples/12_wasm_browser_node/run_wasm_simd.mjs` (`14/14` exports)
-- **Full 14-Gate Security & Quality Audit**: `make audit && make PROFILE=sanitize test && setarch x86_64 -R make PROFILE=tsan test` (`6,845/6,845` checks, `76` `ASMIE_API` symbols)
+- **Full 16-Gate Security & Quality Audit**: `make audit && make PROFILE=sanitize test && setarch x86_64 -R make PROFILE=tsan test` (`6,966/6,966` checks, `87` chained `ASMIE_0.1`/`0.2`/`0.3` symbols)

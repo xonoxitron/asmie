@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.3.0] - ASMIE-NANO (<3 KB Flash / <2 KB SRAM), Model Bootstrapper, OpenAI/Ollama Sidecar & Polyglot SDK Release
+
+### Added
+
+#### ASMIE-NANO Pure Fixed-Point Zero-Float Tiny-LLM Engine (`include/asmie/asmie_nano.h`, `src/nano/`, `src/kernels/arm_mcu/`, `mcu/`)
+- **Standalone Zero-Float ABI (`include/asmie/asmie_nano.h`)**: Strictly freestanding ISO C99 header (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>` only; 0 `float`/`double`), Harvard `PROGMEM` XIP Flash macros, frozen 32 B `ASMN` header, 2-bit packed ternary `TQ2` (4 trits/byte) & `Q4` weights, CRC32 integrity, and 10 `ASMIE_API` functions chained under `ASMIE_0.3` in `pkg/libasmie.map` (87 total public symbols, 0 leaks).
+- **Hand-Written ARM Thumb-1 & Thumb-2 DSP Nano Assembly**: Added `src/kernels/arm_mcu/arm_cm0plus_nano.S` (`268 B` pure 16-bit Thumb-1, 0 `muls` in `TQ2` GEMV & `isqrt32`) and `src/kernels/arm_mcu/arm_cm4_nano.S` (`296 B` Thumb-2 DSP `sxtb16`+`smlad` 2 MACs/cycle, 0 VFP/float), verified live across 5 QEMU targets.
+- **3 New Bare-Metal Nano ELFs + Live QEMU `-icount shift=0` Parity (`make mcu-nano`)**: Verified **<3 KB `.text`**, **<2 KB SRAM**, 0 `libgcc`/`libc`/`float`/`malloc`, and bit-exact `hash=0x3031887E` vs host sim: `asmie_nano_cm3_8k.elf` (`lm3s811evb` 8 KB SRAM, `2,896 B` `.text`, `1,528 B` SRAM, `84,745 cyc/tok` / `755 tok/s @ 64 MHz`), `asmie_nano_cm4.elf` (`mps2-an386`, `2,952 B`, `1,528 B`, `77,562 cyc/tok` / `825 tok/s @ 64 MHz`), and `asmie_nano_cm0plus.elf` (`microbit`, `2,956 B`, `1,528 B`, `98,039 cyc/tok` / `652 tok/s @ 64 MHz`). Full-float MCUs stay zero-regression (`cm4f 19,304 B`, `cm4 21,032 B`, `cm0plus 24,388 B < 24 KB`, `SRAM 14,576 B < 16 KB`).
+- **4 Ready-to-Flash Board Reference Targets (`mcu/targets/`)**: `arduino_atmega328p_2kb.ino` (AVR 2 KB SRAM `PROGMEM`), `ch32v003_rv32ec_2kb.c` ($0.10 RV32EC 2 KB SRAM), `nrf9160_cellular_modem_zephyr.c` (LTE-M/NB-IoT PSM Zephyr), and `esp32c3_riscv_idf.c` (ESP-IDF).
+
+#### One-Command Model Bootstrapper, Embeddings API & 8 New Production Examples (22 Total)
+- **Model Picker & Catalog (`tools/model_catalog.json`, `tools/asmie_up.py`, `scripts/asmie-up{,.ps1}`)**: Zero-pip 14-model catalog across 5 hardware tiers and 7 use-cases with `doctor`, `catalog`, `recommend`, `pull`, `run`, `serve`, `wizard`, and `--selftest` (`76/76` PASS), plus `make doctor`, `make recommend`, and `make serve`.
+- **ASMN Nano Exporter (`tools/convert_to_asmie.py`)**: Added `--export-nano`, `--nano-fmt {tq2,q4}`, and `--emit-nano-header` with 5-format bit-exact `ASMN` parity and 0-warning `PROGMEM` header output.
+- **Zero-Malloc Embeddings API & CLI (`asmie_ctx_get_embedding`, `--embed`, `--nano-bench`)**: Static-arena L2-normalized post-final-norm embeddings (`0 B` MCU impact, zeroized on `asmie_ctx_zeroize()`) + CLI `--embed` and `--nano-bench` (`--json` supported).
+- **Examples `15`..`22` & Production Deployment Stack (`deploy/`)**: Cellular IoT Modem AT-command coprocessor (`15`), Sub-2 KB SRAM Nano-MCU edge engine (`16`), Industrial RTOS CAN-FD/BLE/Modbus node (`17`), Agentic ReAct tool-calling with hash-chained HMAC receipts (`18`), Local Int8+BM25+RRF Hybrid RAG (`19`), Multi-Tenant Zeroize Router (`20`), Edge-Cloud Hybrid Speculative Inference (`21`), Drop-In **OpenAI + Ollama + Prometheus Production Sidecar** (`22`, 16/16 loopback PASS), and hardened `deploy/{Dockerfile,docker-compose.yml,k8s-sidecar.yaml,asmie-sidecar.service}`.
+
+#### Zero-Dependency Polyglot SDKs & 16-Gate Verification
+- **New Node.js/Bun/Deno, Go & Rust Bindings + Python/C++ v0.3.0 Sync**: Added `bindings/node/` (ESM + TypeScript + direct WASM32/WASM64 SIMD128 bridge, `10/10` Node v25 & Bun 1.2.6), `bindings/go/` (race-free `cgo`, `3/3`), and `bindings/rust/` (`#![no_std]` nano + `std` auto-zeroize RAII `Drop`, `3/3`, Valgrind 0 leaks); synced `bindings/python/asmie.py` (`47/47` ABI parity) & `bindings/cpp/asmie.hpp` (C++17/C++20 Valgrind 0 leaks) to `v0.3.0`.
+- **16-Gate Multi-Platform Verification (`tests/test_nano.c`, `tests/test_e2e_dx.sh`)**: Verified **6,966/6,966** native/ASan+UBSan+LSan/TSan/Valgrind checks across 7 C suites (`test_nano` 121/121), **5,208/5,208** live QEMU AArch64, **4,239/4,239** live QEMU ARMv7-A, **22/22** examples, **10/10** E2E DX gates, **133/133** out-of-tree CMake targets (`7/7` CTest), and **6/6** bare-metal QEMU MCU ELFs.
+
+### Fixed
+- **Node 22 V8 Memory64 `memory.grow` Compatibility (`examples/12_wasm_browser_node/run_wasm_simd.mjs`)**: Added BigInt-to-Number fallback and minimal Memory64 feature probe so WASM32+WASM64 runs cleanly across Node 22, Node 25, and Bun 1.2.6.
+- **MinGW GCC 14 `-O3 -Werror=array-bounds` (`src/formats/format_crypto.c`)**: Replaced offset-pointer buffer writes with explicitly bounded loops verified warning-free across GCC 13/14 and all cross-targets.
+
+---
+
 ## [0.2.0] - Security, Hardware CFI, Agent-Native DX & Multi-ISA Closure Release
 
 ### Added

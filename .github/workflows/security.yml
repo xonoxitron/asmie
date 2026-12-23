@@ -36,6 +36,7 @@ jobs:
         run: |
           shellcheck -S style -s sh scripts/install.sh
           shellcheck -S style -s bash scripts/install.sh
+          shellcheck -S style -s sh scripts/asmie-up
           shellcheck tests/test_e2e_dx.sh
 
       - name: Run full GCC -fanalyzer + cppcheck audit
@@ -89,7 +90,7 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native examples
 
-      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1/ASMIE_0.2 symbol visibility
+      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1/0.2/0.3 symbol visibility
         run: |
           set -euo pipefail
           SHLIB="build/native/libasmie.so"
@@ -102,9 +103,10 @@ jobs:
           ! readelf -dW "$SHLIB" | grep -q "TEXTREL"
           readelf -n "$SHLIB" | grep -qE "x86 feature:.*IBT.*SHSTK"
 
-          # Verify chained ASMIE_0.1 + ASMIE_0.2 symbol version tags & zero non-ASMIE_API leaks
+          # Verify chained ASMIE_0.1 + ASMIE_0.2 + ASMIE_0.3 symbol version tags & zero non-ASMIE_API leaks
           nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.1$'
           nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.2$'
+          nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.3$'
           LEAKS=$(nm -D --defined-only "$SHLIB" | awk '$2 != "A" {print $3}' | grep -Ev '^asmie_|^_' || true)
           if [ -n "$LEAKS" ]; then
             echo "ERROR: Unexpected exported symbols in $SHLIB:"
@@ -119,9 +121,9 @@ jobs:
           readelf -lW "$CLI" | awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }'
           ! readelf -dW "$CLI" | grep -q "TEXTREL"
           readelf -n "$CLI" | grep -qE "x86 feature:.*IBT.*SHSTK"
-          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1/0.2 symbol visibility checks PASSED!"
+          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1/0.2/0.3 symbol visibility checks PASSED!"
 
-      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, fuzzers, parity & CLI
+      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, nano, fuzzers, parity & CLI
         run: |
           set -euo pipefail
           make PROFILE=native test
@@ -134,19 +136,31 @@ jobs:
           if [ -x build/native/tests/test_isa_parity ]; then
             $VG build/native/tests/test_isa_parity
           fi
+          if [ -x build/native/tests/test_nano ]; then
+            $VG build/native/tests/test_nano
+          fi
           $VG build/native/asmie-cli --host-features --json
+          $VG build/native/asmie-cli --nano-bench --json
 
-      - name: Verify OpenAI HTTP/SSE, MCP stdio server & structured JSON agent security gates
+      - name: Verify OpenAI HTTP/SSE, MCP stdio, Nano-MCU, RAG, Multi-Tenant & Hybrid Edge-Cloud security gates
         run: |
           set -euo pipefail
           TMPD=$(mktemp -d)
           trap 'rm -rf "$TMPD"' EXIT
           python3 tools/gen_test_models.py --out-dir "$TMPD"
           VG="valgrind --fair-sched=yes --leak-check=full --show-leak-kinds=all --track-origins=yes --error-exitcode=1"
+          $VG build/native/asmie-cli --model "$TMPD/tiny_llama_f32.asmie" --prompt "ASMIE" --embed --json >/dev/null
           $VG build/native/examples/http_server --model "$TMPD/tiny_llama_f32.asmie" --selftest
-          if [ -x build/native/examples/mcp_server ]; then
-            $VG build/native/examples/mcp_server --model "$TMPD/tiny_llama_f32.asmie" --selftest
-          fi
+          for ex in mcp_server local_rag multi_tenant_router edge_cloud_hybrid; do
+            if [ -x "build/native/examples/$ex" ]; then
+              $VG "build/native/examples/$ex" --model "$TMPD/tiny_llama_f32.asmie" --selftest
+            fi
+          done
           if [ -x build/native/examples/structured_json ]; then
             $VG build/native/examples/structured_json --model "$TMPD/tiny_llama_f32.asmie"
           fi
+          for ex in modem_at_llm nano_mcu_edge rtos_edge_node agent_tool_calling; do
+            if [ -x "build/native/examples/$ex" ]; then
+              $VG "build/native/examples/$ex" --selftest
+            fi
+          done

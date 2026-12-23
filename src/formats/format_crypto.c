@@ -141,21 +141,29 @@ void fmt_sha256_init(fmt_sha256_ctx_t *ctx) {
 
 void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
     size_t pos = 0U;
+    size_t blen;
     if (!ctx || !data || len == 0U) {
         return;
     }
     ctx->total_bytes += (uint64_t)len;
 
-    if (ctx->buf_len > 0U) {
-        size_t need = 64U - ctx->buf_len;
+    blen = ctx->buf_len;
+    if (blen >= 64U) {
+        blen = 0U;
+    }
+    if (blen > 0U) {
+        size_t need = 64U - blen;
         size_t take = (len < need) ? len : need;
-        fmt_memcpy(ctx->buf + ctx->buf_len, data, take);
-        ctx->buf_len += take;
-        pos += take;
-        if (ctx->buf_len == 64U) {
-            sha256_compress(ctx->state, ctx->buf);
-            ctx->buf_len = 0U;
+        size_t i;
+        for (i = 0U; i < take && blen < 64U; ++i, ++blen) {
+            ctx->buf[blen] = data[i];
         }
+        pos += take;
+        if (blen == 64U) {
+            sha256_compress(ctx->state, ctx->buf);
+            blen = 0U;
+        }
+        ctx->buf_len = blen;
     }
 
     while (len - pos >= 64U) {
@@ -165,26 +173,40 @@ void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
 
     if (pos < len) {
         size_t rem = len - pos;
-        fmt_memcpy(ctx->buf, data + pos, rem);
-        ctx->buf_len = rem;
+        if (rem < 64U) {
+            size_t i;
+            for (i = 0U; i < rem; ++i) {
+                ctx->buf[i] = data[pos + i];
+            }
+            ctx->buf_len = rem;
+        }
     }
 }
 
 void fmt_sha256_final(fmt_sha256_ctx_t *ctx, uint8_t out_digest[32]) {
     uint64_t bit_len;
+    size_t blen;
     unsigned i;
     if (!ctx || !out_digest) {
         return;
     }
 
     bit_len = ctx->total_bytes << 3;
-    ctx->buf[ctx->buf_len++] = 0x80U;
-    if (ctx->buf_len > 56U) {
-        fmt_memset(ctx->buf + ctx->buf_len, 0U, 64U - ctx->buf_len);
-        sha256_compress(ctx->state, ctx->buf);
-        ctx->buf_len = 0U;
+    blen = ctx->buf_len;
+    if (blen >= 64U) {
+        blen = 0U;
     }
-    fmt_memset(ctx->buf + ctx->buf_len, 0U, 56U - ctx->buf_len);
+    ctx->buf[blen++] = 0x80U;
+    if (blen > 56U) {
+        while (blen < 64U) {
+            ctx->buf[blen++] = 0U;
+        }
+        sha256_compress(ctx->state, ctx->buf);
+        blen = 0U;
+    }
+    while (blen < 56U) {
+        ctx->buf[blen++] = 0U;
+    }
 
     sha256_write_u32_be(ctx->buf + 56, (uint32_t)(bit_len >> 32));
     sha256_write_u32_be(ctx->buf + 60, (uint32_t)(bit_len & UINT64_C(0xFFFFFFFF)));
@@ -227,7 +249,10 @@ ASMIE_API void asmie_hmac_sha256(const void *key, size_t key_len,
         if (key_len > 64U) {
             asmie_sha256(key, key_len, k_block);
         } else {
-            fmt_memcpy(k_block, key, key_len);
+            const uint8_t *kp = (const uint8_t *)key;
+            for (i = 0U; i < key_len && i < 64U; ++i) {
+                k_block[i] = kp[i];
+            }
         }
     }
 

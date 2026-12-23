@@ -12,7 +12,11 @@
  */
 
     .syntax unified
+#if defined(__ARM_ARCH_7EM__)
     .cpu cortex-m4
+#else
+    .cpu cortex-m3
+#endif
     .thumb
 
     .global g_pfnVectors

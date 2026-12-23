@@ -37,11 +37,15 @@ dist/
 compile_commands.json
 .cache/
 
-# Python / tools
+# Python / tools / polyglot bindings build outputs
 __pycache__/
 *.py[cod]
 .venv/
 venv/
+bindings/rust/target/
+bindings/rust/Cargo.lock
+bindings/go/*.test
+node_modules/
 
 # Downloaded model weights (never commit large weights)
 models/
@@ -49,4 +53,5 @@ models/
 *.onnx
 *.safetensors
 *.asmie
+*.asmn
 !tests/fixtures/*.asmie

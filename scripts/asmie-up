@@ -1,0 +1,22 @@
+#!/bin/sh
+# ASMIE - Assembly Inference Engine
+# scripts/asmie-up - POSIX shell wrapper for tools/asmie_up.py (zero external deps)
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
+PY_SCRIPT="$REPO_ROOT/tools/asmie_up.py"
+
+if [ ! -f "$PY_SCRIPT" ]; then
+    printf 'error: %s not found\n' "$PY_SCRIPT" >&2
+    exit 1
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 "$PY_SCRIPT" "$@"
+elif command -v python >/dev/null 2>&1; then
+    exec python "$PY_SCRIPT" "$@"
+else
+    printf 'error: Python 3 is required to run asmie-up\n' >&2
+    exit 1
+fi

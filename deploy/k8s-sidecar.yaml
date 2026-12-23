@@ -1,0 +1,187 @@
+# ASMIE - Assembly Inference Engine v0.3.0
+# Hardened Kubernetes Pod Sidecar Pattern (OpenAI + Ollama + Prometheus Metrics)
+#
+# Demonstrates running `asmie-sidecar` alongside an application container inside
+# the same Pod so the app communicates over loopback (http://127.0.0.1:11434)
+# with zero external network egress, read-only root filesystem, non-root UID 65532,
+# RuntimeDefault seccomp, and dropped Linux capabilities.
+#
+# Apply:
+#   kubectl apply -f deploy/k8s-sidecar.yaml
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-with-asmie-sidecar
+  labels:
+    app.kubernetes.io/name: asmie-sidecar
+    app.kubernetes.io/version: "0.3.0"
+    app.kubernetes.io/component: inference-sidecar
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: asmie-sidecar
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: asmie-sidecar
+        app.kubernetes.io/version: "0.3.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "11434"
+        prometheus.io/path: "/metrics"
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: asmie-sidecar
+          image: ghcr.io/xonoxitron/asmie-sidecar:0.3.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - "--host"
+            - "127.0.0.1"
+            - "--port"
+            - "11434"
+            - "--model"
+            - "/models/model.asmie"
+            - "--kv-dtype"
+            - "f16"
+            - "--zeroize"
+          env:
+            - name: ASMIE_THREADS
+              value: "2"
+            - name: ASMIE_MAX_TOKENS_CAP
+              value: "512"
+            - name: ASMIE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: asmie-sidecar-secret
+                  key: api-key
+                  optional: true
+          ports:
+            - name: http-inference
+              containerPort: 11434
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: 11434
+            failureThreshold: 12
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 11434
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 2
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 11434
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "64Mi"
+            limits:
+              cpu: "2000m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: models-ro
+              mountPath: /models
+              readOnly: true
+            - name: tmp-dir
+              mountPath: /tmp
+        - name: workload-app
+          image: python:3.12-slim-bookworm
+          imagePullPolicy: IfNotPresent
+          command:
+            - "python3"
+            - "-c"
+            - "import time, urllib.request; time.sleep(3); print(urllib.request.urlopen('http://127.0.0.1:11434/readyz').read().decode()); time.sleep(3600)"
+          env:
+            - name: OPENAI_BASE_URL
+              value: "http://127.0.0.1:11434/v1"
+            - name: OLLAMA_HOST
+              value: "http://127.0.0.1:11434"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "500m"
+              memory: "128Mi"
+      volumes:
+        - name: models-ro
+          persistentVolumeClaim:
+            claimName: asmie-models-pvc
+            readOnly: true
+        - name: tmp-dir
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: asmie-sidecar-metrics
+  labels:
+    app.kubernetes.io/name: asmie-sidecar
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: asmie-sidecar
+  ports:
+    - name: http
+      port: 11434
+      targetPort: 11434
+      protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: asmie-sidecar-default-deny
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: asmie-sidecar
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 11434
+  egress: []

@@ -40,14 +40,17 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native test
 
-      - name: Build & live-test all 14 production examples (C99, C++17, Python, Node.js WASM32+WASM64 SIMD128)
+      - name: Build & live-test all 22 production examples (C99, C++17, Python Sidecar, Node.js WASM32+WASM64)
         run: |
           make PROFILE=native examples
           make PROFILE=native test-examples
 
-      - name: Run 1-command zero-stress demo & E2E DX suite
+      - name: Run 1-command zero-stress demo, asmie-up model bootstrapper & E2E DX suite
         run: |
           make demo
+          make doctor
+          make recommend
+          ./scripts/asmie-up --selftest
           bash tests/test_e2e_dx.sh
 
       - name: Build pure freestanding ISO C99 portable profile (zero libc, zero asm)
@@ -65,14 +68,16 @@ jobs:
           cmake --build build/cmake-ci
           ctest --test-dir build/cmake-ci --output-on-failure
 
-      - name: Verify C++17/C++20 & Python zero-dependency bindings + install scripts
+      - name: Verify C++17/C++20, Python, Node.js, Go & Rust zero-dependency bindings + install scripts
         run: |
           sh -n scripts/install.sh
           bash -n scripts/install.sh
+          sh -n scripts/asmie-up
           shellcheck -S style -s sh scripts/install.sh
           shellcheck -S style -s bash scripts/install.sh
+          shellcheck -S style -s sh scripts/asmie-up
           shellcheck tests/test_e2e_dx.sh
-          python3 -m py_compile bindings/python/asmie.py
+          python3 -m py_compile bindings/python/asmie.py tools/asmie_up.py examples/22_ollama_openai_sidecar/asmie_sidecar.py
           for std in c++17 c++20; do
             g++ -std="$std" -Wall -Wextra -Werror -pedantic -Wshadow -Iinclude -Ibindings/cpp \
               -x c++ -c -o /dev/null - << 'EOF'
@@ -85,12 +90,27 @@ jobs:
           import asmie
           info = asmie.cpu_info()
           print('Python ctypes loaded libasmie.so OK ->', info)
-          assert asmie.__version__ == '0.2.0'
+          assert asmie.__version__ == '0.3.0'
           assert info.num_cores >= 1
           assert (info.isa_flags & asmie.ISA_PORTABLE) != 0
           ok, missing = asmie.check_isa(asmie.ISA_PORTABLE)
           assert ok and missing == 0
+          blob = asmie.nano_build_demo_blob()
+          assert len(blob) == 2416
+          with asmie.AsmieNanoModel(blob) as nm:
+              assert nm.sram_required == 1408
+              with asmie.AsmieNanoContext(nm) as nctx:
+                  logits = nctx.forward(1)
+                  assert len(logits) == 64
           "
+          node bindings/node/test_node.mjs
+          if command -v go >/dev/null 2>&1; then
+            (cd bindings/go && CGO_LDFLAGS="-L$(pwd)/../../build/native -lasmie -lm -lpthread" \
+              LD_LIBRARY_PATH="$(pwd)/../../build/native" go test -race -v ./...)
+          fi
+          if command -v cargo >/dev/null 2>&1; then
+            (cd bindings/rust && cargo test -- --nocapture)
+          fi
 
       - name: Verify make install & uninstall into isolated prefix
         run: |
@@ -149,9 +169,9 @@ jobs:
           arm-linux-gnueabihf-readelf -h build/armv7/asmie-cli | grep -i "ARM"
           make PROFILE=armv7 QEMU=qemu-arm-static test
 
-  # 3. Bare-Metal ARM Cortex-M4 / M4F / M0+ Firmware, Size Gate & Live QEMU
+  # 3. Bare-Metal ARM Cortex-M4F / M4 / M3 / M0+ Full + ASMIE-NANO (<3KB Flash, <2KB SRAM, QEMU)
   baremetal-mcu:
-    name: Bare-Metal ARM Cortex-M4F/M4/M0+ (<24KB Flash, <16KB SRAM, QEMU)
+    name: Bare-Metal ARM Cortex-M Full (<24KB) + ASMIE-NANO (<3KB Flash, <2KB SRAM, QEMU)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -162,26 +182,33 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc gcc-arm-none-eabi binutils-arm-none-eabi qemu-system-arm make
 
-      - name: Build Cortex-M4F, Cortex-M4, Cortex-M0+ ELFs, host sim & live QEMU verify
+      - name: Build Full-Float Cortex-M4F/M4/M0+ & ASMIE-NANO M0+/M3(8KB)/M4 ELFs + live QEMU verify
         run: |
           make PROFILE=cortex-m4f lib
           make mcu
-          make -C mcu verify-isa
-          make -C mcu run-sim
-          if make -C mcu -n verify-qemu >/dev/null 2>&1; then
-            make -C mcu verify-qemu
-          fi
+          make -C mcu verify-isa run-sim verify-qemu
+          make mcu-nano
+          make -C mcu verify-nano-isa run-nano-sim verify-nano-qemu
 
-      - name: Enforce strict bare-metal Flash (<24 KB .text) & SRAM (<16 KB) size gate
+      - name: Enforce strict Full (<24 KB / <16 KB) & ASMIE-NANO (<3 KB / <2 KB) size gates
         run: |
           for elf in build/mcu/asmie_cm4f.elf build/mcu/asmie_cm4.elf build/mcu/asmie_cm0plus.elf; do
             TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
             DATA_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data" {print $2}')
             BSS_B=$(arm-none-eabi-size -A "$elf"  | awk '$1==".bss"  {print $2}')
             SRAM_B=$((DATA_B + BSS_B))
-            echo "Checking $elf: .text=${TEXT_B} B (limit 24576 B), SRAM=${SRAM_B} B (limit 16384 B)"
+            echo "Checking Full $elf: .text=${TEXT_B} B (limit 24576 B), SRAM=${SRAM_B} B (limit 16384 B)"
             test "$TEXT_B" -lt 24576
             test "$SRAM_B" -lt 16384
+          done
+          for elf in build/mcu/asmie_nano_cm0plus.elf build/mcu/asmie_nano_cm3_8k.elf build/mcu/asmie_nano_cm4.elf; do
+            TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
+            DATA_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data" {print $2}')
+            BSS_B=$(arm-none-eabi-size -A "$elf"  | awk '$1==".bss"  {print $2}')
+            SRAM_B=$((DATA_B + BSS_B))
+            echo "Checking Nano $elf: .text=${TEXT_B} B (limit 3072 B), SRAM=${SRAM_B} B (limit 2048 B)"
+            test "$TEXT_B" -lt 3072
+            test "$SRAM_B" -lt 2048
           done
 
   # 4. macOS Apple Silicon (ARM64 NEON/DotProd/FP16 Mach-O)

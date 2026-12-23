@@ -653,6 +653,35 @@ function maxAbsDiff(a, b) {
  * 3. Live Suite Runner (Shared Across Both WASM32 and WASM64 Memory64!)
  * ============================================================================ */
 
+function createMemory64(initialPages) {
+  const attempts = [
+    { initial: BigInt(initialPages), address: "i64" },
+    { initial: BigInt(initialPages), index: "i64" },
+    { initial: initialPages, index: "i64" },
+  ];
+  let lastErr = null;
+  for (const desc of attempts) {
+    try {
+      return new WebAssembly.Memory(desc);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr;
+}
+
+function growMemoryPages(memory, deltaPages, is64) {
+  if (is64) {
+    try {
+      memory.grow(BigInt(deltaPages));
+      return;
+    } catch (err) {
+      if (!(err instanceof TypeError)) throw err;
+    }
+  }
+  memory.grow(deltaPages);
+}
+
 function verifyModule(label, watPath, is64, iters, emitPath) {
   const watSource = fs.readFileSync(watPath, "utf8");
   const wasmBytes = assembleWatToWasm(watSource);
@@ -668,14 +697,14 @@ function verifyModule(label, watPath, is64, iters, emitPath) {
   let memory = null;
   let importsObj = {};
   if (watSource.includes('(import "env" "memory"')) {
-    memory = new WebAssembly.Memory(is64 ? { initial: 32n, index: "i64" } : { initial: 32 });
+    memory = is64 ? createMemory64(32) : new WebAssembly.Memory({ initial: 32 });
     importsObj = { env: { memory } };
   }
   const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), importsObj);
   const ex = instance.exports;
   if (!memory) {
     memory = ex.memory;
-    memory.grow(is64 ? 31n : 31); // Grow from 1 page to 32 pages (2 MiB)
+    growMemoryPages(memory, 31, is64); // Grow from 1 page to 32 pages (2 MiB)
   }
 
   const ptr = is64 ? (v) => BigInt(v) : (v) => v;
@@ -930,6 +959,11 @@ function verifyModule(label, watPath, is64, iters, emitPath) {
   return allPass;
 }
 
+function runtimeSupportsMemory64() {
+  // Minimal 13-byte (module (memory i64 1)) probe
+  return WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1]));
+}
+
 function main() {
   const args = process.argv.slice(2);
   let wat32Path = DEFAULT_WAT32;
@@ -967,14 +1001,25 @@ function main() {
 
   const pass32 = verifyModule("WASM32 SIMD128", wat32Path, false, iters, emitPath);
   let pass64 = true;
+  let ran64 = false;
   if (!skipWasm64 && fs.existsSync(wat64Path)) {
-    pass64 = verifyModule("WASM64 Memory64 SIMD128", wat64Path, true, iters, null);
+    if (runtimeSupportsMemory64()) {
+      ran64 = true;
+      pass64 = verifyModule("WASM64 Memory64 SIMD128", wat64Path, true, iters, null);
+    } else {
+      const wasm64Bytes = assembleWatToWasm(fs.readFileSync(wat64Path, "utf8"));
+      console.log(
+        `\n[SKIP] WASM64 Memory64 SIMD128: assembled ${wasm64Bytes.length} B, ` +
+          `but runtime (${process.version}) does not support WebAssembly Memory64.`
+      );
+    }
   }
 
   const ok = pass32 && pass64;
+  const label = ran64 ? "WASM32 + WASM64 Memory64" : "WASM32";
+  const count = ran64 ? "ALL 14 EXPORTS PASSED!" : "ALL 7 EXPORTS PASSED!";
   console.log(
-    `\n[DONE] WebAssembly SIMD128 verification (WASM32 + WASM64 Memory64): ` +
-      `${ok ? "ALL 14 EXPORTS PASSED!" : "FAILED"}`
+    `\n[DONE] WebAssembly SIMD128 verification (${label}): ${ok ? count : "FAILED"}`
   );
   return ok ? 0 : 1;
 }

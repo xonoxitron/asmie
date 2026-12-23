@@ -50,7 +50,7 @@
     <rect x="1126" y="46" width="110" height="24" rx="4" fill="#18181C" stroke="#26262B" stroke-width="1"/>
     <text x="1181" y="62" text-anchor="middle"
           font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-          font-size="11" font-weight="600" fill="#A1A1AA">v0.2.0 · MIT</text>
+          font-size="11" font-weight="600" fill="#A1A1AA">v0.3.0 · MIT</text>
 
     <!-- Tabular spec rows with crisp 1px hairlines -->
     <line x1="924" y1="86"  x2="1236" y2="86"  stroke="#26262B" stroke-width="1"/>
@@ -59,7 +59,7 @@
           font-size="10.5" font-weight="600" letter-spacing="1.4" fill="#82828E">SCALE</text>
     <text x="1144" y="112" text-anchor="end"
           font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-          font-size="13" font-weight="700" fill="#FF541F">19 KB MCU</text>
+          font-size="13" font-weight="700" fill="#FF541F">2.9 KB MCU</text>
     <!-- Crisp inline vector micro-arrow (renderer-independent, cap-height centered) -->
     <path d="M 1151.5 107.4 L 1164.5 107.4 M 1160.8 103.8 L 1164.6 107.4 L 1160.8 111.0"
           fill="none" stroke="#FF541F" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
@@ -81,7 +81,7 @@
           font-size="10.5" font-weight="600" letter-spacing="1.4" fill="#82828E">FORMATS</text>
     <text x="1236" y="200" text-anchor="end"
           font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
-          font-size="13" font-weight="600" fill="#F4F4F6">5 Native Zero-Copy</text>
+          font-size="13" font-weight="600" fill="#F4F4F6">6 Native Zero-Copy</text>
     <line x1="924" y1="218" x2="1236" y2="218" stroke="#26262B" stroke-width="1"/>
 
     <!-- DOCKED MONOCHROME FOOTER STRIP (y=252..320) -->

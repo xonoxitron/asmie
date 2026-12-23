@@ -1,5 +1,5 @@
 /*
- * ASMIE - Assembly Inference Engine (v0.2.0)
+ * ASMIE - Assembly Inference Engine (v0.3.0)
  * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17/C++20 RAII Wrapper
  *
  * Usage:
@@ -648,6 +648,22 @@ public:
         asmie_ctx_reset_profile(ctx_);
     }
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    std::vector<float> get_embedding() const {
+        ensure_valid();
+        const uint32_t dim = ctx_->model ? ctx_->model->cfg.hidden_size : 0U;
+        if (dim == 0U) {
+            throw Error(ASMIE_ERR_STATE, "asmie::Context::get_embedding: invalid model hidden_size");
+        }
+        std::vector<float> out(dim);
+        uint32_t written = 0U;
+        check_status(asmie_ctx_get_embedding(ctx_, out.data(), dim, &written),
+                     "asmie_ctx_get_embedding");
+        out.resize(written);
+        return out;
+    }
+#endif
+
     std::string_view backend_name() const {
         ensure_valid();
         return ctx_->kops.backend_name ? std::string_view(ctx_->kops.backend_name)
@@ -775,6 +791,238 @@ private:
     }
 
     asmie_ctx_t *ctx_ = nullptr;
+};
+
+/* ============================================================================
+ * 6. ASMIE-NANO Pure Fixed-Point Zero-Float RAII Wrappers (v0.3.0)
+ * ============================================================================ */
+
+inline std::string_view nano_backend_name() noexcept {
+    const char *s = asmie_nano_backend_name();
+    return s ? std::string_view(s) : std::string_view("unknown");
+}
+
+inline uint32_t nano_sram_required(const asmie_nano_hdr_t &hdr) noexcept {
+    return asmie_nano_sram_required(&hdr);
+}
+
+inline std::vector<uint8_t> nano_build_demo_blob(const asmie_nano_hdr_t *cfg = nullptr,
+                                                 uint32_t seed = UINT32_C(0x41534D4E)) {
+    const uint32_t need = asmie_nano_build_demo_blob(nullptr, 0U, cfg, seed);
+    if (need == 0U) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie_nano_build_demo_blob: invalid configuration");
+    }
+    std::vector<uint8_t> blob(need);
+    const uint32_t written = asmie_nano_build_demo_blob(blob.data(), need, cfg, seed);
+    if (written != need) {
+        throw Error(ASMIE_ERR_INTERNAL, "asmie_nano_build_demo_blob: short write");
+    }
+    return blob;
+}
+
+inline uint16_t nano_argmax(const std::vector<int32_t> &logits) {
+    if (logits.empty() || logits.size() > UINT16_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::nano_argmax: invalid vocab size");
+    }
+    return asmie_nano_argmax(logits.data(), static_cast<uint16_t>(logits.size()));
+}
+
+inline uint16_t nano_sample(const std::vector<int32_t> &logits,
+                            uint16_t top_k,
+                            uint32_t &rng_state) {
+    if (logits.empty() || logits.size() > UINT16_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::nano_sample: invalid vocab size");
+    }
+    return asmie_nano_sample(logits.data(),
+                             static_cast<uint16_t>(logits.size()),
+                             top_k,
+                             &rng_state);
+}
+
+class NanoModel {
+public:
+    NanoModel() = default;
+    ~NanoModel() = default;
+
+    NanoModel(const NanoModel &) = delete;
+    NanoModel &operator=(const NanoModel &) = delete;
+
+    NanoModel(NanoModel &&other) noexcept
+        : owned_blob_(std::move(other.owned_blob_)),
+          model_(std::move(other.model_)),
+          loaded_(other.loaded_) {
+        if (loaded_ && model_ && !owned_blob_.empty()) {
+            model_->blob = owned_blob_.data();
+        }
+        other.loaded_ = false;
+    }
+
+    NanoModel &operator=(NanoModel &&other) noexcept {
+        if (this != &other) {
+            owned_blob_   = std::move(other.owned_blob_);
+            model_        = std::move(other.model_);
+            loaded_       = other.loaded_;
+            if (loaded_ && model_ && !owned_blob_.empty()) {
+                model_->blob = owned_blob_.data();
+            }
+            other.loaded_ = false;
+        }
+        return *this;
+    }
+
+    static NanoModel from_bytes(std::vector<uint8_t> blob) {
+        if (blob.empty() || blob.size() > UINT32_MAX) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::NanoModel::from_bytes: invalid blob size");
+        }
+        NanoModel m;
+        m.owned_blob_ = std::move(blob);
+        m.model_      = std::make_unique<asmie_nano_model_t>();
+        const int st  = asmie_nano_model_init(m.model_.get(),
+                                              m.owned_blob_.data(),
+                                              static_cast<uint32_t>(m.owned_blob_.size()));
+        check_status(static_cast<asmie_status_t>(st), "asmie_nano_model_init");
+        m.loaded_ = true;
+        return m;
+    }
+
+    /* Non-owning XIP Flash / ROM view. Caller must keep `blob` alive. */
+    static NanoModel from_view(const uint8_t *blob, uint32_t blob_bytes) {
+        NanoModel m;
+        m.model_     = std::make_unique<asmie_nano_model_t>();
+        const int st = asmie_nano_model_init(m.model_.get(), blob, blob_bytes);
+        check_status(static_cast<asmie_status_t>(st), "asmie_nano_model_init");
+        m.loaded_ = true;
+        return m;
+    }
+
+    static NanoModel demo(const asmie_nano_hdr_t *cfg = nullptr,
+                          uint32_t seed = UINT32_C(0x41534D4E)) {
+        return from_bytes(nano_build_demo_blob(cfg, seed));
+    }
+
+    explicit operator bool() const noexcept { return loaded_ && static_cast<bool>(model_); }
+    const asmie_nano_model_t &raw() const {
+        ensure_loaded();
+        return *model_;
+    }
+    const asmie_nano_hdr_t &header() const {
+        ensure_loaded();
+        return model_->hdr;
+    }
+    uint32_t blob_bytes() const {
+        ensure_loaded();
+        return model_->blob_bytes;
+    }
+    uint32_t sram_required() const {
+        ensure_loaded();
+        return asmie_nano_sram_required(&model_->hdr);
+    }
+
+private:
+    void ensure_loaded() const {
+        if (!loaded_ || !model_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::NanoModel is not loaded");
+        }
+    }
+
+    std::vector<uint8_t>                owned_blob_;
+    std::unique_ptr<asmie_nano_model_t> model_;
+    bool                                loaded_ = false;
+};
+
+class NanoContext {
+public:
+    NanoContext() = default;
+    ~NanoContext() { clear(); }
+
+    NanoContext(const NanoContext &) = delete;
+    NanoContext &operator=(const NanoContext &) = delete;
+
+    NanoContext(NanoContext &&other) noexcept
+        : sram_(std::move(other.sram_)),
+          ctx_(other.ctx_),
+          valid_(other.valid_) {
+        other.valid_ = false;
+        other.ctx_   = asmie_nano_ctx_t{};
+    }
+
+    NanoContext &operator=(NanoContext &&other) noexcept {
+        if (this != &other) {
+            clear();
+            sram_        = std::move(other.sram_);
+            ctx_         = other.ctx_;
+            valid_       = other.valid_;
+            other.valid_ = false;
+            other.ctx_   = asmie_nano_ctx_t{};
+        }
+        return *this;
+    }
+
+    static NanoContext create(const NanoModel &model, uint32_t sram_bytes = 0U) {
+        if (!model) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::NanoContext::create: model not loaded");
+        }
+        const uint32_t cap = (sram_bytes == 0U) ? model.sram_required() : sram_bytes;
+        if (cap == 0U) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::NanoContext::create: invalid sram size");
+        }
+        NanoContext c;
+        c.sram_.resize(cap, 0U);
+        const int st = asmie_nano_ctx_init(&c.ctx_, &model.raw(), c.sram_.data(), cap);
+        check_status(static_cast<asmie_status_t>(st), "asmie_nano_ctx_init");
+        c.valid_ = true;
+        return c;
+    }
+
+    void clear() noexcept {
+        if (valid_) {
+            asmie_nano_ctx_zeroize(&ctx_);
+            valid_ = false;
+        }
+        sram_.clear();
+        ctx_ = asmie_nano_ctx_t{};
+    }
+
+    explicit operator bool() const noexcept { return valid_; }
+
+    void reset() {
+        ensure_valid();
+        asmie_nano_ctx_reset(&ctx_);
+    }
+
+    void zeroize() {
+        ensure_valid();
+        asmie_nano_ctx_zeroize(&ctx_);
+    }
+
+    std::vector<int32_t> forward(uint16_t token_id) {
+        ensure_valid();
+        const uint16_t vocab = ctx_.model ? ctx_.model->hdr.vocab : 0U;
+        if (vocab == 0U) {
+            throw Error(ASMIE_ERR_STATE, "asmie::NanoContext::forward: invalid vocab");
+        }
+        std::vector<int32_t> logits(vocab);
+        const int st = asmie_nano_forward(&ctx_, token_id, logits.data());
+        check_status(static_cast<asmie_status_t>(st), "asmie_nano_forward");
+        return logits;
+    }
+
+    uint16_t cur_pos() const { ensure_valid(); return ctx_.cur_pos; }
+    uint32_t tokens_done() const { ensure_valid(); return ctx_.tokens_done; }
+    uint32_t gemv_calls() const { ensure_valid(); return ctx_.gemv_calls; }
+    uint32_t sram_bytes() const { ensure_valid(); return ctx_.sram_bytes; }
+    const asmie_nano_ctx_t &raw() const { ensure_valid(); return ctx_; }
+
+private:
+    void ensure_valid() const {
+        if (!valid_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::NanoContext is not initialized");
+        }
+    }
+
+    std::vector<uint8_t> sram_;
+    asmie_nano_ctx_t     ctx_{};
+    bool                 valid_ = false;
 };
 
 } /* namespace asmie */

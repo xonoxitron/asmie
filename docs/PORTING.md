@@ -94,9 +94,50 @@ make bench
 
 ## 2. Porting to a New Bare-Metal Microcontroller or RTOS
 
-ASMIE runs completely bare-metal with **zero OS, zero libc, and zero `malloc()`** (verified on ARM Cortex-M4F, Cortex-M4, and Cortex-M0+ inside `< 24 KB` Flash and `< 16 KB` SRAM).
+ASMIE supports **two bare-metal MCU profiles** with **zero OS, zero libc, and zero `malloc()`**:
 
-To bring ASMIE onto **ESP32 / ESP32-C3 (RV32IM) / ESP32-S3 (Xtensa)**, **STM32 (F4/H7/G0/U5)**, **RP2040 / RP2350**, **nRF52840 / nRF5340**, **Zephyr RTOS**, or **FreeRTOS**:
+1. **ASMIE-NANO (`include/asmie/asmie_nano.h`, `src/nano/asmie_nano.c`)**: Pure fixed-point zero-float `TQ2` / `Q4` engine fitting in **`< 3 KB` Flash `.text` (`2,896-2,956 B`) and `< 2 KB` static SRAM (`1,528 B`)**, zero `libgcc`, Harvard `PROGMEM` Flash safe (`ASMIE_NANO_FLASH_READ_U8`), verified live on QEMU Cortex-M0+, 8 KB SRAM Cortex-M3 (`lm3s811evb`), and Cortex-M4 (`mps2-an386`). Ready-to-flash board reference files live in [`mcu/targets/`](../mcu/README.md):
+   - `mcu/targets/arduino_atmega328p_2kb.ino` (8-bit AVR ATmega328P, 2 KB SRAM / 32 KB Flash `PROGMEM`)
+   - `mcu/targets/ch32v003_rv32ec_2kb.c` ($0.10 WCH CH32V003 RV32EC, 2 KB SRAM / 16 KB Flash)
+   - `mcu/targets/nrf9160_cellular_modem_zephyr.c` (Nordic nRF9160 LTE-M/NB-IoT Cortex-M33 Zephyr modem)
+   - `mcu/targets/esp32c3_riscv_idf.c` (ESP32-C3 / ESP32-S3 ESP-IDF)
+2. **Full-Float MCU (`include/asmie/asmie.h`)**: Full LLaMA/GQA `Q4_0` micro-LLM with `I8` StreamingLLM sink-ring KV cache verified inside **`< 24 KB` Flash (`19,304-24,388 B`) and `< 16 KB` SRAM (`14,576 B`)** on Cortex-M4F, Cortex-M4, and Cortex-M0+.
+
+### Fast Bring-Up for Sub-2 KB SRAM / 8-Bit / 16-Bit / 32-Bit MCUs (`ASMIE-NANO`)
+
+Compile only ONE single C file (`src/nano/asmie_nano.c`, optionally `-DASMIE_NANO_TQ2_ONLY=1` for minimum Flash, plus `src/kernels/arm_mcu/arm_cm0plus_nano.S` `268 B` or `arm_cm4_nano.S` `296 B` on ARM):
+
+```bash
+# Export any GGUF/SafeTensors/ONNX/.asmie model to an ASMN blob & Harvard PROGMEM header
+python3 tools/convert_to_asmie.py tiny.gguf --export-nano tiny.asmn \
+  --nano-fmt tq2 --emit-nano-header nano_model_flash.h
+```
+
+```c
+#include "asmie/asmie_nano.h"
+#include "nano_model_flash.h"
+
+static uint8_t g_nano_sram[2048]; /* Canonical demo needs only 1,408 B */
+
+void run_nano_mcu(void) {
+    asmie_nano_model_t model;
+    asmie_nano_ctx_t   ctx;
+    asmie_nano_model_init(&model, asmie_nano_model_blob, sizeof(asmie_nano_model_blob));
+    asmie_nano_ctx_init(&ctx, &model, g_nano_sram, sizeof(g_nano_sram));
+    uint16_t tok = 1U;
+    for (uint16_t step = 0U; step < 16U; ++step) {
+        asmie_nano_forward(&ctx, tok, NULL); /* logits live in ctx.scratch32 */
+        tok = asmie_nano_argmax(ctx.scratch32, model.hdr.vocab);
+    }
+    asmie_nano_ctx_zeroize(&ctx);
+}
+```
+
+To read from external SPI/QSPI Flash on Harvard/non-XIP boards, `#define ASMIE_NANO_FLASH_READ_U8(ptr) my_spi_read_u8(ptr)` before `#include "asmie/asmie_nano.h"`.
+
+### Full-Float Bare-Metal Microcontroller or RTOS Bring-Up
+
+To bring the full-float ASMIE engine onto **ESP32 / ESP32-C3 (RV32IM) / ESP32-S3 (Xtensa)**, **STM32 (F4/H7/G0/U5)**, **RP2040 / RP2350**, **nRF52840 / nRF5340**, **Zephyr RTOS**, or **FreeRTOS**:
 
 ### Step 1: Compile `libasmie.a` in Freestanding MCU Mode
 

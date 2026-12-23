@@ -689,9 +689,11 @@ asmie_status_t asmie_ctx_estimate_memory(const asmie_model_t *model,
     size_t stream_b  = ctx_calc_stream_bytes(model, &eff);
     size_t logits_b  = asmie_align_up((size_t)model->cfg.vocab_size * sizeof(float), align);
 #if ASMIE_ARCH_ARM_CORTEX_M
+    size_t emb_b     = 0U;
     size_t rope_b    = 0U;
     size_t batch_b   = 0U;
 #else
+    size_t emb_b     = asmie_align_up((size_t)model->cfg.hidden_size * sizeof(float), align);
     size_t rope_b    = (lay.rope_table_len > 0U)
                            ? (2U * asmie_align_up((size_t)lay.rope_table_len *
                                                   (size_t)(lay.rot_dim / 2U) * sizeof(float), align))
@@ -735,7 +737,7 @@ asmie_status_t asmie_ctx_estimate_memory(const asmie_model_t *model,
     budget_out->stream_buf_bytes      = stream_b;
     budget_out->sampler_bytes         = sampler_b;
     budget_out->total_ram_bytes       = lay_b + act_b + kv_bytes + logits_b +
-                                        rope_b + batch_b + stream_b + spec_b +
+                                        emb_b + rope_b + batch_b + stream_b + spec_b +
                                         sampler_b + draft_b + pad_slack;
     return ASMIE_OK;
 }
@@ -840,12 +842,20 @@ asmie_status_t asmie_ctx_init_static(asmie_ctx_t *ctx,
         return ASMIE_ERR_OOM;
     }
 
-    /* 3. Allocate persistent logits buffer */
+    /* 3. Allocate persistent logits buffer (and post-norm embedding buffer on non-CM) */
     ctx->logits = (float *)asmie_arena_calloc(
         &ctx->workspace, (size_t)model->cfg.vocab_size * sizeof(float), align);
     if (!ctx->logits) {
         return ASMIE_ERR_OOM;
     }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    ctx->last_embedding = (float *)asmie_arena_calloc(
+        &ctx->workspace, (size_t)model->cfg.hidden_size * sizeof(float), align);
+    if (!ctx->last_embedding) {
+        return ASMIE_ERR_OOM;
+    }
+    ctx->has_embedding = 0U;
+#endif
 
     /* 4. Initialize KV cache (+ SSM recurrent state if needed) */
     st = asmie_kv_init_static(&ctx->kv, &model->cfg, &ctx->params, &ctx->workspace);
@@ -1098,6 +1108,11 @@ void asmie_ctx_zeroize(asmie_ctx_t *ctx) {
     if (lay && lay->draft_ctx) {
         asmie_ctx_zeroize(lay->draft_ctx);
     }
+    if (ctx->last_embedding && ctx->model && ctx->model->cfg.hidden_size > 0U) {
+        asmie_secure_zero(ctx->last_embedding,
+                          (size_t)ctx->model->cfg.hidden_size * sizeof(float));
+    }
+    ctx->has_embedding = 0U;
     asmie_secure_zero(&ctx->op_profile, sizeof(ctx->op_profile));
 #endif
     if (ctx->workspace.base && ctx->workspace.capacity > ctx->workspace.offset) {
@@ -1129,6 +1144,69 @@ void asmie_ctx_reset_profile(asmie_ctx_t *ctx) {
 #endif
 }
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+asmie_status_t asmie_ctx_get_embedding(const asmie_ctx_t *ctx,
+                                       float *out,
+                                       uint32_t dim,
+                                       uint32_t *out_dim) {
+    if (!ctx || !ctx->model) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    uint32_t H = ctx->model->cfg.hidden_size;
+    if (out_dim) {
+        *out_dim = H;
+    }
+    if (!out) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    if (ctx->has_embedding == 0U || !ctx->last_embedding) {
+        return ASMIE_ERR_STATE;
+    }
+    if (dim < H) {
+        return ASMIE_ERR_BOUNDS;
+    }
+
+    /* Scale-invariant L2 normalization (zero overflow/underflow across full float range) */
+    const float *src = ctx->last_embedding;
+    float max_abs = 0.0f;
+    uint32_t i;
+    for (i = 0U; i < H; i++) {
+        float v = src[i];
+        if (asmie_fs_isfinitef(v)) {
+            float a = asmie_fs_fabsf(v);
+            if (a > max_abs) {
+                max_abs = a;
+            }
+        }
+    }
+    if (!(max_abs > 0.0f)) {
+        asmie_fs_memzero(out, (size_t)H * sizeof(float));
+        return ASMIE_OK;
+    }
+
+    float inv_max = 1.0f / max_abs;
+    float sum_sq  = 0.0f;
+    for (i = 0U; i < H; i++) {
+        float v = src[i];
+        if (asmie_fs_isfinitef(v)) {
+            float s = v * inv_max;
+            sum_sq += s * s;
+        }
+    }
+    if (!(sum_sq > 0.0f) || !asmie_fs_isfinitef(sum_sq)) {
+        asmie_fs_memzero(out, (size_t)H * sizeof(float));
+        return ASMIE_OK;
+    }
+
+    float inv_norm = inv_max / asmie_fs_sqrtf(sum_sq);
+    for (i = 0U; i < H; i++) {
+        float v = src[i];
+        out[i] = asmie_fs_isfinitef(v) ? (v * inv_norm) : 0.0f;
+    }
+    return ASMIE_OK;
+}
+#endif
+
 void asmie_ctx_deinit(asmie_ctx_t *ctx) {
     if (!ctx) {
         return;
@@ -1148,6 +1226,7 @@ void asmie_ctx_deinit(asmie_ctx_t *ctx) {
         ctx->owns_tp = 0U;
     }
 #if !ASMIE_ARCH_ARM_CORTEX_M
+    ctx->has_embedding = 0U;
     if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
         if (ctx->workspace.base && ctx->workspace.capacity > 0U) {
             asmie_secure_zero(ctx->workspace.base, ctx->workspace.capacity);
@@ -1178,6 +1257,7 @@ void asmie_ctx_reset_kv(asmie_ctx_t *ctx) {
     asmie_kv_reset(&ctx->kv);
     ctx->spec.history_len = 0U;
 #if !ASMIE_ARCH_ARM_CORTEX_M
+    ctx->has_embedding = 0U;
     {
         asmie_ctx_layout_t *lay = ctx_get_layout(ctx);
         if (lay && lay->draft_ctx) {
@@ -3107,9 +3187,23 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                                          (const float *)model->out_norm_w.data,
                                          (size_t)H, lay->norm_eps);
             as_head.has_q8_0 = 1;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (ctx->last_embedding) {
+                ctx->kops.rmsnorm_f32(ctx->last_embedding, x,
+                                      (const float *)model->out_norm_w.data,
+                                      (size_t)H, lay->norm_eps);
+                ctx->has_embedding = 1U;
+            }
+#endif
         } else {
             apply_norm_f32(ctx, lay, xb, x, &model->out_norm_w, &model->out_norm_b,
                            (size_t)H, cfg->norm_type, lay->norm_eps);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (ctx->last_embedding) {
+                asmie_fs_memcpy(ctx->last_embedding, xb, (size_t)H * sizeof(float));
+                ctx->has_embedding = 1U;
+            }
+#endif
         }
 #if !ASMIE_ARCH_ARM_CORTEX_M
         prof_end(prof, &ctx->op_profile.norm, ps);
@@ -3818,9 +3912,19 @@ asmie_status_t asmie_eval_batch(asmie_ctx_t *ctx,
                                              (const float *)model->out_norm_w.data,
                                              (size_t)H, lay->norm_eps);
                 as_h.has_q8_0 = 1;
+                if (ctx->last_embedding) {
+                    ctx->kops.rmsnorm_f32(ctx->last_embedding, x_last,
+                                          (const float *)model->out_norm_w.data,
+                                          (size_t)H, lay->norm_eps);
+                    ctx->has_embedding = 1U;
+                }
             } else {
                 apply_norm_f32(ctx, lay, xb, x_last, &model->out_norm_w, &model->out_norm_b,
                                (size_t)H, cfg->norm_type, lay->norm_eps);
+                if (ctx->last_embedding) {
+                    asmie_fs_memcpy(ctx->last_embedding, xb, (size_t)H * sizeof(float));
+                    ctx->has_embedding = 1U;
+                }
             }
             prof_end(prof, &ctx->op_profile.norm, ps);
 

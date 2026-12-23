@@ -115,3 +115,21 @@ ASMIE_0.2 {
         asmie_ctx_get_profile;
         asmie_ctx_reset_profile;
 } ASMIE_0.1;
+
+ASMIE_0.3 {
+    global:
+        /* asmie_model.h (v0.3.0) */
+        asmie_ctx_get_embedding;
+
+        /* asmie_nano.h (v0.3.0) */
+        asmie_nano_sram_required;
+        asmie_nano_model_init;
+        asmie_nano_ctx_init;
+        asmie_nano_ctx_reset;
+        asmie_nano_ctx_zeroize;
+        asmie_nano_forward;
+        asmie_nano_argmax;
+        asmie_nano_sample;
+        asmie_nano_build_demo_blob;
+        asmie_nano_backend_name;
+} ASMIE_0.2;

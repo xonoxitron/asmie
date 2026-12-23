@@ -17,6 +17,7 @@
 #include "asmie_kernels.h"
 #include "asmie_model.h"
 #include "asmie_formats.h"
+#include "asmie_nano.h"
 
 ASMIE_EXTERN_C_BEGIN
 

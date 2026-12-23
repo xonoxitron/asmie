@@ -1,0 +1,62 @@
+# ASMIE - Assembly Inference Engine v0.3.0
+# One-Command Hardened Docker Compose Stack (OpenAI + Ollama + Prometheus Sidecar)
+#
+# Quickstart:
+#   mkdir -p models
+#   python3 tools/gen_test_models.py --out-dir ./models
+#   ASMIE_MODEL=/models/tiny_llama_f32.asmie docker compose -f deploy/docker-compose.yml up --build
+
+services:
+  asmie-sidecar:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: runtime-sidecar
+    image: asmie-sidecar:0.3.0
+    container_name: asmie-sidecar
+    restart: unless-stopped
+    user: "65532:65532"
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
+    ports:
+      - "127.0.0.1:${ASMIE_PORT:-11434}:11434"
+    environment:
+      ASMIE_MODEL: "${ASMIE_MODEL:-/models/tiny_llama_f32.asmie}"
+      ASMIE_MODEL_NAME: "${ASMIE_MODEL_NAME:-asmie-local}"
+      ASMIE_HOST: "0.0.0.0"
+      ASMIE_PORT: "11434"
+      ASMIE_API_KEY: "${ASMIE_API_KEY:-}"
+      ASMIE_THREADS: "${ASMIE_THREADS:-0}"
+      ASMIE_KV_DTYPE: "${ASMIE_KV_DTYPE:-f16}"
+      ASMIE_MAX_TOKENS_CAP: "${ASMIE_MAX_TOKENS_CAP:-512}"
+    volumes:
+      - "${ASMIE_MODELS_DIR:-../models}:/models:ro"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:11434/readyz', timeout=2).read()",
+        ]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    deploy:
+      resources:
+        limits:
+          cpus: "${ASMIE_CPU_LIMIT:-4.0}"
+          memory: "${ASMIE_MEM_LIMIT:-512M}"
+        reservations:
+          memory: "64M"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

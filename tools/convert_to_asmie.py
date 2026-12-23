@@ -895,6 +895,319 @@ def emit_c_header(blob, out_path, symbol="asmie_micro_llm_blob", align=16):
         f.write("\n".join(lines))
 
 # ============================================================================
+# ASMIE-NANO ("ASMN") Binary Exporter & Harvard PROGMEM C Header Emitter
+# Exact layout match for include/asmie/asmie_nano.h (v0.3.0 frozen ABI)
+# ============================================================================
+
+NANO_MAGIC          = 0x4E4D5341  # "ASMN" little-endian
+NANO_VERSION        = 1
+NANO_FMT_TQ2        = 1           # 2-bit ternary, 4 trits/byte: 00=0, 01=+1, 10=-1, 11=0
+NANO_FMT_Q4         = 2           # 4-bit signed symmetric, 2 nibbles/byte: lo=[3:0], hi=[7:4]
+NANO_FLAG_HAS_CRC32 = 1 << 0
+NANO_FLAG_TIE_EMB   = 1 << 1
+NANO_FLAG_XIP_FLASH = 1 << 2
+
+def _quantize_nano_q7_i8(vals):
+    """Quantize FP32 embedding tensor to signed Q7 int8_t in [-127, 127]."""
+    amax = 0.0
+    for v in vals:
+        av = abs(v)
+        if av > amax:
+            amax = av
+    out = bytearray(len(vals))
+    if amax == 0.0:
+        return bytes(out)
+    inv = 127.0 / amax
+    for i, v in enumerate(vals):
+        q = int(math.floor(v * inv + 0.5)) if v >= 0.0 else -int(math.floor(-v * inv + 0.5))
+        if q > 127:
+            q = 127
+        elif q < -127:
+            q = -127
+        out[i] = q & 0xFF
+    return bytes(out)
+
+def _quantize_nano_q17_norm(vals, dim):
+    """Quantize FP32 norm weights to uint8_t Q1.7 (128 = 1.0)."""
+    if vals is None:
+        return bytes([128] * dim)
+    if len(vals) < dim:
+        vals = list(vals) + [1.0] * (dim - len(vals))
+    out = bytearray(dim)
+    for i in range(dim):
+        q = int(math.floor(vals[i] * 128.0 + 0.5))
+        if q < 0:
+            q = 0
+        elif q > 255:
+            q = 255
+        out[i] = q
+    return bytes(out)
+
+def _quantize_nano_tq2_matrix(vals, rows, cols):
+    """Pack [rows, cols] FP32 weights into ASMIE_NANO_FMT_TQ2 (4 trits/byte)."""
+    row_bytes = (cols + 3) >> 2
+    out = bytearray(rows * row_bytes)
+    for r in range(rows):
+        base = r * cols
+        mean_abs = 0.0
+        for c in range(cols):
+            mean_abs += abs(vals[base + c])
+        mean_abs /= float(cols)
+        if mean_abs == 0.0:
+            continue
+        inv = 1.0 / mean_abs
+        rb = r * row_bytes
+        for c in range(0, cols, 4):
+            b = 0
+            for j in range(4):
+                idx = c + j
+                if idx >= cols:
+                    break
+                v = vals[base + idx] * inv
+                q = int(math.floor(v + 0.5)) if v >= 0.0 else -int(math.floor(-v + 0.5))
+                if q > 0:
+                    code = 1  # 01 = +1
+                elif q < 0:
+                    code = 2  # 10 = -1
+                else:
+                    code = 0  # 00 = 0
+                b |= (code << (2 * j))
+            out[rb + (c >> 2)] = b
+    return bytes(out)
+
+def _quantize_nano_q4_matrix(vals, rows, cols):
+    """Pack [rows, cols] FP32 weights into ASMIE_NANO_FMT_Q4 (2 signed nibbles/byte)."""
+    row_bytes = (cols + 1) >> 1
+    out = bytearray(rows * row_bytes)
+    for r in range(rows):
+        base = r * cols
+        amax = 0.0
+        for c in range(cols):
+            av = abs(vals[base + c])
+            if av > amax:
+                amax = av
+        if amax == 0.0:
+            continue
+        inv = 7.0 / amax
+        rb = r * row_bytes
+        for c in range(0, cols, 2):
+            v0 = vals[base + c] * inv
+            q0 = int(math.floor(v0 + 0.5)) if v0 >= 0.0 else -int(math.floor(-v0 + 0.5))
+            q0 = max(-7, min(7, q0))
+            if c + 1 < cols:
+                v1 = vals[base + c + 1] * inv
+                q1 = int(math.floor(v1 + 0.5)) if v1 >= 0.0 else -int(math.floor(-v1 + 0.5))
+                q1 = max(-7, min(7, q1))
+            else:
+                q1 = 0
+            out[rb + (c >> 1)] = (q0 & 0x0F) | ((q1 & 0x0F) << 4)
+    return bytes(out)
+
+def _pack_nano_matrix(vals, rows, cols, wfmt_id):
+    expected = rows * cols
+    if vals is None:
+        vals = [0.0] * expected
+    elif len(vals) < expected:
+        raise ValueError(f"Tensor payload too short for [{rows}, {cols}] (got {len(vals)} values)")
+    if wfmt_id == NANO_FMT_TQ2:
+        return _quantize_nano_tq2_matrix(vals, rows, cols)
+    if wfmt_id == NANO_FMT_Q4:
+        return _quantize_nano_q4_matrix(vals, rows, cols)
+    raise ValueError(f"Unsupported ASMIE-NANO weight_fmt: {wfmt_id}")
+
+def build_asmn_nano_bytes(hp, tensors, weight_fmt="tq2", ctx_len=None, force_tie_emb=False):
+    """Build a valid ASMIE-NANO ('ASMN') binary blob matching include/asmie/asmie_nano.h."""
+    wfmt_map = {"tq2": NANO_FMT_TQ2, "q4": NANO_FMT_Q4}
+    if weight_fmt not in wfmt_map:
+        raise ValueError(f"Unsupported --nano-fmt {weight_fmt!r} (expected 'tq2' or 'q4')")
+    wfmt_id = wfmt_map[weight_fmt]
+
+    dim = int(hp.get("hidden_size", 0))
+    hidden = int(hp.get("intermediate_size", 0))
+    vocab = int(hp.get("vocab_size", 0))
+    n_layers = int(hp.get("n_layers", 0))
+    n_heads = int(hp.get("n_heads", 0))
+    n_kv_heads = int(hp.get("n_kv_heads", 0))
+    eff_ctx = int(ctx_len if ctx_len is not None else min(int(hp.get("max_seq_len", 64) or 64), 65535))
+
+    if dim < 4 or (dim % 4) != 0 or dim > 65535:
+        raise ValueError(f"ASMIE-NANO requires dim multiple of 4 in [4, 65535], got {dim}")
+    if hidden < 4 or (hidden % 4) != 0 or hidden > 65535:
+        raise ValueError(f"ASMIE-NANO requires hidden multiple of 4 in [4, 65535], got {hidden}")
+    if vocab < 2 or vocab > 65535:
+        raise ValueError(f"ASMIE-NANO requires vocab in [2, 65535], got {vocab}")
+    if n_layers < 1 or n_layers > 255:
+        raise ValueError(f"ASMIE-NANO requires n_layers in [1, 255], got {n_layers}")
+    if n_heads < 1 or n_heads > 255 or (dim % n_heads) != 0:
+        raise ValueError(f"ASMIE-NANO requires n_heads in [1, 255] dividing dim ({dim}), got {n_heads}")
+    if n_kv_heads < 1 or n_kv_heads > n_heads or (n_heads % n_kv_heads) != 0:
+        raise ValueError(f"ASMIE-NANO requires n_kv_heads in [1, n_heads] dividing n_heads ({n_heads}), got {n_kv_heads}")
+    if eff_ctx < 1 or eff_ctx > 65535:
+        raise ValueError(f"ASMIE-NANO requires ctx_len in [1, 65535], got {eff_ctx}")
+
+    kv_dim = (dim // n_heads) * n_kv_heads
+
+    tmap = {}
+    for t in tensors:
+        tmap[(t["role"], t["layer_idx"])] = t
+
+    def get_f32(role, layer_idx=LAYER_NONE, required=True):
+        t = tmap.get((role, layer_idx))
+        if t is None:
+            if required:
+                raise ValueError(f"Missing required tensor role={role} layer={layer_idx} for ASMN export")
+            return None
+        return dequantize_to_f32(t["data"], t["dtype"], t["ne"])
+
+    tok_emb_vals = get_f32(ROLE_TOK_EMB, LAYER_NONE, required=True)
+    if len(tok_emb_vals) < vocab * dim:
+        raise ValueError(f"tok_emb too short for [{vocab}, {dim}]")
+
+    lm_head_t = tmap.get((ROLE_LM_HEAD, LAYER_NONE))
+    tied = bool(force_tie_emb or (lm_head_t is None) or ((int(hp.get("flags", 0)) & MODEL_FLAG_TIE_EMBEDDINGS) != 0))
+
+    payload = bytearray()
+    # [off_tok_emb] int8_t tok_emb[vocab * dim]
+    payload.extend(_quantize_nano_q7_i8(tok_emb_vals[: vocab * dim]))
+
+    # [off_layers] n_layers consecutive layer blocks
+    for l in range(n_layers):
+        attn_norm = get_f32(ROLE_ATTN_NORM_W, l, required=False)
+        ffn_norm = get_f32(ROLE_FFN_NORM_W, l, required=False)
+
+        wq = get_f32(ROLE_ATTN_WQ, l, required=False)
+        wk = get_f32(ROLE_ATTN_WK, l, required=False)
+        wv = get_f32(ROLE_ATTN_WV, l, required=False)
+        if wq is None or wk is None or wv is None:
+            wqkv = get_f32(ROLE_ATTN_WQKV, l, required=True)
+            q_n = dim * dim
+            k_n = kv_dim * dim
+            v_n = kv_dim * dim
+            if len(wqkv) < q_n + k_n + v_n:
+                raise ValueError(f"Layer {l} fused wqkv too short")
+            wq = wqkv[0 : q_n]
+            wk = wqkv[q_n : q_n + k_n]
+            wv = wqkv[q_n + k_n : q_n + k_n + v_n]
+
+        wo = get_f32(ROLE_ATTN_WO, l, required=True)
+        w_gate = get_f32(ROLE_FFN_W_GATE, l, required=False)
+        w_up = get_f32(ROLE_FFN_W_UP, l, required=True)
+        w_down = get_f32(ROLE_FFN_W_DOWN, l, required=True)
+        if w_gate is None:
+            w_gate = w_up
+
+        payload.extend(_quantize_nano_q17_norm(attn_norm, dim))
+        payload.extend(_pack_nano_matrix(wq, dim, dim, wfmt_id))
+        payload.extend(_pack_nano_matrix(wk, kv_dim, dim, wfmt_id))
+        payload.extend(_pack_nano_matrix(wv, kv_dim, dim, wfmt_id))
+        payload.extend(_pack_nano_matrix(wo, dim, dim, wfmt_id))
+        payload.extend(_quantize_nano_q17_norm(ffn_norm, dim))
+        payload.extend(_pack_nano_matrix(w_gate, hidden, dim, wfmt_id))
+        payload.extend(_pack_nano_matrix(w_up, hidden, dim, wfmt_id))
+        payload.extend(_pack_nano_matrix(w_down, dim, hidden, wfmt_id))
+
+    # [off_final_norm] uint8_t final_norm[dim]
+    final_norm = get_f32(ROLE_OUT_NORM_W, LAYER_NONE, required=False)
+    payload.extend(_quantize_nano_q17_norm(final_norm, dim))
+
+    # [off_lm_head] packed lm_head[vocab, dim] if untied
+    if not tied:
+        lm_head_vals = get_f32(ROLE_LM_HEAD, LAYER_NONE, required=True)
+        payload.extend(_pack_nano_matrix(lm_head_vals, vocab, dim, wfmt_id))
+
+    data_bytes = len(payload)
+    crc32 = zlib.crc32(payload) & 0xFFFFFFFF
+    flags = NANO_FLAG_HAS_CRC32 | NANO_FLAG_XIP_FLASH | (NANO_FLAG_TIE_EMB if tied else 0)
+
+    hdr = struct.pack(
+        "<IHHHHHHBBBBBBHII",
+        NANO_MAGIC,
+        NANO_VERSION,
+        flags,
+        dim,
+        hidden,
+        vocab,
+        eff_ctx,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        wfmt_id,
+        0,
+        0,
+        0,
+        data_bytes,
+        crc32,
+    )
+    assert len(hdr) == 32
+    return hdr + bytes(payload), {
+        "dim": dim,
+        "hidden": hidden,
+        "vocab": vocab,
+        "ctx_len": eff_ctx,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "n_kv_heads": n_kv_heads,
+        "weight_fmt": weight_fmt,
+        "tied": tied,
+        "data_bytes": data_bytes,
+        "crc32": crc32,
+    }
+
+def emit_nano_c_header(blob, out_path, symbol="asmie_nano_model_blob", meta=None):
+    """Emit a Harvard-Flash / PROGMEM-ready C99 header for an ASMN blob."""
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", symbol):
+        raise ValueError(f"Invalid C identifier for --c-symbol: {symbol!r}")
+    guard = re.sub(r"[^A-Za-z0-9_]", "_", os.path.basename(out_path).upper())
+    if not guard or guard[0].isdigit():
+        guard = "ASMIE_NANO_" + guard
+    meta_comment = ""
+    if meta:
+        meta_comment = (
+            f" * Geometry: dim={meta['dim']} hidden={meta['hidden']} vocab={meta['vocab']} "
+            f"layers={meta['n_layers']} heads={meta['n_heads']}/{meta['n_kv_heads']} "
+            f"ctx={meta['ctx_len']} fmt={meta['weight_fmt']} tied={int(meta['tied'])} "
+            f"crc32=0x{meta['crc32']:08X}\n"
+        )
+    lines = [
+        "/*",
+        " * Auto-generated by ASMIE tools/convert_to_asmie.py (--export-nano / --emit-nano-header)",
+        " * ASMIE-NANO ('ASMN') Zero-Float XIP Flash / Harvard PROGMEM Model Blob",
+        meta_comment.rstrip("\n") if meta_comment else " * Format: ASMN v1",
+        " */",
+        f"#ifndef {guard}",
+        f"#define {guard}",
+        "",
+        "#include <stddef.h>",
+        "#include <stdint.h>",
+        "",
+        "#ifndef ASMIE_NANO_PROGMEM",
+        "#  if defined(__AVR__)",
+        "#    include <avr/pgmspace.h>",
+        "#    define ASMIE_NANO_PROGMEM PROGMEM",
+        "#  else",
+        "#    define ASMIE_NANO_PROGMEM",
+        "#  endif",
+        "#endif",
+        "",
+        f"#define {symbol.upper()}_SIZE ((uint32_t){len(blob)}U)",
+        "",
+        f"static const uint8_t {symbol}[{len(blob)}] ASMIE_NANO_PROGMEM = {{",
+    ]
+    for i in range(0, len(blob), 16):
+        chunk = blob[i : i + 16]
+        hex_str = ", ".join(f"0x{b:02X}U" for b in chunk)
+        comma = "," if (i + 16 < len(blob)) else ""
+        lines.append(f"    {hex_str}{comma}")
+    lines.extend([
+        "};",
+        "",
+        f"#endif /* {guard} */",
+        "",
+    ])
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+# ============================================================================
 # Input Format Readers (GGUF, SafeTensors, ONNX, llama2.c, .asmie)
 # ============================================================================
 
@@ -1779,7 +2092,7 @@ def infer_missing_hparams(hp, tensors, vocab=None):
 def main():
     ap = argparse.ArgumentParser(description="ASMIE Zero-Dependency Universal Model Converter -> .asmie v1")
     ap.add_argument("input", help="Input model file (.gguf, .safetensors, .onnx, .bin, .asmie)")
-    ap.add_argument("-o", "--output", required=True, help="Output .asmie file path")
+    ap.add_argument("-o", "--output", default=None, help="Output .asmie (or .asmn with --export-nano) file path")
     ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "q8_0", "q4_0", "tq1_58"],
                     help="Target linear weight dtype (default: f32)")
     ap.add_argument("--emb-dtype", default=None, choices=["f32", "f16", "q8_0", "q4_0"],
@@ -1794,12 +2107,26 @@ def main():
     ap.add_argument("--emit-c-header", default=None,
                     help="Also emit an XIP Flash C header (const uint8_t ...[]) to this path")
     ap.add_argument("--c-symbol", default="asmie_micro_llm_blob",
-                    help="C array symbol name for --emit-c-header")
+                    help="C array symbol name for --emit-c-header / --emit-nano-header")
     ap.add_argument("--sha256", action="store_true",
                     help="Emit ASMIE_FILE_FLAG_HAS_SHA256 + trailing 32B SHA-256 digest and print hex digest")
+    ap.add_argument("--export-nano", action="store_true",
+                    help="Export pure-integer zero-float ASMIE-NANO ('ASMN') binary blob instead of .asmie v1")
+    ap.add_argument("--nano-fmt", default="tq2", choices=["tq2", "q4"],
+                    help="ASMIE-NANO weight format: tq2 (2-bit ternary) or q4 (4-bit signed) (default: tq2)")
+    ap.add_argument("--nano-ctx-len", type=int, default=None,
+                    help="Override ctx_len in exported ASMN header (default: model max_seq_len)")
+    ap.add_argument("--nano-tie-emb", action="store_true",
+                    help="Force tied lm_head/tok_emb in exported ASMN blob to save Flash")
+    ap.add_argument("--emit-nano-header", default=None,
+                    help="Emit a Harvard PROGMEM C99 header for the exported ASMN blob")
     args = ap.parse_args()
 
     try:
+        if not args.output and not args.emit_nano_header:
+            raise ValueError("-o/--output is required unless emitting only --emit-nano-header")
+        if args.export_nano and not args.output:
+            raise ValueError("-o/--output is required when using --export-nano")
         if args.align < 4 or (args.align & (args.align - 1)) != 0 or args.align > 65536:
             raise ValueError(f"--align must be a power of 2 in [4, 65536], got {args.align}")
         if not os.path.isfile(args.input):
@@ -1823,6 +2150,36 @@ def main():
             raise ValueError(f"No recognized model tensors found in {args.input}")
 
         infer_missing_hparams(hp, tensors, vocab)
+
+        if args.export_nano or args.emit_nano_header:
+            nano_blob, nano_meta = build_asmn_nano_bytes(
+                hp,
+                tensors,
+                weight_fmt=args.nano_fmt,
+                ctx_len=args.nano_ctx_len,
+                force_tie_emb=args.nano_tie_emb,
+            )
+            if args.export_nano:
+                os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
+                with open(args.output, "wb") as f:
+                    f.write(nano_blob)
+            if args.emit_nano_header:
+                os.makedirs(os.path.dirname(os.path.abspath(args.emit_nano_header)), exist_ok=True)
+                sym = args.c_symbol if args.c_symbol != "asmie_micro_llm_blob" else "asmie_nano_model_blob"
+                emit_nano_c_header(nano_blob, args.emit_nano_header, symbol=sym, meta=nano_meta)
+            if args.export_nano or (args.emit_nano_header and not args.output):
+                nano_hex = hashlib.sha256(nano_blob).hexdigest()
+                dst_label = args.output if args.export_nano else args.emit_nano_header
+                print(
+                    f"[asmie-convert] {args.input} ({fmt}) -> {dst_label} "
+                    f"(ASMN v1, {len(nano_blob)} bytes, fmt={args.nano_fmt}, "
+                    f"dim={nano_meta['dim']}, hidden={nano_meta['hidden']}, "
+                    f"vocab={nano_meta['vocab']}, layers={nano_meta['n_layers']}, "
+                    f"tied={int(nano_meta['tied'])}, crc32=0x{nano_meta['crc32']:08X}, "
+                    f"sha256={nano_hex})"
+                )
+                return
+
         conv_tensors = convert_tensors(tensors, args.dtype, args.emb_dtype, tile_tq1_58=not args.no_tile)
         dt_ids = {
             "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,

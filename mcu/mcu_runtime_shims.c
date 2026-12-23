@@ -16,11 +16,26 @@
 #if defined(ASMIE_MCU_HOST_SIM) && (ASMIE_MCU_HOST_SIM == 1)
 
 #include <stdio.h>
+#include <time.h>
 
 static uint64_t g_sim_cycle_base = 0U;
 
+static uint64_t host_cycle_now(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    uint32_t lo = 0U, hi = 0U;
+    __asm__ volatile ("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32U) | (uint64_t)lo;
+#elif defined(__aarch64__)
+    uint64_t cnt = 0U;
+    __asm__ volatile ("mrs %0, cntvct_el0" : "=r"(cnt));
+    return cnt;
+#else
+    return (uint64_t)clock();
+#endif
+}
+
 void mcu_hal_init(void) {
-    g_sim_cycle_base = asmie_cycle_count();
+    g_sim_cycle_base = host_cycle_now();
 }
 
 void mcu_putc(char c) {
@@ -28,11 +43,11 @@ void mcu_putc(char c) {
 }
 
 void mcu_cycles_reset(void) {
-    g_sim_cycle_base = asmie_cycle_count();
+    g_sim_cycle_base = host_cycle_now();
 }
 
 uint32_t mcu_cycles_read(void) {
-    uint64_t now = asmie_cycle_count();
+    uint64_t now = host_cycle_now();
     return (uint32_t)(now - g_sim_cycle_base);
 }
 
@@ -212,17 +227,17 @@ void mcu_hal_init(void) {
 #endif
 
 #if defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__)
-    /* Enable Cortex-M4 DWT cycle counter (CYCCNT) */
+    /* Enable Cortex-M3/M4 DWT cycle counter (CYCCNT) AND SysTick fallback
+     * (real silicon clocks DWT->CYCCNT; QEMU mps2/lm3s clocks SysTick!). */
     MCU_REG32(MCU_COREDEBUG_DEMCR) |= MCU_DEMCR_TRCENA;
     MCU_REG32(MCU_DWT_CYCCNT) = 0U;
     MCU_REG32(MCU_DWT_CTRL) |= MCU_DWT_CYCCNTENA;
-#else
-    /* Cortex-M0+ lacks DWT; use 24-bit core-clock SysTick down-counter */
+#endif
+    /* Enable 24-bit core-clock SysTick down-counter on all Cortex-M cores */
     MCU_REG32(MCU_SYST_CSR) = 0U;
     MCU_REG32(MCU_SYST_RVR) = MCU_SYST_RELOAD_MAX;
     MCU_REG32(MCU_SYST_CVR) = 0U;
     MCU_REG32(MCU_SYST_CSR) = UINT32_C(0x05); /* ENABLE | CLKSOURCE=CPU */
-#endif
 }
 
 void mcu_putc(char c) {
@@ -255,17 +270,18 @@ void mcu_putc(char c) {
 void mcu_cycles_reset(void) {
 #if defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__)
     MCU_REG32(MCU_DWT_CYCCNT) = 0U;
-#else
-    MCU_REG32(MCU_SYST_CVR) = 0U;
 #endif
+    MCU_REG32(MCU_SYST_CVR) = 0U;
 }
 
 uint32_t mcu_cycles_read(void) {
 #if defined(__ARM_ARCH_7M__) || defined(__ARM_ARCH_7EM__)
-    return MCU_REG32(MCU_DWT_CYCCNT);
-#else
-    return (MCU_SYST_RELOAD_MAX - (MCU_REG32(MCU_SYST_CVR) & MCU_SYST_RELOAD_MAX));
+    uint32_t dwt = MCU_REG32(MCU_DWT_CYCCNT);
+    if (dwt != 0U) {
+        return dwt;
+    }
 #endif
+    return (MCU_SYST_RELOAD_MAX - (MCU_REG32(MCU_SYST_CVR) & MCU_SYST_RELOAD_MAX));
 }
 
 #if defined(ASMIE_MCU_OUT_SEMIHOST) && (ASMIE_MCU_OUT_SEMIHOST == 1)
@@ -307,6 +323,29 @@ void mcu_write(const char *s, size_t len) {
 }
 
 void mcu_put_u32(uint32_t value) {
+#if defined(__ARM_ARCH_6M__)
+    /* Compact 44B Thumb-1 decimal printer (0 libgcc __aeabi_uidiv!) */
+    static const uint32_t p10[10] = {
+        UINT32_C(1000000000), UINT32_C(100000000), UINT32_C(10000000),
+        UINT32_C(1000000),    UINT32_C(100000),    UINT32_C(10000),
+        UINT32_C(1000),       UINT32_C(100),       UINT32_C(10),
+        UINT32_C(1)
+    };
+    uint32_t i;
+    uint8_t  started = 0U;
+    for (i = 0U; i < 10U; i++) {
+        uint32_t d = p10[i];
+        uint8_t  ch = 0U;
+        while (value >= d) {
+            value -= d;
+            ch++;
+        }
+        if (ch != 0U || started != 0U || i == 9U) {
+            mcu_putc((char)('0' + (char)ch));
+            started = 1U;
+        }
+    }
+#else
     char     buf[12];
     uint32_t pos = 0U;
     if (value == 0U) {
@@ -323,6 +362,7 @@ void mcu_put_u32(uint32_t value) {
         pos--;
         mcu_putc(buf[pos]);
     }
+#endif
 }
 
 void mcu_put_i32(int32_t value) {
@@ -337,10 +377,11 @@ void mcu_put_i32(int32_t value) {
 }
 
 void mcu_put_hex32(uint32_t value) {
-    static const char hex[] = "0123456789ABCDEF";
-    int shift;
+    uint32_t i;
     mcu_puts("0x");
-    for (shift = 28; shift >= 0; shift -= 4) {
-        mcu_putc(hex[(value >> (unsigned)shift) & 0xFU]);
+    for (i = 0U; i < 8U; i++) {
+        uint32_t d = value >> 28U;
+        mcu_putc((char)(d + ((d < 10U) ? (uint32_t)'0' : (uint32_t)('A' - 10))));
+        value <<= 4U;
     }
 }

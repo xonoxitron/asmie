@@ -1,24 +1,25 @@
 # AGENTS.md: ASMIE Engineering & Verification Contract
 
-This file defines the architectural invariants, directory map, strict constraints, and verification commands for autonomous coding agents and contributors working on **ASMIE (Assembly Inference Engine)** (`v0.2.0`).
+This file defines the architectural invariants, directory map, strict constraints, and verification commands for autonomous coding agents and contributors working on **ASMIE (Assembly Inference Engine)** (`v0.3.0`).
 
 ---
 
 ## 1. Non-Negotiable Engineering Invariants
 
 1. **Zero External Dependencies**:
-   - Core C99/Assembly (`include/asmie/`, `src/`, `mcu/`), CLI (`src/cli/`), all 14 examples (`examples/`), Python bindings/tools (`bindings/python/`, `tools/`), and Node.js WASM verifiers MUST use **only** ISO C99 / C++17 / Python 3 stdlib / standard Node.js V8 APIs. Never add external libraries, submodules, or `pip`/`npm` dependencies.
+   - Core C99/Assembly (`include/asmie/`, `src/`, `mcu/`), CLI (`src/cli/`), all 22 examples (`examples/`), all 5 polyglot bindings (`bindings/{python,cpp,node,go,rust}/`), tools (`tools/`), and Node.js/Bun WASM verifiers MUST use **only** ISO C99 / C++17 / Python 3 stdlib / standard Node.js V8 / Go stdlib / Rust `core`/`std` APIs. Never add external libraries, submodules, or `pip`/`npm`/`go.sum`/`crates.io` dependencies.
 2. **Strictly Acyclic Freestanding C99 Headers (`include/asmie/*.h`)**:
-   - Public headers may ONLY `#include` ISO C99 freestanding headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`).
+   - Public headers (8 total, incl. standalone zero-float `asmie_nano.h`) may ONLY `#include` ISO C99 freestanding headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`).
    - Must compile cleanly with `-std=c99 -Wall -Wextra -Werror -pedantic` across all 9 `make check-headers` targets (`c99`, `c11`, `c++17`, `freestanding`, `aarch64`, `armv7`, `cortex-m4`, `cortex-m4f`, `cortex-m0plus`).
    - Guard all OS-hosted APIs behind `#if !ASMIE_FREESTANDING` (and Linux-only sandbox APIs behind `#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING`).
 3. **Zero-`malloc` Inference Hot Path & Frozen ABI**:
    - Never call `malloc()`/`free()` during token generation or forward-pass execution.
-   - Never reorder or grow assembly-read structs (`asmie_gemm_params_t`, `asmie_rope_params_t`, `asmie_attn_params_t`, `asmie_ssm_params_t`, `asmie_barrier_t`, `asmie_kops_t`, `.asmie` v1 binary headers).
-   - Preserve chained ELF symbol versioning in `pkg/libasmie.map` (`ASMIE_0.1` frozen; append new symbols in `ASMIE_0.2` or newer).
-   - Keep `bindings/python/asmie.py` `ctypes.Structure` layouts 100% byte-for-byte identical (`sizeof`/`offsetof`) to `include/asmie/*.h`.
-4. **Razor-Thin Bare-Metal Cortex-M0+ Flash & SRAM Budget**:
-   - `build/mcu/asmie_cm0plus.elf` MUST stay strictly `< 24,576 B` (24 KB) `.text` (currently `24,404 B`, `cm4 20,996 B`, `cm4f 19,264 B`) and `< 16,384 B` (16 KB) static SRAM (currently `14,576 B`) (`make -C mcu clean all size verify-isa verify-qemu`).
+   - Never reorder or grow assembly-read structs (`asmie_gemm_params_t`, `asmie_rope_params_t`, `asmie_attn_params_t`, `asmie_ssm_params_t`, `asmie_barrier_t`, `asmie_kops_t`, `.asmie` v1 & `ASMN` Nano binary headers).
+   - Preserve chained ELF symbol versioning in `pkg/libasmie.map` (`ASMIE_0.1`, `ASMIE_0.2`, `ASMIE_0.3` frozen; append future symbols in `ASMIE_0.4+`; currently 87 `ASMIE_API` symbols, 0 leaks).
+   - Keep `bindings/python/asmie.py` `ctypes.Structure` and `bindings/rust/src/ffi.rs` layouts 100% byte-for-byte identical (`sizeof`/`offsetof`) to `include/asmie/*.h`.
+4. **Razor-Thin Bare-Metal MCU Flash & SRAM Budgets**:
+   - **Full-Float MCUs** (`make -C mcu clean all size verify-isa verify-qemu run-sim`): `asmie_cm0plus.elf` MUST stay strictly `< 24,576 B` (24 KB) `.text` (currently `24,388 B`, `cm4 21,032 B`, `cm4f 19,304 B`) and `< 16,384 B` (16 KB) static SRAM (currently `14,576 B`).
+   - **ASMIE-NANO Zero-Float MCUs** (`make mcu-nano && make -C mcu verify-nano-isa verify-nano-qemu run-nano-sim`): `asmie_nano_cm0plus.elf` (`2,956 B`), `asmie_nano_cm3_8k.elf` (`2,896 B`), and `asmie_nano_cm4.elf` (`2,952 B`) MUST stay strictly `< 3,072 B` (3 KB) `.text`, `< 2,048 B` (2 KB) static SRAM (currently `1,528 B`), with 0 `float`/`libgcc`/`libc`/`malloc` symbols.
    - Place non-MCU host features in separate `.c` translation units (stripped by `--gc-sections`) or guard them with `#if !ASMIE_ARCH_ARM_CORTEX_M`.
 5. **Cross-ABI Assembly & Hardware CFI**:
    - Every microkernel in `asmie_kops_t` takes `<= 6` arguments and uses `src/kernels/common/asm_macros.inc` (`ASMIE_FUNC_HIDDEN` for internal kernels, `ASMIE_FILE_FOOTER` at EOF).
@@ -27,7 +28,7 @@ This file defines the architectural invariants, directory map, strict constraint
    - Always call `asmie_kernels_init_checked()` or `asmie_cpu_check_isa()` before dispatching overridden ISA tiers; fail closed with `ASMIE_ERR_UNSUPPORTED`, never `SIGILL`.
 6. **Zero Data Races & Zero Memory Errors**:
    - Never introduce mutable static globals in kernel dispatchers or forward passes (multiple concurrent `asmie_ctx_t` instances share one immutable `const asmie_model_t`).
-   - Every change must pass ASan+UBSan+LSan, ThreadSanitizer (TSan), Valgrind Memcheck (`0` errors, `0` leaks), GCC `-fanalyzer`, `cppcheck`, and `shellcheck`.
+   - Every change must pass ASan+UBSan+LSan, ThreadSanitizer (TSan), Valgrind Memcheck (`0` errors, `0` leaks), GCC `-fanalyzer`, `cppcheck --max-configs=1`, and `shellcheck`.
 
 ---
 
@@ -35,24 +36,25 @@ This file defines the architectural invariants, directory map, strict constraint
 
 | Path | Responsibility |
 | :--- | :--- |
-| `include/asmie/` | 7 strictly acyclic freestanding ISO C99 public headers (frozen ABI) |
+| `include/asmie/` | 8 strictly acyclic freestanding ISO C99 public headers (incl. `asmie_nano.h`) |
 | `src/kernels/common/` | `asm_macros.inc` (ELF/Mach-O/PE-COFF + CET/BTI) and `kernel_dispatch.c` |
 | `src/kernels/portable/` | Zero-libc ISO C99 scalar oracle implementing all 57 `asmie_kops_t` slots |
 | `src/kernels/x86_64/` | SSE2, AVX2+FMA+F16C, AVX-512F/BW/VL/VNNI assembly, CPUID, spin barrier |
 | `src/kernels/aarch64/` | NEON, FP16, DotProd, I8MM, SVE2 assembly and dispatcher |
-| `src/kernels/arm_mcu/` | ARMv7-A NEON, Cortex-M4/M4F DSP, Cortex-M0+ Thumb-1 assembly |
+| `src/kernels/arm_mcu/` | ARMv7-A NEON, Cortex-M4/M4F DSP, M0+ Thumb-1, Nano Thumb-1 (`268 B`) & Thumb-2 (`296 B`) |
 | `src/kernels/riscv/` | RV64GC + RVV 1.0 VLA assembly and dispatcher |
 | `src/kernels/wasm/` | `wasm_simd128.wat` (WASM32 bounded) & `wasm64_simd128.wat` (Memory64) + C bridge |
+| `src/nano/` | `asmie_nano.c`: pure fixed-point zero-float `<3 KB` Flash / `<2 KB` SRAM engine |
 | `src/platform/` | CPU probe, XIP/mmap/stream IO, threadpool, `platform_sec.c`, `platform_sandbox.c` |
 | `src/core/` | Static-liveness arena, sink-ring KV cache, tokenizer, sampler, `grammar.c` |
 | `src/formats/` | `.asmie` v1, GGUF, SafeTensors, ONNX protobuf, llama2.c loaders + `format_crypto.c` |
-| `src/runtime/` | Universal forward graph (`forward.c`), high-level API (`api.c`), speculative decoding |
-| `src/cli/` | Agent-native `asmie-cli` (`--json`, exit codes `0/1/2`, receipts, sandbox, profiler) |
-| `mcu/` | Bare-metal Cortex-M4F, M4, and M0+ firmware, linker scripts, and QEMU harness |
-| `examples/` | 14 auto-testable mainstream production examples (`examples/README.md`) |
-| `bindings/` | Zero-pip Python 3 `ctypes` (`bindings/python/asmie.py`) & C++17/20 RAII (`bindings/cpp/asmie.hpp`) |
-| `tests/` & `benchmarks/` | 6 test suites (incl. `test_fuzz_security`, `test_diff_fuzz`, `test_isa_parity`, `test_e2e_dx.sh`) & statistical `bench_asmie` |
-| `tools/` & `scripts/` | Zero-dep `convert_to_asmie.py`, `gen_test_models.py`, POSIX/PowerShell installers |
+| `src/runtime/` | Universal forward graph (`forward.c`, `asmie_ctx_get_embedding`), `api.c`, speculative decoding |
+| `src/cli/` | Agent-native `asmie-cli` (`--json`, `--embed`, `--nano-bench`, receipts, sandbox, profiler, `0/1/2`) |
+| `mcu/` | 6 bare-metal Cortex-M ELFs (3 Nano + 3 Full), QEMU harnesses & 4 board targets (`mcu/targets/`) |
+| `examples/` & `deploy/` | 22 auto-testable production examples (`examples/README.md`) & Docker/Compose/K8s/systemd stack |
+| `bindings/` | Zero-dep SDKs: `python/asmie.py`, `cpp/asmie.hpp`, `node/`, `go/`, `rust/` (`#![no_std]` + `std`) |
+| `tests/` & `benchmarks/` | 7 C suites (incl. `test_nano`, `test_fuzz_security`, `test_diff_fuzz`, `test_isa_parity`, `test_e2e_dx.sh`) & `bench_asmie` |
+| `tools/` & `scripts/` | `model_catalog.json`, `asmie_up.py`, `asmie-up{,.ps1}`, `convert_to_asmie.py`, `gen_test_models.py`, installers |
 | `assets/` & `docs/` | Swiss Architectural Silicon SVGs/PNGs, specs, benchmarks, porting, brand guide |
 
 ---
@@ -62,10 +64,10 @@ This file defines the architectural invariants, directory map, strict constraint
 Run the relevant subset during iteration and the full battery before any release commit:
 
 ```bash
-# 1. Strict 9-target header ABI check
+# 1. Strict 9-target header ABI check (all 8 headers incl. asmie_nano.h)
 make check-headers
 
-# 2. Native build, full test suite (all C suites), and all 14 examples
+# 2. Native build, all 7 C test suites (6,966 checks), and all 22 examples
 make PROFILE=native all shared test examples test-examples
 
 # 3. Sanitizers (ASan+UBSan+LSan & ThreadSanitizer)
@@ -82,12 +84,14 @@ make PROFILE=portable lib
 make PROFILE=aarch64 all test QEMU="qemu-aarch64-static -cpu max"
 make PROFILE=armv7   all test QEMU="qemu-arm-static"
 
-# 7. Bare-metal Cortex-M4F / M4 / M0+ strict <24 KB Flash & <16 KB SRAM gate
+# 7. Bare-metal Full (<24 KB / <16 KB) & ASMIE-NANO (<3 KB / <2 KB) QEMU gates
 make -C mcu clean all size verify-isa verify-qemu run-sim
+make mcu-nano && make -C mcu verify-nano-isa verify-nano-qemu run-nano-sim
 
-# 8. Out-of-tree CMake + Ninja + CTest + E2E DX suite
+# 8. Out-of-tree CMake + Ninja + CTest, model picker & 10-gate E2E DX suite (incl. 5 SDKs)
 cmake -B /tmp/asmie_build -G Ninja -DASMIE_BUILD_SHARED=ON -DASMIE_BUILD_EXAMPLES=ON
 cmake --build /tmp/asmie_build && ctest --test-dir /tmp/asmie_build --output-on-failure
 rm -rf /tmp/asmie_build
+./scripts/asmie-up --selftest
 bash tests/test_e2e_dx.sh
 ```

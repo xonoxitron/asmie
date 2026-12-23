@@ -508,6 +508,8 @@ typedef struct asmie_ctx_s {
     uint32_t             owns_tp;
 #if !ASMIE_ARCH_ARM_CORTEX_M
     asmie_op_profile_t   op_profile;      /* Per-op cycle/ns profiler (0 B on Cortex-M) */
+    float               *last_embedding;  /* Post-final-norm hidden state [cfg.hidden_size] (0 B on Cortex-M) */
+    uint32_t             has_embedding;   /* 1 after eval_token/eval_batch populates last_embedding */
 #endif
 } asmie_ctx_t;
 
@@ -542,6 +544,20 @@ ASMIE_API void           asmie_ctx_zeroize(asmie_ctx_t *ctx);
 ASMIE_API asmie_status_t asmie_ctx_get_profile(const asmie_ctx_t *ctx,
                                                asmie_op_profile_t *out);
 ASMIE_API void           asmie_ctx_reset_profile(asmie_ctx_t *ctx);
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+/*
+ * Copy the L2-normalized final post-norm hidden state from the most recent
+ * asmie_eval_token() or asmie_eval_batch() call into `out[0..hidden_size-1]`.
+ * Writes `cfg.hidden_size` into `*out_dim` when non-NULL.
+ * Returns ASMIE_ERR_STATE if no token has been evaluated yet, or
+ * ASMIE_ERR_BOUNDS if `dim < cfg.hidden_size`.
+ */
+ASMIE_API asmie_status_t asmie_ctx_get_embedding(const asmie_ctx_t *ctx,
+                                                 float *out,
+                                                 uint32_t dim,
+                                                 uint32_t *out_dim);
+#endif
 
 /* Single-token decode step (invokes assembly GEMV & fused microkernels). */
 ASMIE_API asmie_status_t asmie_eval_token(asmie_ctx_t *ctx,

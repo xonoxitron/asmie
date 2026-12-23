@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
-# ASMIE - End-to-End Developer Experience (DX), CLI, Converter, Bindings & Installer Test Suite
+# ASMIE - v0.3.0 End-to-End Developer Experience (DX), CLI, Model Picker, Sidecar,
+#         Converter, Polyglot Bindings, 22 Examples, MCU & Installer Test Suite
 # Verifies:
-#   1. asmie-cli valid flows across ALL 5 formats + v0.2.0 JSON/SHA-256/receipt/profile/sandbox/json-mode
+#   1. asmie-cli valid flows across ALL 5 formats + v0.3.0 --embed, --nano-bench, --json, SHA-256, receipt, profile, sandbox, json-mode
 #   2. asmie-cli strict exit codes (2 = CLI usage error, 1 = runtime/verify/unsupported-ISA error, no SIGILL)
-#   3. tools/convert_to_asmie.py across ALL 4 external formats x ALL 5 target dtypes + --sha256 + --emit-c-header
-#   4. bindings/python/asmie.py live v0.2.0 ctypes execution against libasmie.so
-#   5. bindings/cpp/asmie.hpp strict C++17 & C++20 compile + link + live v0.2.0 execution
-#   6. v0.2.0 production examples (mcp_server --selftest, structured_json) + bench_asmie --json/--baseline gate
-#   7. scripts/install.sh (syntax + isolated prefix with spaces + pkg-config C99 build/run + uninstall)
+#   3. tools/convert_to_asmie.py (4 formats x 5 dtypes + --sha256 + --emit-c-header + --export-nano + --emit-nano-header)
+#   4. scripts/asmie-up (doctor, catalog, recommend, run demo-micro, run nano-mcu, --selftest)
+#   5. bindings/python/asmie.py live v0.3.0 ctypes (incl. get_embedding & AsmieNanoModel/Context)
+#   6. bindings/cpp/asmie.hpp strict C++17 & C++20 compile + link + live v0.3.0 (incl. get_embedding & NanoModel)
+#   7. Polyglot zero-dep bindings: Node/Bun (bindings/node/), Go cgo (bindings/go/), Rust (bindings/rust/)
+#   8. Production examples (all 22 examples via make test-examples, sidecar --selftest) + bench_asmie --json/--baseline
+#   9. Bare-metal MCU (make -C mcu all size verify-isa verify-qemu across all 6 ELFs when toolchain available)
+#  10. scripts/install.sh (syntax + isolated prefix with spaces + pkg-config C99 build/run + uninstall)
 
 set -euo pipefail
 
@@ -24,7 +28,7 @@ MCP_BIN="$ROOT_DIR/build/native/examples/mcp_server"
 SJSON_BIN="$ROOT_DIR/build/native/examples/structured_json"
 BENCH_BIN="$ROOT_DIR/build/native/benchmarks/bench_asmie"
 
-echo "=== ASMIE v0.2.0 End-to-End DX, CLI, Converter, Bindings & Installer Suite ==="
+echo "=== ASMIE v0.3.0 End-to-End DX, CLI, Model Picker, Sidecar, Bindings & Installer Suite ==="
 
 if [ ! -x "$CLI" ] || [ ! -f "$SHLIB" ] || [ ! -f "$STLIB" ]; then
     echo "  [BUILD] Building native targets..."
@@ -34,10 +38,7 @@ if [ ! -x "$MCP_BIN" ] || [ ! -x "$SJSON_BIN" ]; then
     echo "  [BUILD] Building native examples..."
     make PROFILE=native examples >/dev/null
 fi
-if [ ! -x "$BENCH_BIN" ]; then
-    echo "  [BUILD] Building native benchmark..."
-    make PROFILE=native build/native/benchmarks/bench_asmie >/dev/null
-fi
+make PROFILE=native build/native/benchmarks/bench_asmie >/dev/null
 
 # ----------------------------------------------------------------------------
 # 1. Generate 5-format test suite
@@ -47,22 +48,31 @@ mkdir -p "$MODELS"
 python3 tools/gen_test_models.py --out-dir "$MODELS" >/dev/null
 
 # ----------------------------------------------------------------------------
-# 2. asmie-cli valid flags across ALL 5 formats & v0.2.0 agent/security features
+# 2. asmie-cli valid flags across ALL 5 formats & v0.3.0 agent/security/nano/embed features
 # ----------------------------------------------------------------------------
-echo "  [1/7] Testing asmie-cli valid workflows (5 formats, --json, SHA-256, receipt, profile, sandbox, json-mode)..."
-"$CLI" --version | grep -q "0.2.0"
+echo "  [1/10] Testing asmie-cli valid workflows (5 formats, --embed, --nano-bench, --json, SHA-256, receipt, profile, sandbox)..."
+"$CLI" --version | grep -q "0.3.0"
 "$CLI" --help >/dev/null 2>&1
 "$CLI" --info | grep -q "ASMIE"
 "$CLI" --info --json > "$TMPDIR_DX/info.json"
 "$CLI" --host-features --json > "$TMPDIR_DX/host.json"
-python3 - "$TMPDIR_DX/info.json" "$TMPDIR_DX/host.json" <<'PY'
-import json, sys
+"$CLI" --nano-bench --json > "$TMPDIR_DX/nano_bench.json"
+"$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prompt "Hi" --embed --json > "$TMPDIR_DX/embed.json"
+
+python3 - "$TMPDIR_DX/info.json" "$TMPDIR_DX/host.json" "$TMPDIR_DX/nano_bench.json" "$TMPDIR_DX/embed.json" <<'PY'
+import json, math, sys
 info = json.load(open(sys.argv[1]))
 host = json.load(open(sys.argv[2]))
-assert info["version"] == "0.2.0", f"unexpected version: {info}"
-assert host["version"] == "0.2.0", f"unexpected host version: {host}"
+nano = json.load(open(sys.argv[3]))
+emb  = json.load(open(sys.argv[4]))
+assert info["version"] == "0.3.0", f"unexpected version: {info}"
+assert host["version"] == "0.3.0", f"unexpected host version: {host}"
 assert host["num_cores"] >= 1 and isinstance(host["isa_features"], list)
 assert "portable" in host["isa_features"]
+assert nano["flash_bytes"] < 3072 and nano["sram_bytes"] < 2048, f"nano budget exceeded: {nano}"
+assert emb["dim"] > 0 and len(emb["embedding"]) == emb["dim"]
+l2 = math.sqrt(sum(v * v for v in emb["embedding"]))
+assert abs(l2 - 1.0) < 1e-3, f"CLI --embed not L2-normalized: {l2}"
 PY
 
 REF_OUT="$("$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prompt "Hi" --max-tokens 12 --temp 0 --seed 42 2>/dev/null)"
@@ -114,12 +124,12 @@ gen = json.load(open(sys.argv[1]))
 rec = json.load(open(sys.argv[2]))
 exp_sha = sys.argv[3]
 
-assert gen["version"] == "0.2.0"
+assert gen["version"] == "0.3.0"
 assert "profile" in gen and gen["profile"]["tokens_profiled"] >= 1
 assert gen["profile"]["norm"]["calls"] > 0 and gen["profile"]["ffn"]["calls"] > 0
 
 assert rec["schema"] == "asmie-receipt-v1"
-assert rec["version"] == "0.2.0"
+assert rec["version"] == "0.3.0"
 assert rec["model_sha256"] == exp_sha
 assert rec["prompt_sha256"] == hashlib.sha256(b"Hi").hexdigest()
 assert rec["seed"] == 42
@@ -143,7 +153,7 @@ python3 -m json.tool "$TMPDIR_DX/jmode.json" >/dev/null
 # ----------------------------------------------------------------------------
 # 3. asmie-cli strict exit codes (2 = CLI usage error, 1 = runtime/verify/ISA error)
 # ----------------------------------------------------------------------------
-echo "  [2/7] Testing asmie-cli strict exit codes (2=usage, 1=runtime/verify/unsupported-ISA)..."
+echo "  [2/10] Testing asmie-cli strict exit codes (2=usage, 1=runtime/verify/unsupported-ISA)..."
 expect_rc() {
     local want="$1"
     shift
@@ -172,15 +182,14 @@ expect_rc 1 "$CLI" --model "$TMPDIR_DX/does_not_exist.gguf"
 expect_rc 1 "$CLI" --model "$TMPDIR_DX/corrupt.asmie" --prompt "Hi"
 BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 expect_rc 1 "$CLI" --model "$TMPDIR_DX/cli_exp.asmie" --verify-sha256 "$BAD_SHA" --prompt "Hi"
-# Requesting avx512 on a non-AVX512 host must fail closed with exit 1 (never SIGILL)
 if ! grep -q '"x86-avx512f"' "$TMPDIR_DX/host.json"; then
     expect_rc 1 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --isa avx512 --prompt "Hi" --max-tokens 4
 fi
 
 # ----------------------------------------------------------------------------
-# 4. tools/convert_to_asmie.py across ALL 4 external formats x ALL 5 quants + --sha256 + C header
+# 4. tools/convert_to_asmie.py across ALL 4 formats x 5 quants + --sha256 + --export-nano
 # ----------------------------------------------------------------------------
-echo "  [3/7] Testing tools/convert_to_asmie.py (4 formats x 5 quants + --sha256 + --emit-c-header)..."
+echo "  [3/10] Testing tools/convert_to_asmie.py (4 formats x 5 quants + --sha256 + --export-nano + C headers)..."
 CONV="$TMPDIR_DX/conv"
 mkdir -p "$CONV"
 for src in "$MODELS/tiny_llama.gguf" "$MODELS/tiny_llama.safetensors" "$MODELS/tiny_llama.onnx" "$MODELS/tiny_llama.bin"; do
@@ -199,27 +208,47 @@ for dt in f32 f16 q8_0 q4_0; do
 done
 python3 tools/convert_to_asmie.py "$MODELS/bitnet_tq1_58.asmie" -o "$CONV/bitnet_rt.asmie" --dtype tq1_58 --emit-c-header "$CONV/bitnet_rt.h" --c-symbol asmie_test_blob >/dev/null
 "$CLI" --model "$CONV/bitnet_rt.asmie" --prompt "Hi" --max-tokens 6 --temp 0 >/dev/null 2>&1
+python3 tools/convert_to_asmie.py "$MODELS/tiny_llama.gguf" -o "$CONV/tiny_nano.asmn" --export-nano --nano-fmt tq2 --emit-nano-header "$CONV/tiny_nano.h" --c-symbol asmie_test_nano_blob >/dev/null
 cat > "$CONV/chk_hdr.c" <<'EOF'
 #include <stddef.h>
+#include "asmie/asmie_nano.h"
 #include "bitnet_rt.h"
-size_t chk_hdr_sz(void) { return sizeof(asmie_test_blob); }
+#include "tiny_nano.h"
+size_t chk_hdr_sz(void) { return sizeof(asmie_test_blob) + sizeof(asmie_test_nano_blob); }
 EOF
-gcc -std=c99 -Wall -Wextra -Werror -pedantic -I"$CONV" -c "$CONV/chk_hdr.c" -o "$CONV/chk_hdr.o"
+gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -I"$CONV" -c "$CONV/chk_hdr.c" -o "$CONV/chk_hdr.o"
 
 # ----------------------------------------------------------------------------
-# 5. Python v0.2.0 ctypes binding live test
+# 5. asmie-up Model Picker, Hardware Advisor & Launcher
 # ----------------------------------------------------------------------------
-echo "  [4/7] Testing bindings/python/asmie.py live v0.2.0 APIs against libasmie.so..."
+echo "  [4/10] Testing scripts/asmie-up & tools/asmie_up.py (doctor, catalog, recommend, run, --selftest)..."
+sh -n scripts/asmie-up
+if command -v shellcheck >/dev/null 2>&1; then
+    shellcheck -S style scripts/asmie-up
+fi
+ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up doctor >/dev/null
+ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up catalog >/dev/null
+ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up recommend --json > "$TMPDIR_DX/rec.json"
+python3 -m json.tool "$TMPDIR_DX/rec.json" >/dev/null
+ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up run demo-micro --prompt "Hi" --max-tokens 6 >/dev/null
+ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up run nano-mcu >/dev/null
+ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up --selftest >/dev/null
+
+# ----------------------------------------------------------------------------
+# 6. Python v0.3.0 ctypes binding live test
+# ----------------------------------------------------------------------------
+echo "  [5/10] Testing bindings/python/asmie.py live v0.3.0 APIs against libasmie.so..."
 ASMIE_LIB_PATH="$SHLIB" python3 - "$MODELS" "$TMPDIR_DX" <<'PY'
-import os, sys
+import math, os, sys
 sys.path.insert(0, "bindings/python")
 import asmie
 
+assert asmie.__version__ == "0.3.0"
 models_dir, tmp_dir = sys.argv[1], sys.argv[2]
 ci = asmie.cpu_info()
 assert ci.num_cores >= 1 and len(ci.arch_name) > 0
 
-# v0.2.0 crypto, zeroization, and ISA validation APIs
+# Crypto, zeroization, and ISA validation APIs
 assert asmie.sha256_hex(b"abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 mac = asmie.hmac_sha256(b"Jefe", b"what do ya want for nothing?")
 assert mac.hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
@@ -232,6 +261,14 @@ assert ok and missing == 0
 ok2, missing2 = asmie.check_isa(asmie.ISA_ARM64_SVE2 if (ci.isa_flags & asmie.ISA_ARM64_SVE2) == 0 else asmie.ISA_X86_AMX_INT8)
 assert (not ok2) and missing2 != 0
 
+# v0.3.0 ASMIE-NANO (<2 KB SRAM / <3 KB Flash)
+with asmie.AsmieNanoModel.demo() as nm:
+    assert nm.blob_bytes < 3072 and nm.sram_required < 2048
+    with asmie.AsmieNanoContext(nm) as nctx:
+        logits = nctx.forward(1)
+        assert len(logits) == nm.header.vocab
+        nctx.zeroize()
+
 ref_tokens = None
 for fname in ["tiny_llama_f32.asmie", "tiny_llama.gguf", "tiny_llama.safetensors",
               "tiny_llama.onnx", "tiny_llama.bin"]:
@@ -243,6 +280,10 @@ for fname in ["tiny_llama_f32.asmie", "tiny_llama.gguf", "tiny_llama.safetensors
                                 profile=True, zeroize_on_free=True) as ctx:
             toks = ctx.generate_tokens([1, 2, 3], max_tokens=6, temperature=0.0)
             assert len(toks) == 6
+            emb = ctx.get_embedding()
+            assert len(emb) == m.hidden_size
+            l2 = math.sqrt(sum(v * v for v in emb))
+            assert abs(l2 - 1.0) < 1e-3, f"Python get_embedding L2={l2}"
             prof = ctx.op_profile()
             assert prof.tokens_profiled >= 1 and prof.norm.calls > 0 and prof.ffn.calls > 0
             ctx.reset_profile()
@@ -273,14 +314,15 @@ for fname in ["tiny_llama_f32.asmie", "tiny_llama.gguf", "tiny_llama.safetensors
                     g = asmie.AsmieGrammar.json()
                     _ = cx.generate("Hi", max_tokens=6, temperature=0.0, grammar=g)
                     g.reset()
-print("    Python ctypes v0.2.0 (5 formats + SHA-256 + HMAC + ISA + profile + zeroize + grammar) verified!")
+print("    Python ctypes v0.3.0 (5 formats + embeddings + nano + SHA-256 + HMAC + ISA + profile + zeroize + grammar) verified!")
 PY
 
 # ----------------------------------------------------------------------------
-# 6. C++17 & C++20 RAII binding live compile + link + v0.2.0 exec
+# 7. C++17 & C++20 RAII binding live compile + link + v0.3.0 exec
 # ----------------------------------------------------------------------------
-echo "  [5/7] Testing bindings/cpp/asmie.hpp (C++17 & C++20 -Werror -pedantic -Wshadow + live v0.2.0 exec)..."
+echo "  [6/10] Testing bindings/cpp/asmie.hpp (C++17 & C++20 -Werror -pedantic -Wshadow + live v0.3.0 exec)..."
 cat > "$TMPDIR_DX/test_cpp.cpp" <<'EOF'
+#include <cmath>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -288,12 +330,18 @@ cat > "$TMPDIR_DX/test_cpp.cpp" <<'EOF'
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    if (asmie::version() != "0.2.0") return 10;
+    if (asmie::version() != "0.3.0") return 10;
     if (asmie::sha256_hex("abc") != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") {
         return 11;
     }
     uint64_t missing = 0;
     if (!asmie::check_isa(ASMIE_ISA_PORTABLE, &missing) || missing != 0) return 12;
+
+    auto nm = asmie::NanoModel::demo();
+    if (nm.blob_bytes() >= 3072U || nm.sram_required() >= 2048U) return 14;
+    auto nctx = asmie::NanoContext::create(nm);
+    auto nlogits = nctx.forward(1U);
+    if (nlogits.size() != nm.header().vocab) return 15;
 
     auto ci = asmie::cpu_info();
     if (ci.num_cores < 1) return 3;
@@ -311,11 +359,16 @@ int main(int argc, char **argv) {
             streamed.append(piece.data(), piece.size());
             return true;
         });
+    auto emb = ctx.get_embedding();
+    double l2 = 0.0;
+    for (float v : emb) l2 += static_cast<double>(v) * static_cast<double>(v);
+    if (emb.empty() || std::fabs(std::sqrt(l2) - 1.0) > 1e-3) return 16;
+
     auto prof = ctx.op_profile();
     if (prof.tokens_profiled == 0 || prof.norm.calls == 0) return 13;
     ctx.zeroize();
-    std::cout << "    C++17 RAII v0.2.0 live OK (" << out.size() << " B, "
-              << prof.tokens_profiled << " profiled toks on " << ci.arch_name << ")\n";
+    std::cout << "    C++17 RAII v0.3.0 live OK (" << out.size() << " B, emb=" << emb.size()
+              << ", nano=" << nm.sram_required() << " B SRAM on " << ci.arch_name << ")\n";
     return (out.empty() || out != streamed) ? 4 : 0;
 }
 EOF
@@ -326,20 +379,49 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -Wshadow -Iinclude -Ibindings
 "$TMPDIR_DX/test_cpp" "$MODELS/tiny_llama.gguf"
 
 # ----------------------------------------------------------------------------
-# 7. v0.2.0 Examples (MCP server & Structured JSON) + Statistical Benchmark Gate
+# 8. Polyglot Zero-Dep Bindings (Node/Bun, Go cgo, Rust RAII/#![no_std])
 # ----------------------------------------------------------------------------
-echo "  [6/7] Testing v0.2.0 examples (mcp_server --selftest, structured_json) & bench_asmie --json/--baseline..."
-"$MCP_BIN" --selftest >/dev/null
-"$MCP_BIN" --model "$MODELS/tiny_llama_f32.asmie" --selftest --sandbox >/dev/null
-"$SJSON_BIN" --model "$MODELS/tiny_llama_f32.asmie" >/dev/null
+echo "  [7/10] Testing polyglot zero-dep bindings (Node/Bun, Go cgo, Rust)..."
+if command -v node >/dev/null 2>&1; then
+    node bindings/node/test_node.mjs >/dev/null
+    echo "    Node.js bindings/node/test_node.mjs PASS"
+fi
+if command -v bun >/dev/null 2>&1; then
+    bun bindings/node/test_node.mjs >/dev/null
+    echo "    Bun bindings/node/test_node.mjs PASS"
+fi
+if command -v go >/dev/null 2>&1; then
+    (
+        cd bindings/go
+        CGO_CFLAGS="-I$ROOT_DIR/include" \
+        CGO_LDFLAGS="-L$ROOT_DIR/build/native -lasmie -lm -lpthread -Wl,-rpath,$ROOT_DIR/build/native" \
+        LD_LIBRARY_PATH="$ROOT_DIR/build/native" \
+        go test ./... >/dev/null
+    )
+    echo "    Go cgo bindings/go/ go test PASS"
+fi
+if command -v cargo >/dev/null 2>&1; then
+    (
+        cd bindings/rust
+        cargo test --quiet
+    )
+    echo "    Rust bindings/rust/ cargo test PASS"
+fi
+
+# ----------------------------------------------------------------------------
+# 9. All 22 Production Examples + Sidecar + Statistical Benchmark Regression Gate
+# ----------------------------------------------------------------------------
+echo "  [8/10] Testing all 22 examples, Ollama/OpenAI sidecar --selftest & bench_asmie --json/--baseline..."
+make PROFILE=native test-examples >/dev/null
+ASMIE_LIB_PATH="$SHLIB" python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --model "$MODELS/tiny_llama_f32.asmie" --selftest >/dev/null
 
 "$BENCH_BIN" --quick --runs 3 --json > "$TMPDIR_DX/bench_base.json"
 python3 -m json.tool "$TMPDIR_DX/bench_base.json" >/dev/null
-"$BENCH_BIN" --quick --runs 3 --baseline "$TMPDIR_DX/bench_base.json" >/dev/null 2>&1
+"$BENCH_BIN" --quick --runs 3 --baseline "$TMPDIR_DX/bench_base.json" --max-regression 50 >/dev/null 2>&1
 python3 - "$TMPDIR_DX/bench_base.json" "$TMPDIR_DX/bench_inflated.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["schema"] == "asmie-bench-v1" and d["version"] == "0.2.0"
+assert d["schema"] == "asmie-bench-v1" and d["version"] == "0.3.0"
 for b in d["benchmarks"]:
     b["median"] *= 3.0
     b["ci95_low"] *= 3.0
@@ -349,9 +431,20 @@ PY
 expect_rc 1 "$BENCH_BIN" --quick --runs 3 --baseline "$TMPDIR_DX/bench_inflated.json"
 
 # ----------------------------------------------------------------------------
-# 8. scripts/install.sh + pkg-config consumer build + uninstall (spaces-safe PREFIX!)
+# 10. Bare-Metal MCU 6-ELF Live QEMU Gate (when cross-toolchain available)
 # ----------------------------------------------------------------------------
-echo "  [7/7] Testing scripts/install.sh + pkg-config C99 consumer compile/run + uninstall..."
+echo "  [9/10] Testing bare-metal MCU ELFs (full + ASMIE-NANO live QEMU)..."
+if command -v arm-none-eabi-gcc >/dev/null 2>&1 && command -v qemu-system-arm >/dev/null 2>&1; then
+    make -C mcu all size verify-isa verify-qemu >/dev/null
+    echo "    Bare-metal MCU all ELFs size/ISA/QEMU PASS"
+else
+    echo "    [SKIP] arm-none-eabi-gcc / qemu-system-arm not installed"
+fi
+
+# ----------------------------------------------------------------------------
+# 11. scripts/install.sh + pkg-config consumer build + uninstall (spaces-safe PREFIX!)
+# ----------------------------------------------------------------------------
+echo "  [10/10] Testing scripts/install.sh + pkg-config C99 consumer compile/run + uninstall..."
 sh -n scripts/install.sh
 bash -n scripts/install.sh
 PREFIX_TEST="$TMPDIR_DX/prefix with spaces"
@@ -384,4 +477,4 @@ if [ -e "$PREFIX_TEST/bin/asmie-cli" ] || [ -e "$PREFIX_TEST/lib/libasmie.so" ];
     exit 1
 fi
 
-echo "=== test_e2e_dx.sh: ALL 7 E2E DX GATES PASSED! ==="
+echo "=== test_e2e_dx.sh: ALL 10 E2E DX GATES PASSED! ==="

@@ -1,0 +1,20 @@
+[package]
+name = "asmie"
+version = "0.3.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency safe RAII and no_std-compatible Rust bindings for ASMIE (Assembly Inference Engine)."
+repository = "https://github.com/xonoxitron/asmie"
+readme = "../../README.md"
+keywords = ["llm", "inference", "assembly", "no-std", "embedded"]
+categories = ["api-bindings", "no-std", "science"]
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+
+[dev-dependencies]
+
+[build-dependencies]

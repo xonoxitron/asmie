@@ -1,0 +1,43 @@
+{
+  "name": "@asmie/sdk",
+  "version": "0.3.0",
+  "description": "Zero-dependency Node.js, Bun, and Deno ESM/TypeScript SDK and WebAssembly SIMD128 (WASM32 + Memory64) kernel bridge for ASMIE.",
+  "type": "module",
+  "main": "./asmie.mjs",
+  "types": "./asmie.d.ts",
+  "exports": {
+    ".": {
+      "types": "./asmie.d.ts",
+      "import": "./asmie.mjs",
+      "default": "./asmie.mjs"
+    }
+  },
+  "files": [
+    "asmie.mjs",
+    "asmie.d.ts",
+    "test_node.mjs",
+    "package.json"
+  ],
+  "scripts": {
+    "test": "node test_node.mjs",
+    "test:bun": "bun test_node.mjs"
+  },
+  "keywords": [
+    "asmie",
+    "llm",
+    "inference",
+    "assembly",
+    "webassembly",
+    "simd128",
+    "memory64",
+    "gguf",
+    "bitnet",
+    "edge-ai"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

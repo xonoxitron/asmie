@@ -1,0 +1,68 @@
+# ASMIE - Assembly Inference Engine v0.3.0
+# Hardened systemd Service Unit for the OpenAI + Ollama + Prometheus Sidecar
+#
+# Installation:
+#   sudo install -d -m 0750 /etc/asmie /var/lib/asmie/models
+#   sudo install -m 0644 deploy/asmie-sidecar.service /etc/systemd/system/asmie-sidecar.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now asmie-sidecar.service
+
+[Unit]
+Description=ASMIE v0.3.0 Zero-Dependency OpenAI and Ollama Inference Sidecar
+Documentation=https://github.com/xonoxitron/asmie
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+RuntimeDirectory=asmie-sidecar
+RuntimeDirectoryMode=0750
+EnvironmentFile=-/etc/asmie/sidecar.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+Environment=ASMIE_HOST=127.0.0.1
+Environment=ASMIE_PORT=11434
+Environment=ASMIE_KV_DTYPE=f16
+Environment=ASMIE_MODEL=/var/lib/asmie/models/model.asmie
+Environment=ASMIE_LIB_PATH=/usr/local/lib/libasmie.so
+Environment=ASMIE_CLI_PATH=/usr/local/bin/asmie-cli
+ExecStart=/usr/bin/python3 /usr/local/share/asmie/asmie_sidecar.py --zeroize
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+KillSignal=SIGTERM
+
+# Strict Kernel Sandboxing & Least-Privilege Hardening
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+ReadOnlyPaths=/var/lib/asmie/models
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @debug
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+LimitNOFILE=4096
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

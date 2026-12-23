@@ -1,18 +1,18 @@
-# ASMIE v0.2.0 Examples Suite: Mainstream & Production Use Cases
+# ASMIE v0.3.0 Examples Suite: Mainstream & Production Use Cases
 
-A comprehensive, **100% auto-testable**, zero-external-dependency suite of **14 production-grade examples** covering every mainstream LLM, agent, and assembly tensor deployment scenario: bare-metal zero-`malloc` RTOS microcontrollers, standalone assembly kernels, hardened OpenAI HTTP/SSE servers, stdio MCP servers, structured JSON/Enum agents with per-op cycle profiling, RAG pipelines, speculative decoding, 671B+ out-of-core streaming, concurrent C++17/20 workers, zero-pip Python agents, and browser/Node.js WebAssembly SIMD128 (WASM32 + WASM64 Memory64).
+A comprehensive, **100% auto-testable**, zero-external-dependency suite of **22 production-grade examples** spanning the entire compute spectrum: **sub-2 KB SRAM / sub-3 KB Flash Nano-MCUs** (`ASMIE-NANO`), **Cellular IoT NB-IoT/LTE-M/RedCap AT-command modems**, **deterministic FreeRTOS/Zephyr CAN-FD/BLE/Modbus industrial edge nodes**, **multi-turn agentic ReAct tool-calling with hash-chained cryptographic receipts**, **offline hybrid RAG (Int8 vectors + BM25 + RRF)**, **multi-tenant adapter routing with zeroization barriers**, **edge-to-cloud hybrid speculative escalation**, **drop-in OpenAI + Ollama + Kubernetes sidecar**, standalone assembly tensor kernels, hardened OpenAI HTTP/SSE & MCP stdio servers, 671B+ out-of-core streaming, concurrent C++17/20 workers, zero-pip Python agents, and browser/Node.js WebAssembly SIMD128 (WASM32 + WASM64 Memory64).
 
-Every C99 and C++17/20 example compiles cleanly with `-Wall -Wextra -Werror -pedantic -Wshadow`, runs leak-free under Valgrind, ASan, UBSan, and TSan, and supports `--help` plus non-interactive / self-test flags.
+Every C99 and C++17/20 example compiles cleanly with `-Wall -Wextra -Werror -pedantic -Wshadow` (and brutal GCC `-fanalyzer` + `cppcheck --max-configs=1`), runs leak-free under Valgrind, ASan, UBSan, and TSan, and supports `--help` plus non-interactive / `--selftest` flags.
 
 ---
 
-## Quick Build & Run All 14 Examples
+## Quick Build & Run All 22 Examples
 
 ```bash
-# 1. Build libasmie.a, libasmie.so, and all C/C++ examples (01-10, 13-14)
+# 1. Build libasmie.a, libasmie.so, and all C/C++ examples (01-10, 13-21)
 make examples
 
-# 2. Generate temporary 5-format micro-LLM test suite & run ALL 14 examples automatically
+# 2. Generate temporary 5-format micro-LLM test suite & run ALL 22 examples automatically
 make test-examples
 ```
 
@@ -24,7 +24,7 @@ python3 tools/gen_test_models.py --out-dir /tmp/asmie_models
 
 ---
 
-## Complete Examples Catalog (14 Use Cases)
+## Complete Examples Catalog (22 Use Cases)
 
 | # | Use Case | Directory & File | Language | Key ASMIE Features Demonstrated | Quick Run Command |
 | :-: | :--- | :--- | :--- | :--- | :--- |
@@ -39,9 +39,17 @@ python3 tools/gen_test_models.py --out-dir /tmp/asmie_models
 | **09** | **Standalone Assembly Math Engine** | [`09_custom_assembly_kernels/direct_kernels.c`](09_custom_assembly_kernels/direct_kernels.c) | C99 | Zero LLM required: direct `asmie_kops_t` dispatch comparing `ASMIE_ISA_PORTABLE` vs native assembly across `gemv_tq1_58_lut`, `gemv_q4_k_q8_k`, `gemm_tiled_f32`, `rmsnorm_quant_q8_0`, `fused_gate_up_swiglu_f32`, `flash_attn_head_f32` | `./build/native/examples/direct_kernels --iters 200` |
 | **10** | **C++17/20 RAII Concurrent Pool** | [`10_cpp_raii_concurrent/concurrent_workers.cpp`](10_cpp_raii_concurrent/concurrent_workers.cpp) | C++17 / C++20 | Header-only `bindings/cpp/asmie.hpp`: ONE shared read-only `asmie::Model` + N `std::thread` workers with isolated `asmie::Context`s, lambda streaming & 100% deterministic race-free parity | `./build/native/examples/concurrent_workers --model /tmp/asmie_models/tiny_llama_f32.asmie --workers 4 --max-tokens 16` |
 | **11** | **Zero-Pip Python Agent Pipeline** | [`11_python_agent_pipeline/`](11_python_agent_pipeline/) (`quickstart.py`, `streaming_chat.py`, `batch_eval_and_export.py`) | Python 3 (`ctypes`) | Pure stdlib Python (`bindings/python/asmie.py`): CPU/ISA inspection, streaming CLI, XIP `from_bytes()`, multi-turn KV-reuse speculative chat, cross-format `eval_batch()` parity & `.asmie` export | `python3 examples/11_python_agent_pipeline/quickstart.py --model /tmp/asmie_models/tiny_llama.gguf` |
-| **12** | **WASM32 & WASM64 SIMD128 (Node/Browser)** | [`12_wasm_browser_node/run_wasm_simd.mjs`](12_wasm_browser_node/run_wasm_simd.mjs), [`12_wasm_browser_node/index.html`](12_wasm_browser_node/index.html) | JS / WAT / HTML | Live Node.js V8 assembler + verifier of `src/kernels/wasm/wasm_simd128.wat` (`f32x4`, `i32x4.dot_i16x8_s`, `vec_dot_q4_0_q8_0_wasm`, `i8x16.swizzle` T-MAC LUT, Cody-Waite `expf`) + `wasm64_simd128.wat` (Memory64 `i64` addressing) + zero-CDN browser playground | `node examples/12_wasm_browser_node/run_wasm_simd.mjs` (or open `index.html` in any modern browser) |
+| **12** | **WASM32 & WASM64 SIMD128 (Node/Browser)** | [`12_wasm_browser_node/run_wasm_simd.mjs`](12_wasm_browser_node/run_wasm_simd.mjs), [`12_wasm_browser_node/index.html`](12_wasm_browser_node/index.html) | JS / WAT / HTML | Live Node.js/Bun assembler + verifier of `src/kernels/wasm/wasm_simd128.wat` (`f32x4`, `i32x4.dot_i16x8_s`, `vec_dot_q4_0_q8_0_wasm`, `i8x16.swizzle` T-MAC LUT, Cody-Waite `expf`) + `wasm64_simd128.wat` (Memory64 `i64` addressing) + zero-CDN browser playground | `node examples/12_wasm_browser_node/run_wasm_simd.mjs` (or open `index.html` in any modern browser) |
 | **13** | **JSON-RPC 2.0 Stdio MCP Server** | [`13_mcp_stdio_server/mcp_server.c`](13_mcp_stdio_server/mcp_server.c) | C99 | Zero-dependency Model Context Protocol stdio server exposing 5 strict read-only tools (`asmie_info`, `asmie_host_features`, `asmie_estimate_memory`, `asmie_verify_model`, `asmie_generate`) with `additionalProperties: false` validation, opt-in `--sandbox`, and 10-check `--selftest` | `./build/native/examples/mcp_server --selftest` |
 | **14** | **Structured JSON/Enum Agent & Profiler** | [`14_structured_json_agent/structured_json.c`](14_structured_json_agent/structured_json.c) | C99 | Production agent workflow: `asmie_io_sha256()` provenance, zero-malloc `asmie_grammar_init_json()` & `asmie_grammar_init_enum()`, custom `asmie_logit_proc_cb`, per-op cycle/ns profiler (`asmie_ctx_get_profile()`), and confidential memory scrubbing (`asmie_ctx_zeroize()`, `asmie_secure_zero()`) | `./build/native/examples/structured_json --model /tmp/asmie_models/tiny_llama_f32.asmie --max-tokens 24` |
+| **15** | **Cellular IoT Modem AT Coprocessor** | [`15_cellular_iot_modem_at/modem_at_llm.c`](15_cellular_iot_modem_at/modem_at_llm.c) | C99 | NB-IoT / LTE-M / 5G RedCap / Satellite NTN OpenCPU coprocessor (`asmie_nano`, `< 3 KB` Flash, `< 2 KB` SRAM): full Hayes AT parser (`AT`, `AT+ASMIEINFO`, `AT+ASMIEBENCH`, `AT+ASMIETRIG=<hex>`, `AT+ASMIEGEN=`, `AT+ASMIESLEEP`, `AT+ASMIEWDOG`), PSM/eDRX retention + SRAM zeroization, 10 B CBOR alerts saving 99% RF airtime | `./build/native/examples/modem_at_llm --selftest` |
+| **16** | **Sub-2 KB SRAM Nano-MCU Edge Engine** | [`16_nano_mcu_2kb_sram/nano_mcu_edge.c`](16_nano_mcu_2kb_sram/nano_mcu_edge.c) | C99 | Hard compile-time & runtime `<= 2,048 B` SRAM / `<= 3,072 B` Flash `ASMIE-NANO` zero-float engine (`TQ2` zero-mul ternary & `Q4`), CRC32 SEU tamper rejection, 4 edge profiles (LoRaWAN, BLE Wearable, Smart Meter, CubeSat), integer top-k sampler & MCU clock projections | `./build/native/examples/nano_mcu_edge --selftest` |
+| **17** | **Industrial RTOS Node (CAN-FD / BLE / Modbus)** | [`17_industrial_rtos_can_ble/rtos_edge_node.c`](17_industrial_rtos_can_ble/rtos_edge_node.c) | C99 | Deterministic FreeRTOS/Zephyr/ThreadX pattern (0 `malloc`): lock-free SPSC ISR telemetry ring, static-arena `asmie_nano` task with p50/p99/WCET deadline checks, live CAN-FD (8 B), BLE GATT (`<= 20 B` MTU) & Modbus RTU (verified CRC-16/MODBUS) wire encoders | `./build/native/examples/rtos_edge_node --selftest` |
+| **18** | **Multi-Turn Agentic ReAct Tool-Calling** | [`18_agentic_tool_calling/agent_tool_calling.c`](18_agentic_tool_calling/agent_tool_calling.c) | C99 | Multi-turn ReAct function-calling loop: zero-malloc `ASMIE_GRAMMAR_ENUM` tool selection (`calc`, `lookup`, `verify`, `finish`) + `ASMIE_GRAMMAR_JSON` argument synthesis, strict registry allowlist, hash-chained SHA-256 + HMAC-SHA256 step receipts, `--sandbox` & `asmie_ctx_zeroize()` | `./build/native/examples/agent_tool_calling --selftest` |
+| **19** | **Local Hybrid RAG (Int8 Vec + BM25 + RRF)** | [`19_local_rag_hybrid_search/local_rag.c`](19_local_rag_hybrid_search/local_rag.c) | C99 | 100% offline hybrid search & generation: real L2-normalized dense embeddings via `asmie_ctx_get_embedding()`, symmetric Int8 vector quantization (4x RAM compression), Okapi BM25 lexical scoring, Reciprocal Rank Fusion (k=60), and grounded cited generation | `./build/native/examples/local_rag --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
+| **20** | **Multi-Tenant Adapter Router & Zeroization** | [`20_multi_tenant_router/multi_tenant_router.c`](20_multi_tenant_router/multi_tenant_router.c) | C99 | Zero-copy shared immutable `const asmie_model_t *` across 4 domains (`code`, `legal`, `medical`, `iot`), per-tenant KV isolation, custom `asmie_logit_proc_cb` domain adapters, and forensic `asmie_ctx_zeroize()` barrier proving 0 leaked bytes across tenants | `./build/native/examples/multi_tenant_router --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
+| **21** | **Edge-to-Cloud Hybrid Speculative + HMAC** | [`21_edge_cloud_hybrid/edge_cloud_hybrid.c`](21_edge_cloud_hybrid/edge_cloud_hybrid.c) | C99 | Shannon entropy & logit-margin local triage handling routine queries 100% offline in `< 5 ms`, escalating uncertain queries with speculative draft tokens + constant-time verified HMAC-SHA256 receipts & lossless cloud batch verification | `./build/native/examples/edge_cloud_hybrid --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
+| **22** | **OpenAI + Ollama + Kubernetes Sidecar** | [`22_ollama_openai_sidecar/asmie_sidecar.py`](22_ollama_openai_sidecar/asmie_sidecar.py) | Python 3 (stdlib) | Zero-pip unified HTTP/1.1 production sidecar serving OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), Ollama (`/api/tags`, `/api/generate`, `/api/chat`, `/api/show`, `/api/version`), and K8s/Ops (`/healthz`, `/readyz`, `/metrics` Prometheus) | `python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
 
 ---
 
@@ -63,6 +71,17 @@ g++ -std=c++20 -O3 -Wall -Wextra -Werror -pedantic -Wshadow \
     build/native/libasmie.a -lm -lpthread -o concurrent_workers
 ```
 
+### Cellular IoT Modem AT-Command Interactive Session (`Example 15`)
+
+```bash
+# Run full automated 9-step AT / PSM / CBOR / WDOG self-test
+./build/native/examples/modem_at_llm --selftest
+
+# Pipe live Hayes AT commands over UART / stdin
+printf 'AT\r\nAT+ASMIEINFO\r\nAT+ASMIETRIG=96640A02\r\nAT+ASMIESLEEP\r\nAT+ASMIEWDOG\r\n' \
+  | ./build/native/examples/modem_at_llm --interactive
+```
+
 ### OpenAI HTTP/1.1 Server Live `curl` Usage (`Example 03`)
 
 ```bash
@@ -75,6 +94,16 @@ curl -s http://127.0.0.1:8080/v1/models
 curl -N http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"messages":[{"role":"user","content":"Hello ASMIE"}],"response_format":{"type":"json_object"},"max_tokens":24,"temperature":0,"stream":true}'
+```
+
+### Unified OpenAI + Ollama + K8s Sidecar (`Example 22`)
+
+```bash
+# Run full loopback HTTP self-test (OpenAI + Ollama + /healthz + /readyz + /metrics)
+python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --selftest
+
+# Or launch via the one-command ASMIE model bootstrapper:
+./scripts/asmie-up serve demo-micro --port 11434
 ```
 
 ### Stdio MCP Server Usage (`Example 13`)
