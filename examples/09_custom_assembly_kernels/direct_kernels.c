@@ -3,7 +3,7 @@
  * Example 09: Direct Multi-ISA Assembly Tensor & Math Kernel Engine (Zero LLM!)
  *
  * Shows how to embed ASMIE purely as a standalone high-performance assembly
- * numerical library — initializing BOTH `ASMIE_ISA_PORTABLE` and native CPU
+ * numerical library: initializing BOTH `ASMIE_ISA_PORTABLE` and native CPU
  * assembly vtables (`asmie_kops_t`), verifying numerical accuracy, and measuring
  * real wall-clock speedups across 6 flagship microkernels:
  *   1. `gemv_tq1_58_lut`          (BitNet 1.58-bit T-MAC register-LUT, 0 multiplies!)

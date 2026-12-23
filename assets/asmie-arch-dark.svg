@@ -26,9 +26,10 @@
     <text x="74" y="36.5"
           font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
           font-size="12.5" font-weight="700" letter-spacing="1.8" fill="#F4F4F6">SYSTEM ARCHITECTURE</text>
-    <text x="272" y="36.5"
+    <line x1="266" y1="24" x2="266" y2="40" stroke="#3A3A42" stroke-width="1"/>
+    <text x="282" y="36.5"
           font-family="'Inter','SF Pro Display',-apple-system,BlinkMacSystemFont,'Segoe UI','Nimbus Sans','Helvetica Neue','Lato',sans-serif"
-          font-size="13" font-weight="400" fill="#A1A1AA">—  Universal Zero-Dependency Stack</text>
+          font-size="13" font-weight="400" fill="#A1A1AA">Universal Zero-Dependency Stack</text>
     <text x="1244" y="36.5" text-anchor="end"
           font-family="'Noto Sans Mono','JetBrains Mono','SFMono-Regular','Menlo','Consolas','Liberation Mono','DejaVu Sans Mono',monospace"
           font-size="11" font-weight="600" letter-spacing="1.0" fill="#82828E">FREESTANDING ISO C99 ABI · ZERO MALLOC HOT PATH</text>

@@ -33,14 +33,16 @@ typedef enum asmie_format_e {
 } asmie_format_t;
 
 typedef struct asmie_load_options_s {
-    asmie_format_t format;           /* ASMIE_FMT_AUTO to probe automatically */
-    uint32_t       use_mmap;         /* 1 = prefer mmap/XIP zero-copy, 0 = stream */
-    uint32_t       stream_layers;    /* 1 = out-of-core layer streaming (671B+ MoE) */
-    uint32_t       verify_crc;       /* 1 = verify .asmie CRC32 checksum if present */
-    const char    *config_json_path; /* Optional companion config.json (SafeTensors/ONNX) */
-    const char    *tokenizer_path;   /* Optional external tokenizer.bin / tokenizer.json */
-    void          *meta_buf;         /* Optional static metadata buffer (zero-malloc MCU) */
+    asmie_format_t format;              /* ASMIE_FMT_AUTO to probe automatically */
+    uint32_t       use_mmap;            /* 1 = prefer mmap/XIP zero-copy, 0 = stream */
+    uint32_t       stream_layers;       /* 1 = out-of-core layer streaming (671B+ MoE) */
+    uint32_t       verify_crc;          /* 1 = verify .asmie CRC32 checksum if present */
+    const char    *config_json_path;    /* Optional companion config.json (SafeTensors/ONNX) */
+    const char    *tokenizer_path;      /* Optional external tokenizer.bin / tokenizer.json */
+    void          *meta_buf;            /* Optional static metadata buffer (zero-malloc MCU) */
     size_t         meta_buf_bytes;
+    uint32_t       verify_sha256;       /* 1 = verify trailing .asmie SHA-256 / expected_sha256 */
+    uint8_t        expected_sha256[32]; /* Optional caller-pinned SHA-256 (all-zero = embedded only) */
 } asmie_load_options_t;
 
 ASMIE_API asmie_load_options_t asmie_load_default_options(void);
@@ -70,6 +72,7 @@ ASMIE_API asmie_load_options_t asmie_load_default_options(void);
 #define ASMIE_FILE_FLAG_LUT_PACKED  (UINT32_C(1) << 1) /* TQ1_58 weights pre-packed for LUT */
 #define ASMIE_FILE_FLAG_HAS_VOCAB   (UINT32_C(1) << 2) /* Embedded XIP vocab table present */
 #define ASMIE_FILE_FLAG_HAS_CRC32   (UINT32_C(1) << 3) /* header.crc32 covers file [64..EOF) */
+#define ASMIE_FILE_FLAG_HAS_SHA256  (UINT32_C(1) << 4) /* Trailing 32B SHA-256 over [0..total_file_size-32) */
 
 /* Canonical tensor role IDs (eliminates string parsing on MCU Flash XIP load) */
 typedef enum asmie_tensor_role_e {

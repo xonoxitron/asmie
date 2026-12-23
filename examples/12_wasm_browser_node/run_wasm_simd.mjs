@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /**
  * ASMIE - Assembly Inference Engine
- * Example 12a: Zero-Dependency Node.js WebAssembly SIMD128 Kernel Runner & Verifier
+ * Example 12a: Zero-Dependency Node.js WebAssembly SIMD128 (WASM32 + WASM64 Memory64) Runner
  *
- * Reads ASMIE's real `src/kernels/wasm/wasm_simd128.wat` directly from disk,
- * assembles it into a spec-compliant WebAssembly 2.0 SIMD128 binary in pure JS
- * (ZERO npm packages, ZERO external wat2wasm binary needed!), validates it with
- * V8's `WebAssembly.validate()`, and executes ALL 6 exported SIMD128 microkernels
- * live against JS FP64 reference implementations:
- *   1. asmie_vec_dot_f32_wasm         (f32x4 2x unrolled dot product)
+ * Reads ASMIE's real `src/kernels/wasm/wasm_simd128.wat` (WASM32 bounded 4 GiB) AND
+ * `src/kernels/wasm/wasm64_simd128.wat` (Memory64 i64 8 GiB) directly from disk,
+ * assembles both into spec-compliant WebAssembly binaries in pure ES JavaScript
+ * (ZERO npm packages, ZERO external wat2wasm/wasm-tools needed!), validates both
+ * with V8's `WebAssembly.validate()`, and executes ALL 7 exported SIMD128 kernels
+ * on BOTH WASM32 and WASM64 live against JS FP64 reference implementations:
+ *   1. asmie_vec_dot_f32_wasm         (4-wide f32x4 2x unrolled dot product)
  *   2. asmie_gemv_f32_wasm            (4-row unrolled f32x4 GEMV + tail rows)
  *   3. asmie_vec_dot_q8_0_q8_0_wasm   (i32x4.dot_i16x8_s exact int8 dot)
- *   4. asmie_gemv_tq1_58_lut_wasm     (16x128 T-MAC LUT via i8x16.swizzle!)
- *   5. asmie_rmsnorm_f32_wasm         (2-pass f32x4 RMSNorm)
- *   6. asmie_swiglu_f32_wasm          (4-wide Cody-Waite degree-6 expf SwiGLU)
+ *   4. asmie_vec_dot_q4_0_q8_0_wasm   (split-half nibble unpack + i32x4.dot_i16x8_s)
+ *   5. asmie_gemv_tq1_58_lut_wasm     (16x128 T-MAC LUT via i8x16.swizzle!)
+ *   6. asmie_rmsnorm_f32_wasm         (2-pass f32x4 RMSNorm)
+ *   7. asmie_swiglu_f32_wasm          (4-wide Cody-Waite degree-6 expf SwiGLU)
  *
  * Run:
  *   node examples/12_wasm_browser_node/run_wasm_simd.mjs
@@ -26,32 +28,33 @@ import { performance } from "node:perf_hooks";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const DEFAULT_WAT = path.resolve(__dirname, "../../src/kernels/wasm/wasm_simd128.wat");
+const DEFAULT_WAT32 = path.resolve(__dirname, "../../src/kernels/wasm/wasm_simd128.wat");
+const DEFAULT_WAT64 = path.resolve(__dirname, "../../src/kernels/wasm/wasm64_simd128.wat");
 
 /* ============================================================================
- * 1. Zero-Dependency Spec-Exact WAT -> WebAssembly 2.0 SIMD128 Binary Assembler
+ * 1. Zero-Dependency Spec-Exact WAT -> WASM32 / WASM64 + SIMD128 Assembler
  * ============================================================================ */
 
 function uleb128(v) {
   const out = [];
-  let n = v >>> 0;
+  let n = BigInt(v);
   do {
-    let b = n & 0x7f;
-    n >>>= 7;
-    if (n !== 0) b |= 0x80;
+    let b = Number(n & 0x7fn);
+    n >>= 7n;
+    if (n !== 0n) b |= 0x80;
     out.push(b);
-  } while (n !== 0);
+  } while (n !== 0n);
   return out;
 }
 
 function sleb128(v) {
   const out = [];
-  let n = v | 0;
+  let n = BigInt(v);
   let more = true;
   while (more) {
-    let b = n & 0x7f;
-    n >>= 7;
-    if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) {
+    let b = Number(n & 0x7fn);
+    n >>= 7n;
+    if ((n === 0n && (b & 0x40) === 0) || (n === -1n && (b & 0x40) !== 0)) {
       more = false;
     } else {
       b |= 0x80;
@@ -81,9 +84,16 @@ const VALTYPE = { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c, v128: 0x7b };
 const SCALAR_OPS = {
   "i32.eqz": 0x45,
   "i32.eq": 0x46,
+  "i32.ne": 0x47,
   "i32.lt_u": 0x49,
   "i32.gt_u": 0x4b,
   "i32.ge_u": 0x4f,
+  "i64.eqz": 0x50,
+  "i64.eq": 0x51,
+  "i64.ne": 0x52,
+  "i64.lt_u": 0x54,
+  "i64.gt_u": 0x56,
+  "i64.ge_u": 0x5a,
   "f32.lt": 0x5d,
   "f32.le": 0x5f,
   "i32.add": 0x6a,
@@ -93,14 +103,24 @@ const SCALAR_OPS = {
   "i32.or": 0x72,
   "i32.shl": 0x74,
   "i32.shr_u": 0x76,
+  "i64.add": 0x7c,
+  "i64.sub": 0x7d,
+  "i64.mul": 0x7e,
+  "i64.and": 0x83,
+  "i64.or": 0x84,
+  "i64.shl": 0x86,
+  "i64.shr_u": 0x88,
   "f32.neg": 0x8c,
   "f32.sqrt": 0x91,
   "f32.add": 0x92,
   "f32.sub": 0x93,
   "f32.mul": 0x94,
   "f32.div": 0x95,
+  "i32.wrap_i64": 0xa7,
   "f32.convert_i32_s": 0xb2,
   "f32.convert_i32_u": 0xb3,
+  "f32.convert_i64_s": 0xb4,
+  "f32.convert_i64_u": 0xb5,
   "f32.reinterpret_i32": 0xbe,
 };
 
@@ -112,6 +132,7 @@ const SIMD_SIMPLE_OPS = {
   "v128.andnot": 0x4f,
   "f32x4.nearest": 0x6a,
   "i8x16.shr_u": 0x6d,
+  "i8x16.sub": 0x71,
   "i16x8.extend_low_i8x16_s": 0x87,
   "i16x8.extend_high_i8x16_s": 0x88,
   "i16x8.add": 0x8e,
@@ -202,17 +223,25 @@ function parseSexps(tokens) {
 }
 
 function parseIntLit(tok) {
-  if (tok.startsWith("0x") || tok.startsWith("0X")) {
-    return parseInt(tok, 16) | 0;
-  }
-  if (tok.startsWith("-0x") || tok.startsWith("-0X")) {
-    return (-parseInt(tok.slice(1), 16)) | 0;
-  }
+  if (tok.startsWith("0x") || tok.startsWith("0X")) return parseInt(tok, 16) | 0;
+  if (tok.startsWith("-0x") || tok.startsWith("-0X")) return (-parseInt(tok.slice(1), 16)) | 0;
   return parseInt(tok, 10) | 0;
+}
+
+function parseBigIntLit(tok) {
+  return BigInt(tok);
 }
 
 function unquote(tok) {
   return tok.slice(1, -1);
+}
+
+function encodeMemLimits(is64, minPages, maxPages) {
+  const hasMax = maxPages !== null && maxPages !== undefined;
+  const flag = (is64 ? 0x04 : 0x00) | (hasMax ? 0x01 : 0x00);
+  const bytes = [flag, ...uleb128(minPages)];
+  if (hasMax) bytes.push(...uleb128(maxPages));
+  return bytes;
 }
 
 export function assembleWatToWasm(watSource) {
@@ -222,6 +251,8 @@ export function assembleWatToWasm(watSource) {
   }
 
   const imports = [];
+  const memories = [];
+  const memExports = [];
   const funcs = [];
   const funcNameToIdx = new Map();
 
@@ -230,6 +261,24 @@ export function assembleWatToWasm(watSource) {
     if (!Array.isArray(node)) continue;
     if (node[0] === "import") {
       imports.push(node);
+    } else if (node[0] === "memory") {
+      const memIdx = memories.length;
+      let k = 1;
+      if (typeof node[k] === "string" && node[k].startsWith("$")) k++;
+      if (Array.isArray(node[k]) && node[k][0] === "export") {
+        memExports.push({ name: unquote(node[k][1]), idx: memIdx });
+        k++;
+      }
+      let is64 = false;
+      if (node[k] === "i64") {
+        is64 = true;
+        k++;
+      } else if (node[k] === "i32") {
+        k++;
+      }
+      const minPages = BigInt(node[k++]);
+      const maxPages = k < node.length ? BigInt(node[k++]) : null;
+      memories.push({ is64, minPages, maxPages });
     } else if (node[0] === "func") {
       const idx = funcs.length;
       const fn = {
@@ -255,9 +304,7 @@ export function assembleWatToWasm(watSource) {
           if (sub.length === 3 && sub[1].startsWith("$")) {
             fn.params.push({ name: sub[1], type: sub[2] });
           } else {
-            for (let p = 1; p < sub.length; p++) {
-              fn.params.push({ name: null, type: sub[p] });
-            }
+            for (let p = 1; p < sub.length; p++) fn.params.push({ name: null, type: sub[p] });
           }
           k++;
         } else if (sub[0] === "result") {
@@ -267,9 +314,7 @@ export function assembleWatToWasm(watSource) {
           if (sub.length === 3 && sub[1].startsWith("$")) {
             fn.locals.push({ name: sub[1], type: sub[2] });
           } else {
-            for (let l = 1; l < sub.length; l++) {
-              fn.locals.push({ name: null, type: sub[l] });
-            }
+            for (let l = 1; l < sub.length; l++) fn.locals.push({ name: null, type: sub[l] });
           }
           k++;
         } else {
@@ -281,7 +326,6 @@ export function assembleWatToWasm(watSource) {
     }
   }
 
-  // Deduplicate function signatures in Type section
   const types = [];
   const typeKeyToIdx = new Map();
   const funcTypeIdxs = [];
@@ -408,6 +452,10 @@ export function assembleWatToWasm(watSource) {
         code.push(0x41, ...sleb128(parseIntLit(expr[1])));
         return;
       }
+      if (op === "i64.const") {
+        code.push(0x42, ...sleb128(parseBigIntLit(expr[1])));
+        return;
+      }
       if (op === "f32.const") {
         code.push(0x43, ...encodeF32(parseFloat(expr[1])));
         return;
@@ -417,21 +465,13 @@ export function assembleWatToWasm(watSource) {
         const ab = new ArrayBuffer(16);
         const dv = new DataView(ab);
         if (shape === "i8x16") {
-          for (let lane = 0; lane < 16; lane++) {
-            dv.setInt8(lane, parseIntLit(expr[2 + lane]));
-          }
+          for (let lane = 0; lane < 16; lane++) dv.setInt8(lane, parseIntLit(expr[2 + lane]));
         } else if (shape === "i16x8") {
-          for (let lane = 0; lane < 8; lane++) {
-            dv.setInt16(lane * 2, parseIntLit(expr[2 + lane]), true);
-          }
+          for (let lane = 0; lane < 8; lane++) dv.setInt16(lane * 2, parseIntLit(expr[2 + lane]), true);
         } else if (shape === "i32x4") {
-          for (let lane = 0; lane < 4; lane++) {
-            dv.setInt32(lane * 4, parseIntLit(expr[2 + lane]), true);
-          }
+          for (let lane = 0; lane < 4; lane++) dv.setInt32(lane * 4, parseIntLit(expr[2 + lane]), true);
         } else if (shape === "f32x4") {
-          for (let lane = 0; lane < 4; lane++) {
-            dv.setFloat32(lane * 4, parseFloat(expr[2 + lane]), true);
-          }
+          for (let lane = 0; lane < 4; lane++) dv.setFloat32(lane * 4, parseFloat(expr[2 + lane]), true);
         } else {
           throw new Error(`Unsupported v128.const shape ${shape}`);
         }
@@ -440,9 +480,7 @@ export function assembleWatToWasm(watSource) {
       }
       if (op === "i8x16.shuffle") {
         const lanes = [];
-        for (let lane = 0; lane < 16; lane++) {
-          lanes.push(parseInt(expr[1 + lane], 10) & 0x1f);
-        }
+        for (let lane = 0; lane < 16; lane++) lanes.push(parseInt(expr[1 + lane], 10) & 0x1f);
         emitExpr(expr[17]);
         emitExpr(expr[18]);
         code.push(0xfd, 0x0d, ...lanes);
@@ -450,12 +488,12 @@ export function assembleWatToWasm(watSource) {
       }
       if (op in MEM_OPS) {
         const info = MEM_OPS[op];
-        let offset = 0;
+        let offset = 0n;
         let align = info.align;
         let idx = 1;
         while (idx < expr.length && typeof expr[idx] === "string") {
           if (expr[idx].startsWith("offset=")) {
-            offset = parseInt(expr[idx].slice(7), 10);
+            offset = BigInt(expr[idx].slice(7));
           } else if (expr[idx].startsWith("align=")) {
             align = Math.round(Math.log2(parseInt(expr[idx].slice(6), 10)));
           }
@@ -485,9 +523,8 @@ export function assembleWatToWasm(watSource) {
     }
 
     for (const stmt of fn.body) emitExpr(stmt);
-    code.push(0x0b); // function end
+    code.push(0x0b);
 
-    // Compress consecutive locals of the same type into (count, valtype) groups
     const localGroups = [];
     for (const l of fn.locals) {
       const vt = VALTYPE[l.type];
@@ -498,68 +535,67 @@ export function assembleWatToWasm(watSource) {
       }
     }
     const localDecl = [...uleb128(localGroups.length)];
-    for (const [cnt, vt] of localGroups) {
-      localDecl.push(...uleb128(cnt), vt);
-    }
+    for (const [cnt, vt] of localGroups) localDecl.push(...uleb128(cnt), vt);
     const bodyBytes = [...localDecl, ...code];
     return [...uleb128(bodyBytes.length), ...bodyBytes];
   }
 
+  const sections = [];
+
   // Section 1: Type
   const typePayload = [...uleb128(types.length)];
   for (const t of types) {
-    typePayload.push(
-      0x60,
-      ...uleb128(t.params.length),
-      ...t.params,
-      ...uleb128(t.results.length),
-      ...t.results
-    );
+    typePayload.push(0x60, ...uleb128(t.params.length), ...t.params, ...uleb128(t.results.length), ...t.results);
   }
+  sections.push(...makeSection(1, typePayload));
 
-  // Section 2: Import (memory)
-  const importPayload = [...uleb128(imports.length)];
-  for (const imp of imports) {
-    const modName = unquote(imp[1]);
-    const fieldName = unquote(imp[2]);
-    const desc = imp[3];
-    if (desc[0] !== "memory") throw new Error("Only memory imports supported");
-    const minPages = parseInt(desc[1], 10);
-    importPayload.push(
-      ...encodeStr(modName),
-      ...encodeStr(fieldName),
-      0x02, // memory
-      0x00, // limits: min only
-      ...uleb128(minPages)
-    );
+  // Section 2: Import (optional)
+  if (imports.length > 0) {
+    const importPayload = [...uleb128(imports.length)];
+    for (const imp of imports) {
+      const modName = unquote(imp[1]);
+      const fieldName = unquote(imp[2]);
+      const desc = imp[3];
+      if (desc[0] !== "memory") throw new Error("Only memory imports supported");
+      let dk = 1;
+      let is64 = false;
+      if (desc[dk] === "i64") { is64 = true; dk++; }
+      else if (desc[dk] === "i32") { dk++; }
+      const minP = BigInt(desc[dk++]);
+      const maxP = dk < desc.length ? BigInt(desc[dk++]) : null;
+      importPayload.push(...encodeStr(modName), ...encodeStr(fieldName), 0x02, ...encodeMemLimits(is64, minP, maxP));
+    }
+    sections.push(...makeSection(2, importPayload));
   }
 
   // Section 3: Function
   const funcPayload = [...uleb128(funcTypeIdxs.length)];
   for (const tid of funcTypeIdxs) funcPayload.push(...uleb128(tid));
+  sections.push(...makeSection(3, funcPayload));
+
+  // Section 5: Memory (optional)
+  if (memories.length > 0) {
+    const memPayload = [...uleb128(memories.length)];
+    for (const m of memories) {
+      memPayload.push(...encodeMemLimits(m.is64, m.minPages, m.maxPages));
+    }
+    sections.push(...makeSection(5, memPayload));
+  }
 
   // Section 7: Export
-  const exportsList = funcs.filter((f) => f.exportName !== null);
-  const exportPayload = [...uleb128(exportsList.length)];
-  for (const f of exportsList) {
-    exportPayload.push(...encodeStr(f.exportName), 0x00, ...uleb128(f.idx));
-  }
+  const fnExports = funcs.filter((f) => f.exportName !== null);
+  const totalExports = memExports.length + fnExports.length;
+  const exportPayload = [...uleb128(totalExports)];
+  for (const me of memExports) exportPayload.push(...encodeStr(me.name), 0x02, ...uleb128(me.idx));
+  for (const f of fnExports) exportPayload.push(...encodeStr(f.exportName), 0x00, ...uleb128(f.idx));
+  sections.push(...makeSection(7, exportPayload));
 
   // Section 10: Code
   const codePayload = [...uleb128(funcs.length)];
-  for (const f of funcs) {
-    codePayload.push(...emitFuncBody(f));
-  }
+  for (const f of funcs) codePayload.push(...emitFuncBody(f));
+  sections.push(...makeSection(10, codePayload));
 
-  return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, // "\0asm"
-    0x01, 0x00, 0x00, 0x00, // version 1
-    ...makeSection(1, typePayload),
-    ...makeSection(2, importPayload),
-    ...makeSection(3, funcPayload),
-    ...makeSection(7, exportPayload),
-    ...makeSection(10, codePayload),
-  ]);
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...sections]);
 }
 
 /* ============================================================================
@@ -575,7 +611,7 @@ function f32ToF16(val) {
   const exp = (bits >>> 23) & 0xff;
   const mant = bits & 0x007fffff;
   if (exp === 0xff) return sign | 0x7c00 | (mant ? 0x0200 : 0);
-  let newExp = exp - 112;
+  const newExp = exp - 112;
   if (newExp >= 31) return sign | 0x7c00;
   if (newExp <= 0) {
     if (newExp < -10) return sign;
@@ -614,62 +650,47 @@ function maxAbsDiff(a, b) {
 }
 
 /* ============================================================================
- * 3. Live V8 WebAssembly SIMD128 Verification & Benchmark Runner
+ * 3. Live Suite Runner (Shared Across Both WASM32 and WASM64 Memory64!)
  * ============================================================================ */
 
-function main() {
-  const args = process.argv.slice(2);
-  let watPath = DEFAULT_WAT;
-  let emitPath = null;
-  let iters = 200;
-
-  for (let i = 0; i < args.length; i++) {
-    if (args[i] === "-h" || args[i] === "--help") {
-      console.log(
-        "ASMIE Example 12: Live WebAssembly SIMD128 Kernel Verifier & Benchmark\n\n" +
-          "Usage: node examples/12_wasm_browser_node/run_wasm_simd.mjs [options]\n\n" +
-          "Options:\n" +
-          "  --wat <path>         Path to wasm_simd128.wat (default: src/kernels/wasm/wasm_simd128.wat)\n" +
-          "  --emit-wasm <path>   Optional path to write assembled .wasm binary\n" +
-          "  --iters <N>          Benchmark iterations per kernel (default: 200)\n" +
-          "  -h, --help           Show this help message"
-      );
-      return 0;
-    } else if (args[i] === "--wat" && i + 1 < args.length) {
-      watPath = args[++i];
-    } else if (args[i] === "--emit-wasm" && i + 1 < args.length) {
-      emitPath = args[++i];
-    } else if (args[i] === "--iters" && i + 1 < args.length) {
-      iters = Math.max(1, parseInt(args[++i], 10));
-    }
-  }
-
+function verifyModule(label, watPath, is64, iters, emitPath) {
   const watSource = fs.readFileSync(watPath, "utf8");
   const wasmBytes = assembleWatToWasm(watSource);
   const valid = WebAssembly.validate(wasmBytes);
   if (!valid) {
-    console.error("[FAIL] WebAssembly.validate() rejected assembled wasm_simd128.wat!");
-    return 1;
+    console.error(`[FAIL] ${label}: WebAssembly.validate() rejected ${watPath}!`);
+    return false;
   }
   if (emitPath) {
     fs.writeFileSync(emitPath, wasmBytes);
   }
 
-  const memory = new WebAssembly.Memory({ initial: 32 }); // 2 MiB linear memory
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {
-    env: { memory },
-  });
+  let memory = null;
+  let importsObj = {};
+  if (watSource.includes('(import "env" "memory"')) {
+    memory = new WebAssembly.Memory(is64 ? { initial: 32n, index: "i64" } : { initial: 32 });
+    importsObj = { env: { memory } };
+  }
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), importsObj);
   const ex = instance.exports;
+  if (!memory) {
+    memory = ex.memory;
+    memory.grow(is64 ? 31n : 31); // Grow from 1 page to 32 pages (2 MiB)
+  }
+
+  const ptr = is64 ? (v) => BigInt(v) : (v) => v;
   const u8 = new Uint8Array(memory.buffer);
   const f32 = new Float32Array(memory.buffer);
   const dv = new DataView(memory.buffer);
-  const rng = makeRng(202612);
+  const rng = makeRng(is64 ? 202664 : 202632);
 
-  console.log("=== ASMIE WebAssembly SIMD128 Live Node.js V8 Verification ===");
+  console.log(`\n=== ASMIE ${label} Live Node.js V8 Verification ===`);
   console.log(
     `  Source  : ${path.relative(process.cwd(), watPath)} -> ${wasmBytes.length} B WASM (WebAssembly.validate=PASS)`
   );
-  console.log(`  Runtime : Node.js ${process.version} | V8 ${process.versions.v8} | iters=${iters}\n`);
+  console.log(
+    `  Runtime : Node.js ${process.version} | V8 ${process.versions.v8} | addr=${is64 ? "Memory64 (i64)" : "WASM32 (i32)"} | iters=${iters}\n`
+  );
   console.log(
     "Kernel                       | Dims          | MaxAbsErr | JS (us)   | WASM (us) | Speedup | Status"
   );
@@ -678,7 +699,6 @@ function main() {
   );
 
   let allPass = true;
-
   function report(name, dims, err, jsUs, wasmUs, tol) {
     const ok = err <= tol;
     if (!ok) allPass = false;
@@ -690,19 +710,13 @@ function main() {
     );
   }
 
-  // 1. vec_dot_f32 (N=1027 -> exercises 8-wide, 4-wide, and scalar tail!)
+  // 1. vec_dot_f32
   {
-    const N = 1027;
-    const outOff = 64, wOff = 256, xOff = 8192;
-    const wArr = new Float32Array(N);
-    const xArr = new Float32Array(N);
-    for (let i = 0; i < N; i++) {
-      wArr[i] = rng();
-      xArr[i] = rng();
-    }
+    const N = 1027, outOff = 64, wOff = 256, xOff = 8192;
+    const wArr = new Float32Array(N), xArr = new Float32Array(N);
+    for (let i = 0; i < N; i++) { wArr[i] = rng(); xArr[i] = rng(); }
     f32.set(wArr, wOff / 4);
     f32.set(xArr, xOff / 4);
-
     let refDot = 0;
     const t0 = performance.now();
     for (let it = 0; it < iters; it++) {
@@ -711,33 +725,20 @@ function main() {
       refDot = s;
     }
     const t1 = performance.now();
-    for (let it = 0; it < iters; it++) {
-      ex.asmie_vec_dot_f32_wasm(outOff, wOff, xOff, N);
-    }
+    for (let it = 0; it < iters; it++) ex.asmie_vec_dot_f32_wasm(ptr(outOff), ptr(wOff), ptr(xOff), ptr(N));
     const t2 = performance.now();
-    const got = dv.getFloat32(outOff, true);
-    report(
-      "asmie_vec_dot_f32_wasm",
-      `N=${N}`,
-      Math.abs(got - refDot),
-      ((t1 - t0) * 1000) / iters,
-      ((t2 - t1) * 1000) / iters,
-      1e-4
-    );
+    report("asmie_vec_dot_f32_wasm", `N=${N}`, Math.abs(dv.getFloat32(outOff, true) - refDot),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-4);
   }
 
-  // 2. gemv_f32 (M=131, K=259 -> exercises 4-row unroll + tail rows + K tail!)
+  // 2. gemv_f32
   {
-    const M = 131, K = 259;
-    const yOff = 64, xOff = 4096, wOff = 8192;
-    const wArr = new Float32Array(M * K);
-    const xArr = new Float32Array(K);
-    const yRef = new Float32Array(M);
+    const M = 131, K = 259, yOff = 64, xOff = 4096, wOff = 8192;
+    const wArr = new Float32Array(M * K), xArr = new Float32Array(K), yRef = new Float32Array(M);
     for (let i = 0; i < M * K; i++) wArr[i] = rng() * 0.5;
     for (let i = 0; i < K; i++) xArr[i] = rng();
     f32.set(wArr, wOff / 4);
     f32.set(xArr, xOff / 4);
-
     const t0 = performance.now();
     for (let it = 0; it < iters; it++) {
       for (let r = 0; r < M; r++) {
@@ -748,28 +749,17 @@ function main() {
       }
     }
     const t1 = performance.now();
-    for (let it = 0; it < iters; it++) {
-      ex.asmie_gemv_f32_wasm(yOff, wOff, xOff, M, K);
-    }
+    for (let it = 0; it < iters; it++) ex.asmie_gemv_f32_wasm(ptr(yOff), ptr(wOff), ptr(xOff), ptr(M), ptr(K));
     const t2 = performance.now();
-    const yGot = f32.subarray(yOff / 4, yOff / 4 + M);
-    report(
-      "asmie_gemv_f32_wasm",
-      `${M}x${K}`,
-      maxAbsDiff(yGot, yRef),
-      ((t1 - t0) * 1000) / iters,
-      ((t2 - t1) * 1000) / iters,
-      1e-4
-    );
+    report("asmie_gemv_f32_wasm", `${M}x${K}`, maxAbsDiff(f32.subarray(yOff / 4, yOff / 4 + M), yRef),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-4);
   }
 
-  // 3. vec_dot_q8_0_q8_0 (N=1024 -> 32 blocks x 34B, i32x4.dot_i16x8_s)
+  // 3. vec_dot_q8_0_q8_0
   {
-    const N = 1024, nb = N / 32;
-    const outOff = 64, wOff = 256, xOff = 4096;
+    const N = 1024, nb = N / 32, outOff = 64, wOff = 256, xOff = 4096;
     for (let b = 0; b < nb; b++) {
-      const wp = wOff + b * 34;
-      const xp = xOff + b * 34;
+      const wp = wOff + b * 34, xp = xOff + b * 34;
       dv.setUint16(wp, f32ToF16(0.05 + Math.abs(rng()) * 0.2), true);
       dv.setUint16(xp, f32ToF16(0.05 + Math.abs(rng()) * 0.2), true);
       for (let j = 0; j < 32; j++) {
@@ -777,14 +767,12 @@ function main() {
         dv.setInt8(xp + 2 + j, Math.round(rng() * 120));
       }
     }
-
     let refDot = 0;
     const t0 = performance.now();
     for (let it = 0; it < iters; it++) {
       let sum = 0;
       for (let b = 0; b < nb; b++) {
-        const wp = wOff + b * 34;
-        const xp = xOff + b * 34;
+        const wp = wOff + b * 34, xp = xOff + b * 34;
         let isum = 0;
         for (let j = 0; j < 32; j++) isum += dv.getInt8(wp + 2 + j) * dv.getInt8(xp + 2 + j);
         sum += isum * (f16ToF32(dv.getUint16(wp, true)) * f16ToF32(dv.getUint16(xp, true)));
@@ -792,27 +780,56 @@ function main() {
       refDot = sum;
     }
     const t1 = performance.now();
-    for (let it = 0; it < iters; it++) {
-      ex.asmie_vec_dot_q8_0_q8_0_wasm(outOff, wOff, xOff, N);
-    }
+    for (let it = 0; it < iters; it++) ex.asmie_vec_dot_q8_0_q8_0_wasm(ptr(outOff), ptr(wOff), ptr(xOff), ptr(N));
     const t2 = performance.now();
-    const got = dv.getFloat32(outOff, true);
-    report(
-      "asmie_vec_dot_q8_0_q8_0_wasm",
-      `N=${N}`,
-      Math.abs(got - refDot),
-      ((t1 - t0) * 1000) / iters,
-      ((t2 - t1) * 1000) / iters,
-      1e-3
-    );
+    report("asmie_vec_dot_q8_0_q8_0_wasm", `N=${N}`, Math.abs(dv.getFloat32(outOff, true) - refDot),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-3);
   }
 
-  // 4. gemv_tq1_58_lut (M=64, K=512 -> T-MAC 16x128 register-LUT via i8x16.swizzle!)
+  // 4. vec_dot_q4_0_q8_0 (18B Q4_0 split-half nibble blocks x 34B Q8_0 blocks)
+  {
+    const N = 1024, nb = N / 32, outOff = 64, wOff = 256, xOff = 4096;
+    for (let b = 0; b < nb; b++) {
+      const wp = wOff + b * 18, xp = xOff + b * 34;
+      dv.setUint16(wp, f32ToF16(0.05 + Math.abs(rng()) * 0.25), true);
+      dv.setUint16(xp, f32ToF16(0.05 + Math.abs(rng()) * 0.25), true);
+      for (let j = 0; j < 16; j++) {
+        const lo = Math.floor((rng() + 1) * 7.99) & 0x0f;
+        const hi = Math.floor((rng() + 1) * 7.99) & 0x0f;
+        u8[wp + 2 + j] = lo | (hi << 4);
+      }
+      for (let j = 0; j < 32; j++) {
+        dv.setInt8(xp + 2 + j, Math.round(rng() * 120));
+      }
+    }
+    let refDot = 0;
+    const t0 = performance.now();
+    for (let it = 0; it < iters; it++) {
+      let sum = 0;
+      for (let b = 0; b < nb; b++) {
+        const wp = wOff + b * 18, xp = xOff + b * 34;
+        let isum = 0;
+        for (let j = 0; j < 16; j++) {
+          const qb = u8[wp + 2 + j];
+          const wlo = (qb & 0x0f) - 8;
+          const whi = (qb >>> 4) - 8;
+          isum += wlo * dv.getInt8(xp + 2 + j) + whi * dv.getInt8(xp + 18 + j);
+        }
+        sum += isum * (f16ToF32(dv.getUint16(wp, true)) * f16ToF32(dv.getUint16(xp, true)));
+      }
+      refDot = sum;
+    }
+    const t1 = performance.now();
+    for (let it = 0; it < iters; it++) ex.asmie_vec_dot_q4_0_q8_0_wasm(ptr(outOff), ptr(wOff), ptr(xOff), ptr(N));
+    const t2 = performance.now();
+    report("asmie_vec_dot_q4_0_q8_0_wasm", `N=${N}`, Math.abs(dv.getFloat32(outOff, true) - refDot),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-3);
+  }
+
+  // 5. gemv_tq1_58_lut (i8x16.swizzle T-MAC 16x128 tiles)
   {
     const M = 64, K = 512, nb = K / 128, strips = M / 16;
     const yOff = 64, lutOff = 4096, tileOff = 16384;
-
-    // Build activation LUT blocks (1056B each)
     for (let kb = 0; kb < nb; kb++) {
       const lp = lutOff + kb * 1056;
       const q = new Int8Array(128);
@@ -824,14 +841,10 @@ function main() {
         for (let e = 0; e < 16; e++) dv.setInt8(lp + p * 16 + e, tbl[e]);
       }
     }
-
-    // Build pre-packed 16x128 tiles (544B each)
     for (let st = 0; st < strips; st++) {
       for (let kb = 0; kb < nb; kb++) {
         const tp = tileOff + (st * nb + kb) * 544;
-        for (let r = 0; r < 16; r++) {
-          dv.setUint16(tp + r * 2, f32ToF16(0.1 + Math.abs(rng()) * 0.4), true);
-        }
+        for (let r = 0; r < 16; r++) dv.setUint16(tp + r * 2, f32ToF16(0.1 + Math.abs(rng()) * 0.4), true);
         for (let g = 0; g < 16; g++) {
           for (let b = 0; b < 32; b++) {
             const lo = Math.floor((rng() + 1) * 4.49) % 9;
@@ -841,66 +854,43 @@ function main() {
         }
       }
     }
-
     const yRef = new Float32Array(M);
     const t0 = performance.now();
     for (let it = 0; it < iters; it++) {
       yRef.fill(0);
       for (let st = 0; st < strips; st++) {
         for (let kb = 0; kb < nb; kb++) {
-          const tp = tileOff + (st * nb + kb) * 544;
-          const lp = lutOff + kb * 1056;
+          const tp = tileOff + (st * nb + kb) * 544, lp = lutOff + kb * 1056;
           const dx = dv.getFloat32(lp + 1024, true);
           const acc = new Int32Array(16);
           for (let g = 0; g < 16; g++) {
-            const qbase = tp + 32 + g * 32;
-            const lbase = lp + g * 64;
+            const qbase = tp + 32 + g * 32, lbase = lp + g * 64;
             for (let r = 0; r < 16; r++) {
-              const b0 = u8[qbase + r];
-              const b1 = u8[qbase + 16 + r];
+              const b0 = u8[qbase + r], b1 = u8[qbase + 16 + r];
               acc[r] += dv.getInt8(lbase + 0 + (b0 & 0x0f));
               acc[r] += dv.getInt8(lbase + 16 + (b1 & 0x0f));
               acc[r] += dv.getInt8(lbase + 32 + (b0 >>> 4));
               acc[r] += dv.getInt8(lbase + 48 + (b1 >>> 4));
             }
           }
-          for (let r = 0; r < 16; r++) {
-            yRef[st * 16 + r] += acc[r] * f16ToF32(dv.getUint16(tp + r * 2, true)) * dx;
-          }
+          for (let r = 0; r < 16; r++) yRef[st * 16 + r] += acc[r] * f16ToF32(dv.getUint16(tp + r * 2, true)) * dx;
         }
       }
     }
     const t1 = performance.now();
-    for (let it = 0; it < iters; it++) {
-      ex.asmie_gemv_tq1_58_lut_wasm(yOff, tileOff, lutOff, M, K);
-    }
+    for (let it = 0; it < iters; it++) ex.asmie_gemv_tq1_58_lut_wasm(ptr(yOff), ptr(tileOff), ptr(lutOff), ptr(M), ptr(K));
     const t2 = performance.now();
-    const yGot = f32.subarray(yOff / 4, yOff / 4 + M);
-    report(
-      "asmie_gemv_tq1_58_lut_wasm",
-      `${M}x${K}`,
-      maxAbsDiff(yGot, yRef),
-      ((t1 - t0) * 1000) / iters,
-      ((t2 - t1) * 1000) / iters,
-      1e-3
-    );
+    report("asmie_gemv_tq1_58_lut_wasm", `${M}x${K}`, maxAbsDiff(f32.subarray(yOff / 4, yOff / 4 + M), yRef),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-3);
   }
 
-  // 5. rmsnorm_f32 (N=1027 -> exercises 4-wide SIMD + tail!)
+  // 6. rmsnorm_f32
   {
-    const N = 1027;
-    const outOff = 64, xOff = 8192, wOff = 16384;
-    const xArr = new Float32Array(N);
-    const wArr = new Float32Array(N);
-    const oRef = new Float32Array(N);
-    for (let i = 0; i < N; i++) {
-      xArr[i] = rng() * 2.0;
-      wArr[i] = 0.8 + rng() * 0.4;
-    }
+    const N = 1027, outOff = 64, xOff = 8192, wOff = 16384, eps = 1e-5;
+    const xArr = new Float32Array(N), wArr = new Float32Array(N), oRef = new Float32Array(N);
+    for (let i = 0; i < N; i++) { xArr[i] = rng() * 2.0; wArr[i] = 0.8 + rng() * 0.4; }
     f32.set(xArr, xOff / 4);
     f32.set(wArr, wOff / 4);
-
-    const eps = 1e-5;
     const t0 = performance.now();
     for (let it = 0; it < iters; it++) {
       let ss = 0;
@@ -909,64 +899,84 @@ function main() {
       for (let i = 0; i < N; i++) oRef[i] = xArr[i] * inv * wArr[i];
     }
     const t1 = performance.now();
-    for (let it = 0; it < iters; it++) {
-      ex.asmie_rmsnorm_f32_wasm(outOff, xOff, wOff, N, eps);
-    }
+    for (let it = 0; it < iters; it++) ex.asmie_rmsnorm_f32_wasm(ptr(outOff), ptr(xOff), ptr(wOff), ptr(N), eps);
     const t2 = performance.now();
-    const oGot = f32.subarray(outOff / 4, outOff / 4 + N);
-    report(
-      "asmie_rmsnorm_f32_wasm",
-      `N=${N}`,
-      maxAbsDiff(oGot, oRef),
-      ((t1 - t0) * 1000) / iters,
-      ((t2 - t1) * 1000) / iters,
-      1e-5
-    );
+    report("asmie_rmsnorm_f32_wasm", `N=${N}`, maxAbsDiff(f32.subarray(outOff / 4, outOff / 4 + N), oRef),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-5);
   }
 
-  // 6. swiglu_f32 (N=1027 -> exercises 4-wide Cody-Waite degree-6 expf + tail!)
+  // 7. swiglu_f32
   {
-    const N = 1027;
-    const outOff = 64, gOff = 8192, uOff = 16384;
-    const gArr = new Float32Array(N);
-    const uArr = new Float32Array(N);
-    const oRef = new Float32Array(N);
-    for (let i = 0; i < N; i++) {
-      gArr[i] = rng() * 6.0;
-      uArr[i] = rng() * 2.0;
-    }
-    gArr[0] = -100.0; // Underflow flush check
+    const N = 1027, outOff = 64, gOff = 8192, uOff = 16384;
+    const gArr = new Float32Array(N), uArr = new Float32Array(N), oRef = new Float32Array(N);
+    for (let i = 0; i < N; i++) { gArr[i] = rng() * 6.0; uArr[i] = rng() * 2.0; }
+    gArr[0] = -100.0;
     f32.set(gArr, gOff / 4);
     f32.set(uArr, uOff / 4);
-
     const t0 = performance.now();
     for (let it = 0; it < iters; it++) {
       for (let i = 0; i < N; i++) {
         const g = gArr[i];
-        const s = g < -88.0 ? 0.0 : g / (1.0 + Math.exp(-g));
-        oRef[i] = s * uArr[i];
+        oRef[i] = (g < -88.0 ? 0.0 : g / (1.0 + Math.exp(-g))) * uArr[i];
       }
     }
     const t1 = performance.now();
-    for (let it = 0; it < iters; it++) {
-      ex.asmie_swiglu_f32_wasm(outOff, gOff, uOff, N);
-    }
+    for (let it = 0; it < iters; it++) ex.asmie_swiglu_f32_wasm(ptr(outOff), ptr(gOff), ptr(uOff), ptr(N));
     const t2 = performance.now();
-    const oGot = f32.subarray(outOff / 4, outOff / 4 + N);
-    report(
-      "asmie_swiglu_f32_wasm",
-      `N=${N}`,
-      maxAbsDiff(oGot, oRef),
-      ((t1 - t0) * 1000) / iters,
-      ((t2 - t1) * 1000) / iters,
-      1e-5
-    );
+    report("asmie_swiglu_f32_wasm", `N=${N}`, maxAbsDiff(f32.subarray(outOff / 4, outOff / 4 + N), oRef),
+      ((t1 - t0) * 1000) / iters, ((t2 - t1) * 1000) / iters, 1e-5);
   }
 
+  return allPass;
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  let wat32Path = DEFAULT_WAT32;
+  let wat64Path = DEFAULT_WAT64;
+  let emitPath = null;
+  let iters = 150;
+  let skipWasm64 = false;
+
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "-h" || args[i] === "--help") {
+      console.log(
+        "ASMIE Example 12: Live WebAssembly SIMD128 (WASM32 + WASM64 Memory64) Verifier\n\n" +
+          "Usage: node examples/12_wasm_browser_node/run_wasm_simd.mjs [options]\n\n" +
+          "Options:\n" +
+          "  --wat <path>         Path to WASM32 WAT (default: src/kernels/wasm/wasm_simd128.wat)\n" +
+          "  --wat64 <path>       Path to WASM64 WAT (default: src/kernels/wasm/wasm64_simd128.wat)\n" +
+          "  --skip-wasm64        Skip Memory64 verification\n" +
+          "  --emit-wasm <path>   Optional path to write assembled WASM32 binary\n" +
+          "  --iters <N>          Benchmark iterations per kernel (default: 150)\n" +
+          "  -h, --help           Show this help message"
+      );
+      return 0;
+    } else if (args[i] === "--wat" && i + 1 < args.length) {
+      wat32Path = args[++i];
+    } else if (args[i] === "--wat64" && i + 1 < args.length) {
+      wat64Path = args[++i];
+    } else if (args[i] === "--skip-wasm64") {
+      skipWasm64 = true;
+    } else if (args[i] === "--emit-wasm" && i + 1 < args.length) {
+      emitPath = args[++i];
+    } else if (args[i] === "--iters" && i + 1 < args.length) {
+      iters = Math.max(1, parseInt(args[++i], 10));
+    }
+  }
+
+  const pass32 = verifyModule("WASM32 SIMD128", wat32Path, false, iters, emitPath);
+  let pass64 = true;
+  if (!skipWasm64 && fs.existsSync(wat64Path)) {
+    pass64 = verifyModule("WASM64 Memory64 SIMD128", wat64Path, true, iters, null);
+  }
+
+  const ok = pass32 && pass64;
   console.log(
-    `\n[DONE] WebAssembly SIMD128 verification: ${allPass ? "ALL 6 EXPORTS PASSED!" : "FAILED"}`
+    `\n[DONE] WebAssembly SIMD128 verification (WASM32 + WASM64 Memory64): ` +
+      `${ok ? "ALL 14 EXPORTS PASSED!" : "FAILED"}`
   );
-  return allPass ? 0 : 1;
+  return ok ? 0 : 1;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {

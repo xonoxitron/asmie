@@ -89,3 +89,29 @@ ASMIE_0.1 {
     local:
         *;
 };
+
+ASMIE_0.2 {
+    global:
+        /* asmie_platform.h (v0.2.0) */
+        asmie_cpu_check_isa;
+        asmie_secure_zero;
+        asmie_ct_memeq;
+        asmie_sha256;
+        asmie_hmac_sha256;
+        asmie_io_sha256;
+        asmie_sha256_hex;
+        asmie_sandbox_lock;
+
+        /* asmie_kernels.h (v0.2.0) */
+        asmie_kernels_init_checked;
+
+        /* asmie_model.h (v0.2.0) */
+        asmie_grammar_init_json;
+        asmie_grammar_init_enum;
+        asmie_grammar_reset;
+        asmie_grammar_filter_logits;
+        asmie_grammar_accept_token;
+        asmie_ctx_zeroize;
+        asmie_ctx_get_profile;
+        asmie_ctx_reset_profile;
+} ASMIE_0.1;

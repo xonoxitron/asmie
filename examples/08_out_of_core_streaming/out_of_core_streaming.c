@@ -1,6 +1,6 @@
 /*
  * ASMIE - Assembly Inference Engine
- * Example 08: Out-of-Core Layer Streaming (70B–671B+ Oversized Model Pattern)
+ * Example 08: Out-of-Core Layer Streaming (70B-671B+ Oversized Model Pattern)
  *
  * Demonstrates running models larger than available RAM:
  *   - Opens the same checkpoint in BOTH:

@@ -7,7 +7,7 @@
  *
  * Memory layout (asmie_barrier_t, 128B):
  *   +0  : volatile uint32_t count (Cacheline 0)
- *   +64 : volatile uint32_t gen   (Cacheline 1 — prevents MESI false sharing)
+ *   +64 : volatile uint32_t gen   (Cacheline 1: prevents MESI false sharing)
  *
  * Uses TSO-ordered snapshot of `gen`, atomic `lock xadd` arrival increment,
  * `pause` spin-wait for SMT/power efficiency, and store-ordered generation flip.

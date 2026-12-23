@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# ASMIE (Assembly Inference Engine) — Zero-Stress POSIX Installer
+# ASMIE (Assembly Inference Engine) - Zero-Stress POSIX Installer
 #
 # Auto-detects OS, CPU ISA, compiler & core count, builds optimized libasmie.a,
 # libasmie.{so,dylib,dll}, and asmie-cli, verifies the test suite, and installs
@@ -32,7 +32,7 @@ trap cleanup EXIT HUP INT TERM
 
 usage() {
     cat << 'EOF'
-ASMIE — Zero-Stress POSIX Installer (Linux / macOS / BSD / MSYS2)
+ASMIE - Zero-Stress POSIX Installer (Linux / macOS / BSD / MSYS2)
 
 Usage:
   ./scripts/install.sh [OPTIONS]

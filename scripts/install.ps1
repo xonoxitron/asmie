@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    ASMIE (Assembly Inference Engine) — Zero-Stress Windows PowerShell Installer.
+    ASMIE (Assembly Inference Engine) - Zero-Stress Windows PowerShell Installer.
 
 .DESCRIPTION
     Auto-detects CMake, Ninja, MinGW-w64 (Win64 hand-written x86_64 assembly!),

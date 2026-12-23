@@ -18,7 +18,12 @@
  */
 
 #ifndef _WIN32
-#  define _POSIX_C_SOURCE 200809L
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  if !defined(_XOPEN_SOURCE) && (_POSIX_C_SOURCE < 200809L)
+#    define _XOPEN_SOURCE 600
+#  endif
 #endif
 
 #include "asmie/asmie.h"

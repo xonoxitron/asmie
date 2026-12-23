@@ -15,8 +15,10 @@
  *      & 64 KiB body caps -> 413 Payload Too Large, strict CL/TE smuggling rejection -> 400
  *   4. Per-IP sliding-window rate limiter (--rate-limit req/min) -> 429 + Retry-After
  *   5. Hard --max-tokens-cap (default 512), security headers (nosniff, no-store, DENY),
- *      and RFC 8259 safe JSON escaping
- *   6. Live loopback `--selftest` asserting 200 (all 4 endpoints + SSE), 401, 400, 413 & 429!
+ *      opt-in Linux OS sandbox (`--sandbox`), OpenAI `response_format: {"type":"json_object"}`
+ *      constrained decoding (`asmie_grammar_init_json`), and safe JSON escaping
+ *   6. Live loopback `--selftest` asserting 200 (all 4 endpoints + SSE + json_object),
+ *      401, 400, 413 & 429!
  *
  * Build:
  *   gcc -std=c99 -O3 -Wall -Wextra -Werror -pedantic -Wshadow \
@@ -24,7 +26,9 @@
  *       -lm -lpthread -o build/native/examples/http_server
  */
 
-#define _POSIX_C_SOURCE 200809L
+#ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "asmie/asmie.h"
 
@@ -503,12 +507,50 @@ static int on_http_token(int32_t token_id, const char *piece,
     return 0;
 }
 
+/* Parse optional OpenAI `response_format: {"type": "json_object" | "text"}`.
+ * Returns: 0 = not present or "text", 1 = "json_object", -1 = invalid/unsupported. */
+static int json_get_response_format_json(const char *body) {
+    const char *rf = json_find_key(body, body + strlen(body), "response_format");
+    if (!rf) return 0;
+    if (*rf != '{') return -1;
+    const char *p = rf;
+    int depth = 0;
+    int in_str = 0;
+    while (*p != '\0') {
+        if (*p == '"' && (p == rf || p[-1] != '\\')) {
+            in_str = !in_str;
+        } else if (!in_str) {
+            if (*p == '{') depth++;
+            else if (*p == '}') {
+                depth--;
+                if (depth == 0) { p++; break; }
+            }
+        }
+        p++;
+    }
+    if (depth != 0) return -1;
+    const char *tv = json_find_key(rf, p, "type");
+    if (!tv || *tv != '"') return -1;
+    char tval[64] = "";
+    if (!json_parse_string(tv, tval, sizeof(tval))) return -1;
+    if (strcmp(tval, "json_object") == 0) return 1;
+    if (strcmp(tval, "text") == 0) return 0;
+    return -1;
+}
+
 static void handle_generation_route(srv_state_t *srv, int client_fd,
                                     const char *body, int is_chat) {
     char     prompt[2048] = "";
     uint32_t max_tokens   = 16U;
     float    temperature  = 0.0f;
     int      is_stream    = 0;
+    int      rf_json      = json_get_response_format_json(body);
+
+    if (rf_json < 0) {
+        send_http_json(client_fd, 400, "Bad Request",
+                       "{\"error\":{\"message\":\"Unsupported response_format.type (expected text or json_object)\"}}");
+        return;
+    }
 
     if (is_chat) {
         if (!json_extract_chat_prompt(body, prompt, sizeof(prompt))) {
@@ -567,12 +609,20 @@ static void handle_generation_route(srv_state_t *srv, int client_fd,
     hc.accum_buf = accum;
     hc.accum_cap = is_stream ? 0U : 16384U;
 
+    asmie_grammar_t json_gram;
+    memset(&json_gram, 0, sizeof(json_gram));
+
     asmie_gen_params_t gp = asmie_gen_default_params();
     gp.max_new_tokens      = max_tokens;
     gp.sampler.temperature = temperature;
     gp.sampler.seed        = UINT64_C(42);
     gp.on_token            = on_http_token;
     gp.user_ctx            = &hc;
+    if (rf_json == 1) {
+        (void)asmie_grammar_init_json(&json_gram);
+        gp.sampler.grammar     = &json_gram;
+        gp.sampler.grammar_tok = &srv->model->tokenizer;
+    }
 
     size_t prompt_len = strlen(prompt);
     if (srv->ctx->kv.sink_len == 0U && srv->ctx->kv.max_seq_len > 8U &&
@@ -981,12 +1031,12 @@ static int run_selftest(srv_state_t *srv) {
 
     if (!resp) return 0;
 
-    /* Configure deterministic auth key & tight 9-req/min rate limit so check 10 proves 429! */
+    /* Configure deterministic auth key & tight 10-req/min rate limit so check 11 proves 429! */
     const char *test_key = (srv->api_key && srv->api_key[0] != '\0')
                                ? srv->api_key
                                : "asmie-selftest-secret-key";
     srv->api_key        = test_key;
-    srv->rate_limit_rpm = 9U;
+    srv->rate_limit_rpm = 10U;
 
     if (pthread_create(&th, NULL, server_loop_thread, srv) != 0) {
         free(resp);
@@ -1004,10 +1054,10 @@ static int run_selftest(srv_state_t *srv) {
         !strstr(resp, "\"status\":\"ok\"") ||
         !strstr(resp, "X-Content-Type-Options: nosniff") ||
         !strstr(resp, "X-Frame-Options: DENY")) {
-        fprintf(stderr, "  [FAIL 1/10] GET /health failed:\n%s\n", resp);
+        fprintf(stderr, "  [FAIL 1/11] GET /health failed:\n%s\n", resp);
         all_ok = 0;
     } else {
-        printf("  [PASS  1/10] GET  /health -> HTTP 200 OK + security headers\n");
+        printf("  [PASS  1/11] GET  /health -> HTTP 200 OK + security headers\n");
     }
 
     /* 2. GET /v1/models with wrong Bearer token -> 401 Unauthorized */
@@ -1016,10 +1066,10 @@ static int run_selftest(srv_state_t *srv) {
                               "Authorization: Bearer wrong-token\r\nConnection: close\r\n\r\n",
                               resp, HTTP_MAX_RESP_BYTES) ||
         !strstr(resp, "HTTP/1.1 401 Unauthorized")) {
-        fprintf(stderr, "  [FAIL 2/10] Bad Bearer auth expected 401:\n%s\n", resp);
+        fprintf(stderr, "  [FAIL 2/11] Bad Bearer auth expected 401:\n%s\n", resp);
         all_ok = 0;
     } else {
-        printf("  [PASS  2/10] GET  /v1/models (bad Bearer) -> HTTP 401 Unauthorized\n");
+        printf("  [PASS  2/11] GET  /v1/models (bad Bearer) -> HTTP 401 Unauthorized\n");
     }
 
     /* 3. GET /v1/models with valid Bearer token -> 200 OK */
@@ -1032,10 +1082,10 @@ static int run_selftest(srv_state_t *srv) {
         if (!http_client_exchange(srv->bound_port, req, resp, HTTP_MAX_RESP_BYTES) ||
             !strstr(resp, "HTTP/1.1 200 OK") ||
             !strstr(resp, "\"object\":\"list\"")) {
-            fprintf(stderr, "  [FAIL 3/10] GET /v1/models (valid auth) failed:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 3/11] GET /v1/models (valid auth) failed:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  3/10] GET  /v1/models (valid Bearer) -> HTTP 200 OK\n");
+            printf("  [PASS  3/11] GET  /v1/models (valid Bearer) -> HTTP 200 OK\n");
         }
     }
 
@@ -1046,10 +1096,10 @@ static int run_selftest(srv_state_t *srv) {
             "Content-Length: 5\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello";
         if (!http_client_exchange(srv->bound_port, smug, resp, HTTP_MAX_RESP_BYTES) ||
             !strstr(resp, "HTTP/1.1 400 Bad Request")) {
-            fprintf(stderr, "  [FAIL 4/10] Duplicate Content-Length expected 400:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 4/11] Duplicate Content-Length expected 400:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  4/10] POST (duplicate Content-Length smuggling) -> HTTP 400 Bad Request\n");
+            printf("  [PASS  4/11] POST (duplicate Content-Length smuggling) -> HTTP 400 Bad Request\n");
         }
     }
 
@@ -1060,10 +1110,10 @@ static int run_selftest(srv_state_t *srv) {
             "Content-Length: 999999\r\nConnection: close\r\n\r\n";
         if (!http_client_exchange(srv->bound_port, big, resp, HTTP_MAX_RESP_BYTES) ||
             !strstr(resp, "HTTP/1.1 413 Payload Too Large")) {
-            fprintf(stderr, "  [FAIL 5/10] Oversized body expected 413:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 5/11] Oversized body expected 413:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  5/10] POST (Content-Length 999999 > 64 KiB) -> HTTP 413 Payload Too Large\n");
+            printf("  [PASS  5/11] POST (Content-Length 999999 > 64 KiB) -> HTTP 413 Payload Too Large\n");
         }
     }
 
@@ -1080,10 +1130,10 @@ static int run_selftest(srv_state_t *srv) {
         if (!http_client_exchange(srv->bound_port, req, resp, HTTP_MAX_RESP_BYTES) ||
             !strstr(resp, "HTTP/1.1 200 OK") ||
             !strstr(resp, "\"object\":\"text_completion\"")) {
-            fprintf(stderr, "  [FAIL 6/10] POST /v1/completions (JSON) failed:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 6/11] POST /v1/completions (JSON) failed:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  6/10] POST /v1/completions (JSON) -> HTTP 200 OK\n");
+            printf("  [PASS  6/11] POST /v1/completions (JSON) -> HTTP 200 OK\n");
         }
     }
 
@@ -1102,10 +1152,10 @@ static int run_selftest(srv_state_t *srv) {
             !strstr(resp, "text/event-stream") ||
             !strstr(resp, "data: {\"id\":\"cmpl-") ||
             !strstr(resp, "data: [DONE]")) {
-            fprintf(stderr, "  [FAIL 7/10] POST /v1/completions (SSE) failed:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 7/11] POST /v1/completions (SSE) failed:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  7/10] POST /v1/completions (SSE stream:true) -> HTTP 200 + [DONE]\n");
+            printf("  [PASS  7/11] POST /v1/completions (SSE stream:true) -> HTTP 200 + [DONE]\n");
         }
     }
 
@@ -1125,10 +1175,10 @@ static int run_selftest(srv_state_t *srv) {
             !strstr(resp, "HTTP/1.1 200 OK") ||
             !strstr(resp, "\"object\":\"chat.completion\"") ||
             !strstr(resp, "\"role\":\"assistant\"")) {
-            fprintf(stderr, "  [FAIL 8/10] POST /v1/chat/completions (JSON) failed:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 8/11] POST /v1/chat/completions (JSON) failed:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  8/10] POST /v1/chat/completions (JSON) -> HTTP 200 OK\n");
+            printf("  [PASS  8/11] POST /v1/chat/completions (JSON) -> HTTP 200 OK\n");
         }
     }
 
@@ -1149,23 +1199,46 @@ static int run_selftest(srv_state_t *srv) {
             !strstr(resp, "text/event-stream") ||
             !strstr(resp, "\"object\":\"chat.completion.chunk\"") ||
             !strstr(resp, "data: [DONE]")) {
-            fprintf(stderr, "  [FAIL 9/10] POST /v1/chat/completions (SSE) failed:\n%s\n", resp);
+            fprintf(stderr, "  [FAIL 9/11] POST /v1/chat/completions (SSE) failed:\n%s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  9/10] POST /v1/chat/completions (SSE stream:true) -> HTTP 200 + [DONE]\n");
+            printf("  [PASS  9/11] POST /v1/chat/completions (SSE stream:true) -> HTTP 200 + [DONE]\n");
         }
     }
 
-    /* 10. 10th request in <60s (rate_limit=9) -> 429 Too Many Requests + Retry-After */
+    /* 10. POST /v1/chat/completions with response_format={"type":"json_object"} -> 200 OK */
+    {
+        const char *body =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Return JSON:\"}],"
+            "\"response_format\":{\"type\":\"json_object\"},"
+            "\"max_tokens\":8,\"temperature\":0,\"stream\":false}";
+        char req[1024];
+        (void)snprintf(req, sizeof(req),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Authorization: Bearer %s\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n"
+                       "Connection: close\r\n\r\n%s",
+                       test_key, strlen(body), body);
+        if (!http_client_exchange(srv->bound_port, req, resp, HTTP_MAX_RESP_BYTES) ||
+            !strstr(resp, "HTTP/1.1 200 OK") ||
+            !strstr(resp, "\"object\":\"chat.completion\"")) {
+            fprintf(stderr, "  [FAIL 10/11] POST /v1/chat/completions (json_object) failed:\n%s\n", resp);
+            all_ok = 0;
+        } else {
+            printf("  [PASS 10/11] POST /v1/chat/completions (response_format:json_object) -> HTTP 200 OK\n");
+        }
+    }
+
+    /* 11. 11th request in <60s (rate_limit=10) -> 429 Too Many Requests + Retry-After */
     if (!http_client_exchange(srv->bound_port,
                               "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                               resp, HTTP_MAX_RESP_BYTES) ||
         !strstr(resp, "HTTP/1.1 429 Too Many Requests") ||
         !strstr(resp, "Retry-After:")) {
-        fprintf(stderr, "  [FAIL 10/10] Per-IP rate limit expected 429 + Retry-After:\n%s\n", resp);
+        fprintf(stderr, "  [FAIL 11/11] Per-IP rate limit expected 429 + Retry-After:\n%s\n", resp);
         all_ok = 0;
     } else {
-        printf("  [PASS 10/10] Per-IP sliding-window limit -> HTTP 429 Too Many Requests + Retry-After\n");
+        printf("  [PASS 11/11] Per-IP sliding-window limit -> HTTP 429 Too Many Requests + Retry-After\n");
     }
 
     srv_request_stop(srv);
@@ -1205,8 +1278,10 @@ static void print_help(const char *prog) {
         "  --api-key <secret>        Bearer token auth (or set ASMIE_API_KEY env var)\n"
         "  --rate-limit <N>          Max requests/min per IP; 0 = disabled (default: 60)\n"
         "  --max-tokens-cap <N>      Hard ceiling on max_tokens per request (default: 512)\n"
+        "  --sandbox                 Apply opt-in Linux OS sandbox after model load & bind()\n"
+        "  --sandbox-strict          Fail if OS kernel lacks seccomp/Landlock\n"
         "  -t, --threads <N>         Worker threads; 0 = auto (default: 0)\n"
-        "  --selftest                Run live loopback security & OpenAI SSE self-test\n"
+        "  --selftest                Run live loopback security, JSON-mode & SSE self-test\n"
         "  -h, --help                Show this help message\n",
         prog);
 }
@@ -1219,6 +1294,8 @@ int main(int argc, char **argv) {
     uint32_t    rate_limit_rpm = 60U;
     uint32_t    max_tokens_cap = 512U;
     uint32_t    n_threads      = 0U;
+    int         use_sandbox    = 0;
+    int         sandbox_strict = 0;
     int         selftest       = 0;
     int         arg_i;
 
@@ -1253,6 +1330,11 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: invalid --threads\n");
                 return 2;
             }
+        } else if (strcmp(a, "--sandbox") == 0) {
+            use_sandbox = 1;
+        } else if (strcmp(a, "--sandbox-strict") == 0) {
+            use_sandbox    = 1;
+            sandbox_strict = 1;
         } else if (strcmp(a, "--selftest") == 0) {
             selftest = 1;
         } else {
@@ -1359,6 +1441,30 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (use_sandbox) {
+        asmie_sandbox_cfg_t scfg;
+        asmie_sandbox_status_t sstat;
+        memset(&scfg, 0, sizeof(scfg));
+        memset(&sstat, 0, sizeof(sstat));
+        scfg.flags = ASMIE_SANDBOX_ALLOW_STDOUT | ASMIE_SANDBOX_ALLOW_NET_SERVER;
+        if (selftest) scfg.flags |= ASMIE_SANDBOX_ALLOW_NET_CLIENT;
+        if (sandbox_strict) scfg.flags |= ASMIE_SANDBOX_STRICT;
+        asmie_status_t sst = asmie_sandbox_lock(&scfg, &sstat);
+        if (sst != ASMIE_OK) {
+            if (sandbox_strict || sst != ASMIE_ERR_UNSUPPORTED) {
+                fprintf(stderr, "Error: asmie_sandbox_lock failed: %s\n", asmie_status_str(sst));
+                (void)close(sfd);
+                asmie_ctx_destroy(ctx);
+                asmie_model_free(&model);
+                return 1;
+            }
+            fprintf(stderr, "[SANDBOX] unsupported on this platform; continuing\n");
+        } else {
+            printf("[SANDBOX] OS confinement active (layers=0x%x)\n",
+                   (unsigned)sstat.active_layers);
+        }
+    }
+
     srv_state_t *srv = (srv_state_t *)calloc(1U, sizeof(*srv));
     if (!srv) {
         fprintf(stderr, "Error: out of memory allocating server state\n");
@@ -1383,7 +1489,7 @@ int main(int argc, char **argv) {
     if (selftest) {
         rc = run_selftest(srv) ? 0 : 1;
         printf("[SELFTEST] %s\n",
-               (rc == 0) ? "ALL 10 SECURITY & OPENAI SSE CHECKS PASSED!" : "FAILED");
+               (rc == 0) ? "ALL 11 SECURITY, JSON-MODE & OPENAI SSE CHECKS PASSED!" : "FAILED");
     } else {
         printf("ASMIE Hardened OpenAI HTTP/1.1 Server on http://%s:%u\n",
                host_addr, (unsigned)srv->bound_port);

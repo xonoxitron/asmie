@@ -40,7 +40,7 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native test
 
-      - name: Build & live-test all 12 production examples (C99, C++17, Python, Node.js WASM SIMD128)
+      - name: Build & live-test all 14 production examples (C99, C++17, Python, Node.js WASM32+WASM64 SIMD128)
         run: |
           make PROFILE=native examples
           make PROFILE=native test-examples
@@ -85,8 +85,11 @@ jobs:
           import asmie
           info = asmie.cpu_info()
           print('Python ctypes loaded libasmie.so OK ->', info)
+          assert asmie.__version__ == '0.2.0'
           assert info.num_cores >= 1
           assert (info.isa_flags & asmie.ISA_PORTABLE) != 0
+          ok, missing = asmie.check_isa(asmie.ISA_PORTABLE)
+          assert ok and missing == 0
           "
 
       - name: Verify make install & uninstall into isolated prefix

@@ -74,10 +74,119 @@ static void wr_u64(uint8_t *p, uint64_t v) {
     wr_u32(p + 4, (uint32_t)(v >> 32));
 }
 
+/* ============================================================================
+ * Deterministic Crash-Shrinking Minimizer (Delta-Debugging + Byte-Zeroing)
+ * ============================================================================ */
+
+typedef int (*fuzz_pred_fn)(const uint8_t *buf, size_t len, const void *ctx);
+
+/*
+ * Deterministically shrinks a failing/triggering payload `buf[0..len)` in-place:
+ *   1. Power-of-two chunk deletion (`chunk = len/2` down to `1`)
+ *   2. Single-byte zeroing pass to strip non-essential byte values
+ * Returns minimized length (<= len), bounded by `max_evals` predicate calls.
+ */
+static size_t fuzz_shrink_repro(uint8_t *buf, size_t len,
+                                fuzz_pred_fn pred, const void *ctx,
+                                size_t max_evals) {
+    if (buf == NULL || len <= 1U || pred == NULL) {
+        return len;
+    }
+    uint8_t *tmp = (uint8_t *)malloc(len);
+    if (tmp == NULL) {
+        return len;
+    }
+
+    size_t evals = 0U;
+    size_t cur_len = len;
+
+    /* Pass 1: Binary-granularity chunk deletion (ddmin) */
+    for (size_t chunk = cur_len / 2U; chunk >= 1U && evals < max_evals; chunk /= 2U) {
+        size_t pos = 0U;
+        while (pos + chunk <= cur_len && cur_len > 1U && evals < max_evals) {
+            size_t cand_len = cur_len - chunk;
+            if (cand_len == 0U) {
+                break;
+            }
+            if (pos > 0U) {
+                memcpy(tmp, buf, pos);
+            }
+            if (pos + chunk < cur_len) {
+                memcpy(tmp + pos, buf + pos + chunk, cur_len - (pos + chunk));
+            }
+            evals++;
+            if (pred(tmp, cand_len, ctx) != 0) {
+                memcpy(buf, tmp, cand_len);
+                cur_len = cand_len;
+                /* Stay at same `pos` to greedily delete adjacent redundant chunks */
+            } else {
+                pos += chunk;
+            }
+        }
+    }
+
+    /* Pass 2: Single-byte zeroing pass for canonical minimal witness */
+    for (size_t i = 0U; i < cur_len && evals < max_evals; i++) {
+        if (buf[i] == 0U) {
+            continue;
+        }
+        uint8_t saved = buf[i];
+        buf[i] = 0U;
+        evals++;
+        if (pred(buf, cur_len, ctx) == 0) {
+            buf[i] = saved;
+        }
+    }
+
+    free(tmp);
+    return cur_len;
+}
+
+static void fuzz_dump_minimized(const char *label, const uint8_t *buf, size_t len) {
+    fprintf(stderr, "    [SHRINK] %s minimal reproducer (%zu bytes): ", label, len);
+    size_t show = (len < 64U) ? len : 64U;
+    for (size_t i = 0U; i < show; i++) {
+        fprintf(stderr, "%02x", (unsigned int)buf[i]);
+    }
+    if (len > show) {
+        fprintf(stderr, "...");
+    }
+    fprintf(stderr, "\n");
+}
+
+typedef struct fuzz_accept_ctx_s {
+    asmie_format_t fmt;
+    int            use_static_meta;
+} fuzz_accept_ctx_t;
+
+static int fuzz_unexpected_accept_pred(const uint8_t *buf, size_t len, const void *u) {
+    const fuzz_accept_ctx_t *fc = (const fuzz_accept_ctx_t *)u;
+    asmie_io_t io;
+    memset(&io, 0, sizeof(io));
+    if (asmie_io_from_memory(&io, buf, len,
+                             ASMIE_IO_FLAG_READONLY | ASMIE_IO_FLAG_XIP) != ASMIE_OK) {
+        return 0;
+    }
+    static uint8_t meta_buf[16384];
+    asmie_load_options_t opts = asmie_load_default_options();
+    opts.format     = fc->fmt;
+    opts.verify_crc = 1U;
+    if (fc->use_static_meta) {
+        opts.meta_buf       = meta_buf;
+        opts.meta_buf_bytes = sizeof(meta_buf);
+    }
+    asmie_model_t model;
+    memset(&model, 0, sizeof(model));
+    asmie_status_t st = asmie_model_load_io(&model, &io, &opts);
+    asmie_model_free(&model);
+    asmie_io_close(&io);
+    return (st == ASMIE_OK) ? 1 : 0;
+}
+
 /*
  * Feed an untrusted buffer to the requested loader (or AUTO) and assert:
  *   - No crash / ASan / UBSan
- *   - If `must_reject`, loader MUST return != ASMIE_OK
+ *   - If `must_reject`, loader MUST return != ASMIE_OK (and shrinks reproducer on failure!)
  *   - Always cleans up via asmie_model_free() & asmie_io_close() (0 leaks!)
  */
 static void fuzz_feed(const uint8_t *buf, size_t len, asmie_format_t fmt,
@@ -104,6 +213,18 @@ static void fuzz_feed(const uint8_t *buf, size_t len, asmie_format_t fmt,
     asmie_status_t st = asmie_model_load_io(&model, &io, &opts);
     if (must_reject) {
         CHECK_COND(st != ASMIE_OK, "[%s] malicious payload unexpectedly succeeded!", label);
+        if (st == ASMIE_OK && buf != NULL && len > 0U) {
+            uint8_t *copy = (uint8_t *)malloc(len);
+            if (copy != NULL) {
+                memcpy(copy, buf, len);
+                fuzz_accept_ctx_t fc;
+                fc.fmt             = fmt;
+                fc.use_static_meta = 0;
+                size_t min_len = fuzz_shrink_repro(copy, len, fuzz_unexpected_accept_pred, &fc, 512U);
+                fuzz_dump_minimized(label, copy, min_len);
+                free(copy);
+            }
+        }
     } else {
         g_run++;
     }
@@ -130,6 +251,18 @@ static void fuzz_feed_native_static(const uint8_t *buf, size_t len, const char *
     memset(&model, 0, sizeof(model));
     asmie_status_t st = asmie_model_load_io(&model, &io, &opts);
     CHECK_COND(st != ASMIE_OK, "[%s:static] malicious .asmie unexpectedly succeeded!", label);
+    if (st == ASMIE_OK && buf != NULL && len > 0U) {
+        uint8_t *copy = (uint8_t *)malloc(len);
+        if (copy != NULL) {
+            memcpy(copy, buf, len);
+            fuzz_accept_ctx_t fc;
+            fc.fmt             = ASMIE_FMT_ASMIE;
+            fc.use_static_meta = 1;
+            size_t min_len = fuzz_shrink_repro(copy, len, fuzz_unexpected_accept_pred, &fc, 512U);
+            fuzz_dump_minimized(label, copy, min_len);
+            free(copy);
+        }
+    }
     asmie_model_free(&model);
     asmie_io_close(&io);
 }
@@ -662,7 +795,7 @@ static void test_valid_file_mutations(void) {
         CHECK_COND(orig != NULL && sz > 64U, "Failed reading %s", path);
         if (!orig) continue;
 
-        /* Truncate at 8 points — EVERY truncated file MUST reject cleanly with 0 leaks! */
+        /* Truncate at 8 points: EVERY truncated file MUST reject cleanly with 0 leaks! */
         size_t cuts[8];
         cuts[0] = 1U;
         cuts[1] = 16U;
@@ -698,6 +831,86 @@ static void test_valid_file_mutations(void) {
     asmie_test_rm_rf(tdir);
 }
 
+/* ============================================================================
+ * 8. Deterministic Crash-Shrinking Minimizer Self-Test
+ * ============================================================================ */
+
+static int pred_contains_magic(const uint8_t *buf, size_t len, const void *ctx) {
+    const char *needle = (const char *)ctx;
+    size_t nlen = strlen(needle);
+    if (len < nlen) return 0;
+    for (size_t i = 0U; i + nlen <= len; i++) {
+        if (memcmp(buf + i, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int pred_header_and_min_len(const uint8_t *buf, size_t len, const void *ctx) {
+    (void)ctx;
+    return (len >= 8U && buf[0] == 'G' && buf[1] == 'G' &&
+            buf[2] == 'U' && buf[3] == 'F' && buf[7] == 0x5AU) ? 1 : 0;
+}
+
+static int pred_parser_rejects(const uint8_t *buf, size_t len, const void *ctx) {
+    (void)ctx;
+    asmie_io_t io;
+    memset(&io, 0, sizeof(io));
+    if (asmie_io_from_memory(&io, buf, len,
+                             ASMIE_IO_FLAG_READONLY | ASMIE_IO_FLAG_XIP) != ASMIE_OK) {
+        return 0;
+    }
+    asmie_load_options_t opts = asmie_load_default_options();
+    opts.format = ASMIE_FMT_AUTO;
+    asmie_model_t m;
+    memset(&m, 0, sizeof(m));
+    asmie_status_t st = asmie_model_load_io(&m, &io, &opts);
+    asmie_model_free(&m);
+    asmie_io_close(&io);
+    return (st != ASMIE_OK) ? 1 : 0;
+}
+
+static void test_deterministic_shrinker(void) {
+    printf("  [FUZZ 8/8] Deterministic crash-shrinking minimizer (ddmin + byte-zeroing)...\n");
+
+    /* Case 1: 512-byte random noise hiding a 4-byte trigger "ASMI" at offset 217 */
+    uint8_t blob1[512];
+    uint8_t blob1_copy[512];
+    for (size_t i = 0U; i < sizeof(blob1); i++) {
+        blob1[i] = (uint8_t)(0x21U + (rng_u64() % 60U));
+    }
+    memcpy(blob1 + 217, "ASMI", 4U);
+    memcpy(blob1_copy, blob1, sizeof(blob1));
+
+    size_t min1 = fuzz_shrink_repro(blob1, sizeof(blob1), pred_contains_magic, "ASMI", 4096U);
+    size_t min1b = fuzz_shrink_repro(blob1_copy, sizeof(blob1_copy), pred_contains_magic, "ASMI", 4096U);
+    CHECK_COND(min1 == 4U && memcmp(blob1, "ASMI", 4U) == 0,
+               "shrinker case 1 failed: min1=%zu", min1);
+    CHECK_COND(min1 == min1b && memcmp(blob1, blob1_copy, min1) == 0,
+               "shrinker determinism mismatch (%zu vs %zu)", min1, min1b);
+
+    /* Case 2: Header + required trailing sentinel at index 7 -> must shrink to 8B with zeros in [4..6] */
+    uint8_t blob2[320];
+    for (size_t i = 0U; i < sizeof(blob2); i++) {
+        blob2[i] = (uint8_t)(0xA0U + (i & 0x1FU));
+    }
+    blob2[0] = 'G'; blob2[1] = 'G'; blob2[2] = 'U'; blob2[3] = 'F';
+    blob2[7] = 0x5AU;
+    size_t min2 = fuzz_shrink_repro(blob2, sizeof(blob2), pred_header_and_min_len, NULL, 4096U);
+    CHECK_COND(min2 == 8U && memcmp(blob2, "GGUF", 4U) == 0 &&
+               blob2[4] == 0U && blob2[5] == 0U && blob2[6] == 0U && blob2[7] == 0x5AU,
+               "shrinker case 2 byte-zeroing failed: min2=%zu [%02x,%02x,%02x,%02x]",
+               min2, blob2[4], blob2[5], blob2[6], blob2[7]);
+
+    /* Case 3: Real parser rejection predicate shrinks a 256B bogus blob to 1 zero byte cleanly */
+    uint8_t blob3[256];
+    memset(blob3, 0xCC, sizeof(blob3));
+    size_t min3 = fuzz_shrink_repro(blob3, sizeof(blob3), pred_parser_rejects, NULL, 2048U);
+    CHECK_COND(min3 == 1U && blob3[0] == 0U,
+               "shrinker case 3 real-parser failed: min3=%zu b0=0x%02x", min3, blob3[0]);
+}
+
 int main(void) {
     printf("=== ASMIE Adversarial Security, Fuzz & Error-Path Leak Audit ===\n");
 
@@ -708,6 +921,7 @@ int main(void) {
     test_onnx_adversarial();
     test_llama2c_adversarial();
     test_valid_file_mutations();
+    test_deterministic_shrinker();
 
     printf("=== test_fuzz_security: %d checks run, %d failed ===\n", g_run, g_fail);
     return (g_fail == 0) ? 0 : 1;

@@ -36,6 +36,7 @@ float asmie_sampler_rand_f32(asmie_sampler_state_t *st) {
 
 asmie_sampler_config_t asmie_sampler_default_config(void) {
     asmie_sampler_config_t cfg;
+    asmie_fs_memzero(&cfg, sizeof(cfg));
     cfg.temperature      = 0.8f;
     cfg.top_p            = 0.9f;
     cfg.min_p            = 0.05f;
@@ -214,9 +215,36 @@ static void sampler_apply_penalties(const asmie_sampler_state_t *st,
     }
 }
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+static void sampler_apply_constraints(const asmie_sampler_state_t *st,
+                                      float *logits,
+                                      uint32_t vocab_size) {
+    if (!st || !logits || vocab_size == 0U) {
+        return;
+    }
+    if (st->cfg.logit_proc) {
+        st->cfg.logit_proc(logits, vocab_size, st->cfg.logit_proc_ctx);
+    }
+    if (st->cfg.grammar && st->cfg.grammar_tok &&
+        st->cfg.grammar->mode != ASMIE_GRAMMAR_NONE) {
+        (void)asmie_grammar_filter_logits(st->cfg.grammar, st->cfg.grammar_tok,
+                                          logits, vocab_size);
+    }
+}
+
+static void sampler_accept_grammar(asmie_sampler_state_t *st, int32_t token_id) {
+    if (st && st->cfg.grammar && st->cfg.grammar_tok &&
+        st->cfg.grammar->mode != ASMIE_GRAMMAR_NONE) {
+        (void)asmie_grammar_accept_token(st->cfg.grammar, st->cfg.grammar_tok,
+                                         token_id);
+    }
+}
+#endif
+
 /*
  * Transform `logits[0..vocab_size-1]` in-place into a normalized probability
- * distribution incorporating penalties, temperature, min-p, top-k, and top-p.
+ * distribution incorporating penalties, logit processors, grammar masks,
+ * temperature, min-p, top-k, and top-p.
  */
 void asmie_sampler_build_probs(const asmie_sampler_state_t *st,
                                float *logits,
@@ -227,6 +255,9 @@ void asmie_sampler_build_probs(const asmie_sampler_state_t *st,
     }
 
     sampler_apply_penalties(st, logits, vocab_size);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    sampler_apply_constraints(st, logits, vocab_size);
+#endif
 
     /* Greedy / degenerate temperature -> exact one-hot distribution on argmax */
     if (asmie_fs_isnanf(st->cfg.temperature) ||
@@ -474,13 +505,22 @@ int32_t asmie_sampler_sample(asmie_sampler_state_t *st,
         st->cfg.temperature <= 1e-7f ||
         st->cfg.top_k == 1U) {
         sampler_apply_penalties(st, logits, vocab_size);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        sampler_apply_constraints(st, logits, vocab_size);
+#endif
         int32_t best = asmie_sampler_greedy(logits, vocab_size);
         asmie_sampler_record_token(st, best);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        sampler_accept_grammar(st, best);
+#endif
         return best;
     }
 
     asmie_sampler_build_probs(st, logits, vocab_size, scratch);
     int32_t chosen = asmie_sampler_draw_from_probs(st, logits, vocab_size);
     asmie_sampler_record_token(st, chosen);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    sampler_accept_grammar(st, chosen);
+#endif
     return chosen;
 }

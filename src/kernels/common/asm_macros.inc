@@ -1,5 +1,5 @@
 /* ============================================================================
- * ASMIE (Assembly Inference Engine) — Universal Cross-Platform Assembly Macros
+ * ASMIE (Assembly Inference Engine) - Universal Cross-Platform Assembly Macros
  * File: src/kernels/common/asm_macros.inc
  *
  * Portable GAS / Clang-IAS preprocessor + macro header for:
@@ -288,6 +288,44 @@
 #  define ASMIE_GNU_STACK_NOTE
 #endif
 
+/* Hardware CFI PT_GNU_PROPERTY ELF note (.note.gnu.property):
+ *   - x86_64 ELF  : GNU_PROPERTY_X86_FEATURE_1_AND = IBT (1) | SHSTK (2)
+ *   - AArch64 ELF : GNU_PROPERTY_AARCH64_FEATURE_1_AND = BTI (1)
+ *   - All other targets (Mach-O, COFF/Win64, ARM32/Cortex-M, RISC-V): empty
+ * Strictly 8-byte aligned (.p2align 3) per ELF64 gABI so `ld` preserves
+ * CET/BTI properties across all linked DSOs and PIE executables. */
+.macro ASMIE_GNU_PROPERTY_NOTE
+#if ASMIE_OBJ_ELF && ASMIE_ARCH_X86_64
+    .pushsection .note.gnu.property,"a",%note
+    .p2align 3
+    .long 4          /* n_namesz: sizeof("GNU") */
+    .long 16         /* n_descsz: 16-byte ELF64 property descriptor */
+    .long 5          /* n_type:   NT_GNU_PROPERTY_TYPE_0 */
+    .asciz "GNU"
+    .p2align 3
+    .long 0xc0000002 /* GNU_PROPERTY_X86_FEATURE_1_AND */
+    .long 4          /* pr_datasz */
+    .long 0x3        /* GNU_PROPERTY_X86_FEATURE_1_IBT | SHSTK */
+    .long 0          /* 8-byte ELF64 descriptor alignment padding */
+    .p2align 3
+    .popsection
+#elif ASMIE_OBJ_ELF && ASMIE_ARCH_AARCH64
+    .pushsection .note.gnu.property,"a",%note
+    .p2align 3
+    .long 4          /* n_namesz: sizeof("GNU") */
+    .long 16         /* n_descsz: 16-byte ELF64 property descriptor */
+    .long 5          /* n_type:   NT_GNU_PROPERTY_TYPE_0 */
+    .asciz "GNU"
+    .p2align 3
+    .long 0xc0000000 /* GNU_PROPERTY_AARCH64_FEATURE_1_AND */
+    .long 4          /* pr_datasz */
+    .long 0x1        /* GNU_PROPERTY_AARCH64_FEATURE_1_BTI */
+    .long 0          /* 8-byte ELF64 descriptor alignment padding */
+    .p2align 3
+    .popsection
+#endif
+.endm
+
 /* Per-file prologue / epilogue boilerplate */
 #if ASMIE_ARCH_X86_64
 .macro ASMIE_FILE_HEADER
@@ -308,6 +346,7 @@
 
 .macro ASMIE_FILE_FOOTER
     ASMIE_GNU_STACK_NOTE
+    ASMIE_GNU_PROPERTY_NOTE
 .endm
 
 /* Optional CFI directives (enabled on ELF & Mach-O; omitted on COFF/Win64) */
@@ -319,8 +358,13 @@
 #  define ASMIE_CFI_END
 #endif
 
-/* Architecture-specific entry hooks (e.g. AArch64 BTI landing pad) */
-#if ASMIE_ARCH_AARCH64 && ASMIE_HAVE_BTI
+/* Architecture-specific hardware CFI entry landing pads:
+ *   - x86_64 ELF  : endbr64 (CET IBT landing pad; architectural NOP on pre-CET)
+ *   - AArch64 ELF : hint #34 (bti c landing pad; architectural NOP on ARMv8.0-8.4)
+ *   - All other targets (Mach-O, COFF/Win64, ARM32/Cortex-M, RISC-V): empty */
+#if ASMIE_OBJ_ELF && ASMIE_ARCH_X86_64
+#  define ASMIE_ENTRY_HOOK endbr64
+#elif ASMIE_OBJ_ELF && ASMIE_ARCH_AARCH64
 #  define ASMIE_ENTRY_HOOK hint #34
 #else
 #  define ASMIE_ENTRY_HOOK
@@ -811,7 +855,7 @@ L_\name:
 #endif /* ASMIE_ARCH_X86_64 */
 
 /* ----------------------------------------------------------------------------
- * 6. AArch64 (AAPCS64) Portability Macros — Linux ELF & Apple Silicon Mach-O
+ * 6. AArch64 (AAPCS64) Portability Macros (Linux ELF & Apple Silicon Mach-O)
  *
  *    Register contract:
  *      Args 1..6 : x0..x5 (float arg 5 -> s0 on both Linux & macOS!)

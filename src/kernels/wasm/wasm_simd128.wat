@@ -1,12 +1,13 @@
 ;; ============================================================================
-;; ASMIE (Assembly Inference Engine) — WebAssembly SIMD128 Assembly Module
+;; ASMIE (Assembly Inference Engine) - WebAssembly SIMD128 Assembly Module
 ;; File: src/kernels/wasm/wasm_simd128.wat
 ;;
 ;; Stand-alone WebAssembly Text Format (WAT) SIMD128 microkernel module matching
-;; the frozen `asmie_kops_t` ABI over shared linear memory:
+;; the frozen `asmie_kops_t` ABI over bounded 32-bit linear memory (max 4 GiB):
 ;;   - asmie_vec_dot_f32_wasm         (4-wide f32x4 2x unrolled dot product)
 ;;   - asmie_gemv_f32_wasm            (4-row unrolled f32x4 GEMV + tail rows)
 ;;   - asmie_vec_dot_q8_0_q8_0_wasm   (i32x4.dot_i16x8_s exact int8 dot)
+;;   - asmie_vec_dot_q4_0_q8_0_wasm   (split-half nibble unpack + i32x4.dot_i16x8_s)
 ;;   - asmie_gemv_tq1_58_lut_wasm     (16-row T-MAC register-LUT i8x16.swizzle!)
 ;;   - asmie_rmsnorm_f32_wasm         (2-pass f32x4 RMSNorm)
 ;;   - asmie_swiglu_f32_wasm          (4-wide Cody-Waite degree-6 expf SwiGLU)
@@ -15,7 +16,7 @@
 ;; ============================================================================
 
 (module
-  (import "env" "memory" (memory 1))
+  (memory (export "memory") 1 65536)
 
   ;; --------------------------------------------------------------------------
   ;; Helper: Horizontal sum of f32x4 -> f32
@@ -379,6 +380,83 @@
         (local.set $xp (i32.add (local.get $xp) (i32.const 34)))
         (local.set $b  (i32.add (local.get $b) (i32.const 1)))
         (br $q8_loop)
+      )
+    )
+
+    (f32.store (local.get $out) (local.get $sum))
+  )
+
+  ;; --------------------------------------------------------------------------
+  ;; 3b. vec_dot_q4_0_q8_0(out: i32, w: i32, x_q8: i32, n: i32)
+  ;;     Split-half Q4_0 nibble unpack (bias -8) + i32x4.dot_i16x8_s
+  ;;     asmie_block_q4_0_t = 18B (d@0, qs[16]@2), asmie_block_q8_0_t = 34B
+  ;; --------------------------------------------------------------------------
+  (func $vec_dot_q4_0_q8_0 (export "asmie_vec_dot_q4_0_q8_0_wasm")
+    (param $out i32) (param $w i32) (param $x i32) (param $n i32)
+    (local $nb i32)
+    (local $b i32)
+    (local $wp i32)
+    (local $xp i32)
+    (local $mask0f v128)
+    (local $bias8 v128)
+    (local $qb v128)
+    (local $wlo v128) (local $whi v128)
+    (local $x0 v128) (local $x1 v128)
+    (local $acc v128)
+    (local $isum i32)
+    (local $sum f32)
+
+    (local.set $nb (i32.shr_u (local.get $n) (i32.const 5)))
+    (local.set $wp (local.get $w))
+    (local.set $xp (local.get $x))
+    (local.set $mask0f (v128.const i8x16 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15 15))
+    (local.set $bias8  (v128.const i8x16 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8 8))
+    (local.set $sum (f32.const 0.0))
+
+    (block $q4_done
+      (loop $q4_loop
+        (br_if $q4_done (i32.ge_u (local.get $b) (local.get $nb)))
+        (local.set $qb  (v128.load offset=2  (local.get $wp)))
+        (local.set $x0  (v128.load offset=2  (local.get $xp)))
+        (local.set $x1  (v128.load offset=18 (local.get $xp)))
+        (local.set $wlo (i8x16.sub (v128.and (local.get $qb) (local.get $mask0f)) (local.get $bias8)))
+        (local.set $whi (i8x16.sub (i8x16.shr_u (local.get $qb) (i32.const 4)) (local.get $bias8)))
+
+        (local.set $acc
+          (i32x4.add
+            (i32x4.add
+              (i32x4.dot_i16x8_s
+                (i16x8.extend_low_i8x16_s (local.get $wlo))
+                (i16x8.extend_low_i8x16_s (local.get $x0)))
+              (i32x4.dot_i16x8_s
+                (i16x8.extend_high_i8x16_s (local.get $wlo))
+                (i16x8.extend_high_i8x16_s (local.get $x0))))
+            (i32x4.add
+              (i32x4.dot_i16x8_s
+                (i16x8.extend_low_i8x16_s (local.get $whi))
+                (i16x8.extend_low_i8x16_s (local.get $x1)))
+              (i32x4.dot_i16x8_s
+                (i16x8.extend_high_i8x16_s (local.get $whi))
+                (i16x8.extend_high_i8x16_s (local.get $x1))))))
+
+        (local.set $isum
+          (i32.add
+            (i32.add (i32x4.extract_lane 0 (local.get $acc))
+                     (i32x4.extract_lane 1 (local.get $acc)))
+            (i32.add (i32x4.extract_lane 2 (local.get $acc))
+                     (i32x4.extract_lane 3 (local.get $acc)))))
+
+        (local.set $sum
+          (f32.add (local.get $sum)
+            (f32.mul (f32.convert_i32_s (local.get $isum))
+              (f32.mul
+                (call $f16_to_f32 (i32.load16_u (local.get $wp)))
+                (call $f16_to_f32 (i32.load16_u (local.get $xp)))))))
+
+        (local.set $wp (i32.add (local.get $wp) (i32.const 18)))
+        (local.set $xp (i32.add (local.get $xp) (i32.const 34)))
+        (local.set $b  (i32.add (local.get $b) (i32.const 1)))
+        (br $q4_loop)
       )
     )
 

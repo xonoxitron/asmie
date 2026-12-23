@@ -320,19 +320,76 @@ typedef struct asmie_kv_cache_s {
 } asmie_kv_cache_t;
 
 /* ============================================================================
- * 7. Sampler Configuration & Deterministic PRNG State
+ * 7. Constrained Decoding: Logit Processor Hook & Zero-Malloc Grammar FSM
+ * ============================================================================ */
+
+/*
+ * Optional pre-sampling logit processor callback invoked inside
+ * asmie_sampler_sample() before temperature/top-k/top-p selection.
+ * May mask disallowed token IDs to -INFINITY or apply biases in-place.
+ */
+typedef void (*asmie_logit_proc_cb)(float *logits, uint32_t vocab_size,
+                                    void *user_ctx);
+
+typedef enum asmie_grammar_mode_e {
+    ASMIE_GRAMMAR_NONE = 0, /* Unconstrained decoding */
+    ASMIE_GRAMMAR_JSON = 1, /* Strict RFC 8259 JSON object/value FSM */
+    ASMIE_GRAMMAR_ENUM = 2  /* Closed-set exact string enumeration FSM */
+} asmie_grammar_mode_t;
+
+#define ASMIE_GRAMMAR_MAX_DEPTH 32U
+
+/*
+ * Fixed-size, zero-malloc freestanding constrained decoding state machine.
+ * Supports up to 32 levels of nested JSON containers or arbitrary closed-set
+ * string enumerations with zero dynamic allocations.
+ */
+typedef struct asmie_grammar_s {
+    asmie_grammar_mode_t mode;
+    uint8_t              stack[ASMIE_GRAMMAR_MAX_DEPTH]; /* JSON container stack */
+    uint32_t             depth;              /* Active nesting depth (0..32) */
+    uint32_t             state;              /* Mode-specific FSM state */
+    uint32_t             substate;           /* String escape / unicode / literal cursor */
+    uint32_t             json_flags;         /* Auxiliary JSON token/separator flags */
+    const char * const  *enum_choices;       /* Caller-owned array[n_choices] (ENUM mode) */
+    uint32_t             n_choices;          /* Number of enum choices */
+    uint32_t             matched_prefix_len; /* Bytes matched so far (ENUM mode) */
+    uint32_t             matched_choice_idx; /* Representative surviving choice index */
+    uint32_t             failed;             /* 1 if emitted stream diverged from grammar */
+    uint32_t             complete;           /* 1 if grammar reached a valid accepting state */
+} asmie_grammar_t;
+
+ASMIE_API asmie_status_t asmie_grammar_init_json(asmie_grammar_t *g);
+ASMIE_API asmie_status_t asmie_grammar_init_enum(asmie_grammar_t *g,
+                                                 const char * const *choices,
+                                                 uint32_t n_choices);
+ASMIE_API void           asmie_grammar_reset(asmie_grammar_t *g);
+ASMIE_API asmie_status_t asmie_grammar_filter_logits(const asmie_grammar_t *g,
+                                                     const asmie_tokenizer_t *tok,
+                                                     float *logits,
+                                                     uint32_t vocab_size);
+ASMIE_API asmie_status_t asmie_grammar_accept_token(asmie_grammar_t *g,
+                                                    const asmie_tokenizer_t *tok,
+                                                    int32_t token_id);
+
+/* ============================================================================
+ * 8. Sampler Configuration & Deterministic PRNG State
  * ============================================================================ */
 
 typedef struct asmie_sampler_config_s {
-    float    temperature;      /* 0.0f = greedy argmax */
-    float    top_p;            /* Nucleus threshold in (0, 1]; 1.0f = disabled */
-    float    min_p;            /* Min-P threshold in [0, 1); 0.0f = disabled */
-    uint32_t top_k;            /* 0 = disabled */
-    float    repeat_penalty;   /* 1.0f = disabled */
-    float    freq_penalty;     /* 0.0f = disabled */
-    float    presence_penalty; /* 0.0f = disabled */
-    uint32_t repeat_last_n;    /* Penalty lookback window */
-    uint64_t seed;             /* Deterministic xorshift64* PRNG seed */
+    float                    temperature;      /* 0.0f = greedy argmax */
+    float                    top_p;            /* Nucleus threshold in (0, 1]; 1.0f = disabled */
+    float                    min_p;            /* Min-P threshold in [0, 1); 0.0f = disabled */
+    uint32_t                 top_k;            /* 0 = disabled */
+    float                    repeat_penalty;   /* 1.0f = disabled */
+    float                    freq_penalty;     /* 0.0f = disabled */
+    float                    presence_penalty; /* 0.0f = disabled */
+    uint32_t                 repeat_last_n;    /* Penalty lookback window */
+    uint64_t                 seed;             /* Deterministic xorshift64* PRNG seed */
+    asmie_logit_proc_cb      logit_proc;       /* Optional pre-sampling logit processor */
+    void                    *logit_proc_ctx;   /* Opaque user pointer for logit_proc */
+    asmie_grammar_t         *grammar;          /* Optional constrained decoding FSM */
+    const asmie_tokenizer_t *grammar_tok;      /* Tokenizer paired with `grammar` */
 } asmie_sampler_config_t;
 
 typedef struct asmie_sampler_state_s {
@@ -353,7 +410,7 @@ ASMIE_API int32_t asmie_sampler_sample(asmie_sampler_state_t *st,
                                        asmie_arena_t *scratch);
 
 /* ============================================================================
- * 8. Speculative Decoding (N-gram / LayerSkip / Draft Model)
+ * 9. Speculative Decoding (N-gram / LayerSkip / Draft Model)
  * ============================================================================ */
 
 typedef enum asmie_spec_mode_e {
@@ -383,19 +440,23 @@ typedef struct asmie_spec_state_s {
 } asmie_spec_state_t;
 
 /* ============================================================================
- * 9. Execution Context, Parameters & Performance Telemetry
+ * 10. Execution Context, Parameters, Telemetry & Per-Op Cycle Profiler
  * ============================================================================ */
 
+#define ASMIE_CTX_FLAG_ZEROIZE_ON_FREE (UINT32_C(1) << 0) /* Scrub RAM/KV/logits on deinit/reset */
+#define ASMIE_CTX_FLAG_PROFILE         (UINT32_C(1) << 1) /* Collect per-op cycle/ns telemetry */
+
 typedef struct asmie_ctx_params_s {
-    uint32_t          max_seq_len;        /* 0 -> use model default */
-    uint32_t          max_batch_tokens;   /* Prefill tile width (1 for MCU decode-only) */
-    uint32_t          n_threads;          /* 0 -> auto; 1 for MCU / single-thread */
-    uint32_t          kv_sink_len;        /* StreamingLLM sink count (0 = linear KV) */
-    asmie_dtype_t     kv_dtype;           /* F32, F16, I8, Q8_0, Q4_0 */
-    uint64_t          isa_force_mask;     /* 0 -> auto-detect best ISA */
-    uint32_t          enable_fused_ops;   /* 1 -> fused RMSNorm+Q8_0 & Gate+Up SwiGLU */
-    uint32_t          stream_buf_bytes;   /* Out-of-core layer staging buffer (0 = auto) */
+    uint32_t            max_seq_len;        /* 0 -> use model default */
+    uint32_t            max_batch_tokens;   /* Prefill tile width (1 for MCU decode-only) */
+    uint32_t            n_threads;          /* 0 -> auto; 1 for MCU / single-thread */
+    uint32_t            kv_sink_len;        /* StreamingLLM sink count (0 = linear KV) */
+    asmie_dtype_t       kv_dtype;           /* F32, F16, I8, Q8_0, Q4_0 */
+    uint64_t            isa_force_mask;     /* 0 -> auto-detect best ISA */
+    uint32_t            enable_fused_ops;   /* 1 -> fused RMSNorm+Q8_0 & Gate+Up SwiGLU */
+    uint32_t            stream_buf_bytes;   /* Out-of-core layer staging buffer (0 = auto) */
     asmie_spec_config_t spec;
+    uint32_t            flags;              /* Bitmask of ASMIE_CTX_FLAG_* */
 } asmie_ctx_params_t;
 
 typedef struct asmie_perf_stats_s {
@@ -408,6 +469,24 @@ typedef struct asmie_perf_stats_s {
     uint64_t spec_drafted;
     uint64_t spec_accepted;
 } asmie_perf_stats_t;
+
+typedef struct asmie_op_profile_entry_s {
+    uint64_t calls;
+    uint64_t ns;
+    uint64_t cycles;
+} asmie_op_profile_entry_t;
+
+typedef struct asmie_op_profile_s {
+    asmie_op_profile_entry_t norm;
+    asmie_op_profile_entry_t qkv;
+    asmie_op_profile_entry_t rope;
+    asmie_op_profile_entry_t attn;
+    asmie_op_profile_entry_t ffn;
+    asmie_op_profile_entry_t lm_head;
+    asmie_op_profile_entry_t sample;
+    asmie_op_profile_entry_t other;
+    uint64_t                 tokens_profiled;
+} asmie_op_profile_t;
 
 typedef struct asmie_ctx_s {
     const asmie_model_t *model;
@@ -427,6 +506,9 @@ typedef struct asmie_ctx_s {
     size_t               stream_staging_bytes;
     uint32_t             owns_backing_ram;
     uint32_t             owns_tp;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    asmie_op_profile_t   op_profile;      /* Per-op cycle/ns profiler (0 B on Cortex-M) */
+#endif
 } asmie_ctx_t;
 
 ASMIE_API asmie_ctx_params_t asmie_ctx_default_params(void);
@@ -454,8 +536,12 @@ ASMIE_API asmie_status_t asmie_ctx_create(asmie_ctx_t **ctx_out,
 ASMIE_API void           asmie_ctx_destroy(asmie_ctx_t *ctx);
 #endif
 
-ASMIE_API void asmie_ctx_deinit(asmie_ctx_t *ctx);
-ASMIE_API void asmie_ctx_reset_kv(asmie_ctx_t *ctx);
+ASMIE_API void           asmie_ctx_deinit(asmie_ctx_t *ctx);
+ASMIE_API void           asmie_ctx_reset_kv(asmie_ctx_t *ctx);
+ASMIE_API void           asmie_ctx_zeroize(asmie_ctx_t *ctx);
+ASMIE_API asmie_status_t asmie_ctx_get_profile(const asmie_ctx_t *ctx,
+                                               asmie_op_profile_t *out);
+ASMIE_API void           asmie_ctx_reset_profile(asmie_ctx_t *ctx);
 
 /* Single-token decode step (invokes assembly GEMV & fused microkernels). */
 ASMIE_API asmie_status_t asmie_eval_token(asmie_ctx_t *ctx,

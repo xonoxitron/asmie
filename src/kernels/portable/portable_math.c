@@ -2,7 +2,7 @@
  * ASMIE - Assembly Inference Engine
  * src/kernels/portable/portable_math.c - Freestanding Math, Norm, Activations, RoPE & Barrier
  *
- * 100% freestanding ISO C99 — zero <math.h>, zero <stdlib.h>, zero <string.h>.
+ * 100% freestanding ISO C99: zero <math.h>, zero <stdlib.h>, zero <string.h>.
  * Implements exact Cody-Waite degree-6 expf (<= 2 ULP), Lomont rsqrtf + 3x NR,
  * double-precision range-reduced sin/cos, RMSNorm, fused RMSNorm+Q8_0, LayerNorm,
  * SwiGLU/GeGLU/SiLU/GELU/ReLU2, Safe Softmax, LLaMA/NeoX RoPE, and spin barrier.

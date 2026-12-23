@@ -114,8 +114,17 @@ extern void asmie_vec_dot_f32_avx512(float *out, const float *w, const float *x,
 extern void asmie_gemv_f32_avx512(float *y, const float *w, const float *x, size_t m, size_t k);
 extern void asmie_vec_dot_q8_0_q8_0_avx512_vnni(float *out, const void *w, const void *x, size_t n);
 extern void asmie_vec_dot_q4_0_q8_0_avx512_vnni(float *out, const void *w, const void *x, size_t n);
+extern void asmie_gemv_q8_0_q8_0_avx512_vnni(float *y, const void *w, const void *x,
+                                             size_t m, size_t k);
+extern void asmie_gemv_q4_0_q8_0_avx512_vnni(float *y, const void *w, const void *x,
+                                             size_t m, size_t k);
+extern void asmie_rmsnorm_f32_avx512(float *out, const float *x, const float *w,
+                                     size_t n, float eps);
 extern void asmie_gemv_tq1_58_lut_avx512(float *y, const void *w_tiles, const void *lut,
                                          size_t m, size_t k);
+extern void asmie_fused_gate_up_swiglu_tq1_58_avx512(float *out, const void *w_gate_tiles,
+                                                     const void *w_up_tiles, const void *lut,
+                                                     size_t m, size_t k);
 extern void asmie_vec_add_f32_avx512(float *dst, const float *a, const float *b, size_t n);
 
 /* ---- Portable Fallback Kernels (Zero Mutable Global State!) ---- */
@@ -141,6 +150,9 @@ static void asmie_rope_f32_avx2_trampoline(float *x, const asmie_rope_params_t *
 static void asmie_flash_attn_f32_avx2_trampoline(float *out, const float *q,
                                                  const asmie_attn_params_t *p) {
     if (ASMIE_LIKELY(out != NULL && p != NULL &&
+                     p->kv_stride_bytes != 0U &&
+                     p->scale != 0.0f &&
+                     !(out == q && p->scratch != NULL) &&
                      (p->kv_dtype == (uint32_t)ASMIE_DTYPE_F32 ||
                       p->kv_dtype == (uint32_t)ASMIE_DTYPE_F16 ||
                       p->kv_dtype == (uint32_t)ASMIE_DTYPE_I8))) {
@@ -255,13 +267,17 @@ void asmie_kernels_register_x86_64(asmie_kops_t *kops, uint64_t isa_flags) {
         kops->backend_name = "x86_64-avx512f";
 
         if ((isa_flags & req_avx512_bw) == req_avx512_bw) {
-            kops->gemv_tq1_58_lut = asmie_gemv_tq1_58_lut_avx512;
+            kops->rmsnorm_f32                 = asmie_rmsnorm_f32_avx512;
+            kops->gemv_tq1_58_lut             = asmie_gemv_tq1_58_lut_avx512;
+            kops->fused_gate_up_swiglu_tq1_58 = asmie_fused_gate_up_swiglu_tq1_58_avx512;
             active |= (ASMIE_ISA_X86_AVX512BW | ASMIE_ISA_X86_AVX512VL);
             kops->backend_name = "x86_64-avx512bw";
 
             if ((isa_flags & ASMIE_ISA_X86_AVX512_VNNI) != 0U) {
                 kops->vec_dot_q8_0_q8_0 = asmie_vec_dot_q8_0_q8_0_avx512_vnni;
                 kops->vec_dot_q4_0_q8_0 = asmie_vec_dot_q4_0_q8_0_avx512_vnni;
+                kops->gemv_q8_0_q8_0    = asmie_gemv_q8_0_q8_0_avx512_vnni;
+                kops->gemv_q4_0_q8_0    = asmie_gemv_q4_0_q8_0_avx512_vnni;
                 active |= ASMIE_ISA_X86_AVX512_VNNI;
                 if ((isa_flags & ASMIE_ISA_X86_AVX512_BF16) != 0U) {
                     active |= ASMIE_ISA_X86_AVX512_BF16;

@@ -130,7 +130,7 @@ size_t strlen(const char *s) {
 #if defined(__ARM_EABI__)
 /*
  * ARM EABI memory helper entry points emitted by arm-none-eabi-gcc under -Os.
- * Note: __aeabi_memset takes (dst, n, c) — 2nd and 3rd args are swapped vs C!
+ * Note: __aeabi_memset takes (dst, n, c): 2nd and 3rd args are swapped vs C!
  */
 void __aeabi_memcpy(void *dst, const void *src, size_t n) {
     (void)memcpy(dst, src, n);

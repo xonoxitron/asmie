@@ -3,7 +3,7 @@
  * File: src/kernels/x86_64/x86_64_sse2.S
  *
  * Universal x86-64 baseline SSE2 assembly microkernels (zero SSSE3/SSE4/AVX
- * instructions — runs natively on ANY 64-bit x86 CPU since 2003!):
+ * instructions; runs natively on ANY 64-bit x86 CPU since 2003!):
  *   - asmie_vec_dot_f32_sse2
  *   - asmie_gemv_f32_sse2
  *   - asmie_vec_dot_q8_0_q8_0_sse2

@@ -224,7 +224,7 @@ size: $(ELF_CM4) $(ELF_CM4F) $(ELF_CM0)
 	@$(ARM_NM) --size-sort --reverse-sort --radix=d $(ELF_CM0) | head -n 15
 	@echo ""
 	@echo "========================================================================"
-	@echo " Footprint Budget Assertions (Engine .text < 24 KB, SRAM < 32 KB)"
+	@echo " Footprint Budget Assertions (Engine .text < 24 KB, SRAM < 16 KB)"
 	@echo "========================================================================"
 	@for elf in $(ELF_CM4) $(ELF_CM4F) $(ELF_CM0); do \
 		TEXT_B=$$($(ARM_SIZE) -A $$elf | awk '$$1==".text" {print $$2}'); \
@@ -234,8 +234,8 @@ size: $(ELF_CM4) $(ELF_CM4F) $(ELF_CM0)
 		BSS_B=$$($(ARM_SIZE) -A $$elf | awk '$$1==".bss" {print $$2}'); \
 		SRAM_B=$$((DATA_B + BSS_B)); \
 		STATUS="PASS"; \
-		if [ "$$TEXT_B" -ge 24576 ] || [ "$$SRAM_B" -ge 32768 ]; then STATUS="OVER"; fi; \
-		printf "  [%-4s] %-22s | .text=%5d B (<24KB) | .rodata=%4d B | XIP_model=%5d B | SRAM=%5d B (<32KB)\n" \
+		if [ "$$TEXT_B" -ge 24576 ] || [ "$$SRAM_B" -ge 16384 ]; then STATUS="OVER"; fi; \
+		printf "  [%-4s] %-22s | .text=%5d B (<24KB) | .rodata=%4d B | XIP_model=%5d B | SRAM=%5d B (<16KB)\n" \
 			"$$STATUS" "$$(basename $$elf)" "$$TEXT_B" "$$RODATA_B" "$$MODEL_B" "$$SRAM_B"; \
 		if [ "$$STATUS" != "PASS" ]; then exit 1; fi; \
 	done

@@ -15,7 +15,7 @@ ASMIE_FILE_HEADER
 
 /*
  * void asmie_aarch64_spin_barrier_wait(asmie_barrier_t *b, uint32_t n_threads)
- *   x0 : b (count at +0, gen at +64 — isolated cachelines)
+ *   x0 : b (count at +0, gen at +64, isolated cachelines)
  *   w1 : n_threads
  */
 ASMIE_FUNC_HIDDEN asmie_aarch64_spin_barrier_wait

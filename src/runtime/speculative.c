@@ -382,9 +382,23 @@ asmie_status_t asmie_eval_speculative(asmie_ctx_t *ctx,
         if (st != ASMIE_OK) {
             return st;
         }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        int      prof_on = ((ctx->params.flags & ASMIE_CTX_FLAG_PROFILE) != 0U) ? 1 : 0;
+        uint64_t s_ns0   = prof_on ? asmie_time_ns()     : 0U;
+        uint64_t s_cyc0  = prof_on ? asmie_cycle_count() : 0U;
+#endif
         int32_t tok = sampler
                           ? asmie_sampler_sample(sampler, logits, vocab_size, &ctx->workspace)
                           : asmie_sampler_greedy(logits, vocab_size);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (prof_on) {
+            uint64_t s_ns1  = asmie_time_ns();
+            uint64_t s_cyc1 = asmie_cycle_count();
+            ctx->op_profile.sample.calls++;
+            if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+            if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+        }
+#endif
         out_tokens[0]   = tok;
         *n_accepted_out = 1U;
         asmie_spec_record_token(&ctx->spec, tok);
@@ -409,12 +423,34 @@ asmie_status_t asmie_eval_speculative(asmie_ctx_t *ctx,
         }
 
         int32_t emitted = 0;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        int      prof_on = ((ctx->params.flags & ASMIE_CTX_FLAG_PROFILE) != 0U) ? 1 : 0;
+        uint64_t s_ns0   = prof_on ? asmie_time_ns()     : 0U;
+        uint64_t s_cyc0  = prof_on ? asmie_cycle_count() : 0U;
+#endif
         int accepted = spec_verify_single(sampler, t_logits, vocab_size,
                                           &ctx->workspace, drafts[i], &emitted);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (prof_on) {
+            uint64_t s_ns1  = asmie_time_ns();
+            uint64_t s_cyc1 = asmie_cycle_count();
+            ctx->op_profile.sample.calls++;
+            if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+            if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+        }
+#endif
 
         out_tokens[n_out++] = emitted;
         if (sampler) {
             asmie_sampler_record_token(sampler, emitted);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (sampler->cfg.grammar && sampler->cfg.grammar_tok &&
+                sampler->cfg.grammar->mode != ASMIE_GRAMMAR_NONE) {
+                (void)asmie_grammar_accept_token(sampler->cfg.grammar,
+                                                 sampler->cfg.grammar_tok,
+                                                 emitted);
+            }
+#endif
         }
         asmie_spec_record_token(&ctx->spec, emitted);
 
@@ -437,9 +473,23 @@ asmie_status_t asmie_eval_speculative(asmie_ctx_t *ctx,
         if (st != ASMIE_OK) {
             return st;
         }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        int      prof_on = ((ctx->params.flags & ASMIE_CTX_FLAG_PROFILE) != 0U) ? 1 : 0;
+        uint64_t s_ns0   = prof_on ? asmie_time_ns()     : 0U;
+        uint64_t s_cyc0  = prof_on ? asmie_cycle_count() : 0U;
+#endif
         int32_t bonus = sampler
                             ? asmie_sampler_sample(sampler, bonus_logits, vocab_size, &ctx->workspace)
                             : asmie_sampler_greedy(bonus_logits, vocab_size);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (prof_on) {
+            uint64_t s_ns1  = asmie_time_ns();
+            uint64_t s_cyc1 = asmie_cycle_count();
+            ctx->op_profile.sample.calls++;
+            if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+            if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+        }
+#endif
         out_tokens[n_out++] = bonus;
         asmie_spec_record_token(&ctx->spec, bonus);
     }

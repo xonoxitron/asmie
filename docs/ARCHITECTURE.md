@@ -1,4 +1,4 @@
-# ASMIE — System Architecture & Frozen ABI Specification
+# ASMIE: System Architecture & Frozen ABI Specification
 
 > **ASMIE (Assembly Inference Engine)** is a pure, zero-dependency, ultra-high-performance LLM inference engine built around hand-written cross-platform assembly microkernels and a freestanding ISO C99 runtime. It scales seamlessly from **<32 KB SRAM / <24 KB Flash bare-metal microcontrollers** running micro-LLMs out of XIP Flash up to **671B+ Sparse MoE frontier models** streamed over NVMe/mmap on multi-core servers.
 
@@ -66,7 +66,7 @@
 
 ### Header Include DAG (Strictly Acyclic, 100% Freestanding C99)
 
-Every header in `include/asmie/` includes ONLY ISO C99 freestanding standard headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`) — never `<stdio.h>`, `<stdlib.h>`, `<string.h>`, or `<math.h>`.
+Every header in `include/asmie/` includes ONLY ISO C99 freestanding standard headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<limits.h>`), never `<stdio.h>`, `<stdlib.h>`, `<string.h>`, or `<math.h>`.
 
 | Header | Responsibility | Direct Internal Includes |
 | :--- | :--- | :--- |
@@ -84,7 +84,7 @@ Every header in `include/asmie/` includes ONLY ISO C99 freestanding standard hea
 
 ### 3.1 Single-Token Decode Dataflow (Bandwidth-Bound, `T = 1`)
 
-During autoregressive decoding, arithmetic intensity is low (~1–2 FLOPs/byte) and performance is governed by DRAM/Flash memory bandwidth and eliminating intermediate activation round-trips:
+During autoregressive decoding, arithmetic intensity is low (~1-2 FLOPs/byte) and performance is governed by DRAM/Flash memory bandwidth and eliminating intermediate activation round-trips:
 
 ```
   token_id ──► Embedding Lookup (dequant row from XIP / mmap) ──► x[H] (L1 resident)
@@ -108,7 +108,7 @@ During autoregressive decoding, arithmetic intensity is low (~1–2 FLOPs/byte) 
   │ 4. ONLINE-TILED FLASHATTENTION (O(head_dim) working SRAM!)              │
   │    • flash_attn_head_f32(out_h, q_h, &attn_params) per query head       │
   │    • Online softmax (running max m_i, denom l_i, rescaled acc o_i)      │
-  │    • Zero O(seq_len) score buffer allocation — works in 32KB MCU SRAM!  │
+  │    • Zero O(seq_len) score buffer allocation: works in 32KB MCU SRAM!   │
   │    • Output proj Wo + residual vec_add_f32(x, x, attn_out)              │
   │                                                                         │
   │ 5. FFN / SPARSE MoE / SSM SUB-LAYER                                     │
@@ -126,7 +126,7 @@ During autoregressive decoding, arithmetic intensity is low (~1–2 FLOPs/byte) 
 ### 3.2 Multi-Token Prefill & Speculative Verification Dataflow (`T > 1`)
 
 During prompt prefill or speculative draft verification (`T` tokens evaluated together), weights are amortized across `T` activations using **BLIS/GotoBLAS-style register-blocked tiled GEMM** (`gemm_tiled_f32`, `gemm_tiled_q4_0_q8_0`, `gemm_tiled_q8_0_q8_0`):
-- **AVX2**: `6 × 16` micro-tile (`12` YMM accumulators + `4` YMM operand/broadcast registers — zero register spills).
+- **AVX2**: `6 × 16` micro-tile (`12` YMM accumulators + `4` YMM operand/broadcast registers, zero register spills).
 - **AArch64 NEON**: `8 × 12` micro-tile (`24` V-register accumulators + `8` V-register operands).
 - **L1/L2 Cache Blocking**: Weight panels stream sequentially through L2 while the `MC × KC` activation panel stays hot in L1d (32 KB).
 - On bare-metal MCUs (`max_batch_tokens = 1`), prefill gracefully falls back to single-token `gemv_*` with zero extra scratch RAM.
@@ -146,7 +146,7 @@ attn_out                       ████████████████ 
 ffn_hidden                                              ████████████████████   (Aliases C+D!)
 ```
 
-Because `q/k/v` and `attn_out` are dead before op 4 (`Norm2`), `ffn_hidden` (and T-MAC `lut_buf`) safely reuse the exact same SRAM bytes, cutting activation RAM by **40%–65%** while `asmie_liveness_verify()` mathematically proves zero overlap.
+Because `q/k/v` and `attn_out` are dead before op 4 (`Norm2`), `ffn_hidden` (and T-MAC `lut_buf`) safely reuse the exact same SRAM bytes, cutting activation RAM by **40%-65%** while `asmie_liveness_verify()` mathematically proves zero overlap.
 
 ---
 
@@ -168,7 +168,7 @@ Every block struct is **naturally aligned with zero compiler padding** (safe eve
 | `Q8_K` | `asmie_block_q8_k_t` | 256 | **292 B** | 9.125 | `f32 d` @+0, `i8 qs[256]` @+4, `i16 bsums[16]` @+260 | GGML super-block activations for accelerated K-quant dots |
 | `TQ1_58` | `asmie_block_tq1_58_t` | 128 | **34 B** | 2.125 | `f16 d` @+0, `u8 qs[32]` @+2 | Row-major pair-ternary (`idx = 3*(w0+1)+(w1+1) in [0..8]`) |
 | `TQ1_58_TILE` | `asmie_tile_tq1_58_t` | 16×128 | **544 B** | 2.125 | `f16 d[16]` @+0, `u8 qs[16][32]` @+32 | 32B-aligned 16-row T-MAC register-LUT tile (`vpshufb`/`tbl`) |
-| *(LUT)* | `asmie_lut_block_tq1_58_t` | 128 acts | **1056 B** | — | `i8 lut[64][16]` @+0, `f32 d` @+1024, `f32 sum_x` @+1028, `u8 pad[24]` @+1032 | 7-bit quant `[-63,+63]` guarantees zero `int8` LUT & `int16` acc overflow |
+| *(LUT)* | `asmie_lut_block_tq1_58_t` | 128 acts | **1056 B** | N/A | `i8 lut[64][16]` @+0, `f32 d` @+1024, `f32 sum_x` @+1028, `u8 pad[24]` @+1032 | 7-bit quant `[-63,+63]` guarantees zero `int8` LUT & `int16` acc overflow |
 | `TQ1_0` | `asmie_block_tq1_0_t` | 256 | **54 B** | 1.6875 | `u8 qs[48]` @+0, `u8 qh[4]` @+48, `f16 d` @+52 | GGUF base-3 ternary interop (5 weights/byte) |
 | `TQ2_0` | `asmie_block_tq2_0_t` | 256 | **66 B** | 2.0625 | `u8 qs[64]` @+0, `f16 d` @+64 | GGUF 2-bit ternary interop (4 weights/byte) |
 
@@ -187,6 +187,14 @@ Every block struct is **naturally aligned with zero compiler padding** (safe eve
 - **No Float Return Registers**: `vec_dot_*` writes its scalar result to `float *out` (arg 1), avoiding the ARM32 `-mfloat-abi=soft` (`r0`) vs. `-mfloat-abi=hard` (`s0`) return-register split.
 - **5th Float Argument (`eps`)**: `rmsnorm_f32` and `rmsnorm_quant_q8_0` pass `float eps` as arg 5, abstracted cleanly by `ASMIE_LOAD_F32_ARG5` in `src/kernels/common/asm_macros.inc` across SysV (`xmm0`), Win64 (`[rsp+40]`), AAPCS64 (`s0`), AAPCS32 hard-float (`s0`) vs. soft-float (`[sp]`), and RV64F (`fa0`) vs. soft (`a4`).
 
+### 4.4 Hardware CFI, Security Primitives & v0.2.0 Chained ABI Extensions
+
+- **ELF Hardware CFI (`PT_GNU_PROPERTY`)**: `src/kernels/common/asm_macros.inc` emits `endbr64` (x86-64 ELF) and `hint #34` / `bti c` (AArch64 ELF) at every assembly function entry alongside 8-byte aligned `.note.gnu.property` notes (`IBT | SHSTK` on x86-64, `BTI` on AArch64), paired with `-fcf-protection=full` / `-mbranch-protection=bti` on hosted ELF builds.
+- **Fail-Closed ISA Dispatch**: `asmie_cpu_check_isa()` and `asmie_kernels_init_checked()` validate requested ISA override masks against host CPUID/HWCAP before installing assembly kernels, rejecting unsupported bits with `ASMIE_ERR_UNSUPPORTED` rather than risking `SIGILL`.
+- **Cryptographic Integrity, Zeroization & Sandboxing**: Freestanding FIPS 180-4 SHA-256 (`asmie_sha256`, `asmie_io_sha256`, `asmie_sha256_hex`), RFC 2104 HMAC-SHA256 (`asmie_hmac_sha256`), constant-time compare (`asmie_ct_memeq`), compiler-barrier memory erasure (`asmie_secure_zero`, `asmie_ctx_zeroize`, `ASMIE_CTX_FLAG_ZEROIZE_ON_FREE`), and opt-in Linux `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*` + `seccomp-bpf` + `Landlock` confinement (`asmie_sandbox_lock`).
+- **Zero-Malloc Constrained Decoding & Per-Op Profiling**: Fixed-size freestanding RFC 8259 JSON / closed-set ENUM grammar FSM (`asmie_grammar_t`) + pre-sampling `asmie_logit_proc_cb` hook, plus opt-in `ASMIE_CTX_FLAG_PROFILE` per-op cycle/latency telemetry (`asmie_op_profile_t`, compiled out on Cortex-M for `0 B` MCU overhead).
+- **Chained ELF Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1` frozen and chains `ASMIE_0.2` (`} ASMIE_0.1;`) for all 17 new `v0.2.0` public `ASMIE_API` entrypoints.
+
 ---
 
 ## 5. Native `.asmie` v1 XIP-Capable Binary Container
@@ -197,10 +205,11 @@ While ASMIE directly loads **GGUF v2/v3**, **SafeTensors**, **ONNX protobuf**, a
 Offset          Size                Section
 ───────────────────────────────────────────────────────────────────────────────
 0x0000          64 B                asmie_file_header_t   (magic="ASMI", v1, align, offsets, CRC32)
-0x0040          128 B               asmie_file_hparams_t  (fixed u32/f32 hyperparams — zero JSON!)
+0x0040          128 B               asmie_file_hparams_t  (fixed u32/f32 hyperparams, zero JSON!)
 0x00C0          64 B × n_tensors    asmie_file_tensor_desc_t[] (role ID, layer, expert, dtype, offset)
 vocab_offset    32 B + flat tables  asmie_file_vocab_header_t + XIP string blob & offset table
 data_offset     aligned payloads    Tensor payloads (each aligned to header.tensor_align: 64B or 16B)
+EOF - 32        32 B (optional)     Trailing SHA-256 over [0..total_file_size-32) when HAS_SHA256 set
 ```
 
 Key properties:
@@ -215,10 +224,10 @@ Key properties:
 | :--- | :--- | :--- | :--- |
 | **Compile Profile** | `PROFILE=cortex-m4` / `cortex-m0plus` (`ASMIE_MCU=1`, `ASMIE_FREESTANDING=1`) | `PROFILE=native` / `aarch64` (`ASMIE_USE_ASM=1`) | `PROFILE=native` (`AVX-512`/`SVE2`, multi-socket) |
 | **Target Hardware** | Cortex-M0+ / M4F / M7 / M55, RV32IM | Laptop/Desktop x86_64 AVX2, Apple Silicon / ARM64 NEON+DotProd, WASM | Multi-core EPYC/Xeon AVX-512 VNNI/BF16, Neoverse SVE2/I8MM |
-| **Code Footprint** | **< 24 KB Flash** (`-Os --gc-sections`, only needed kernels linked) | ~120–250 KB binary | ~250 KB binary |
+| **Code Footprint** | **< 24 KB Flash** (`-Os --gc-sections`, only needed kernels linked) | ~120-250 KB binary | ~250 KB binary |
 | **Model Storage** | `.asmie` XIP in on-chip Flash (`const uint8_t[]`) or QSPI Flash stream | Zero-copy `mmap` (GGUF / `.asmie` / SafeTensors) | `mmap` + `ASMIE_TENSOR_FLAG_STREAM` with per-layer `madvise(WILLNEED/DONTNEED)` |
 | **Memory Allocation** | **100% Static SRAM** (`asmie_ctx_init_static`, zero `malloc`) | Static-liveness arena (single aligned allocation) | Static-liveness arena + double-buffered layer staging buffer |
-| **KV Cache** | `I8` / `Q4_0` Attention-Sink Ring (`sink_len=4`, e.g. 128–256 window) | `F16` / `I8` Attention-Sink Ring or linear KV | Paged `F16`/`I8` KV or DeepSeek MLA compressed latent KV |
+| **KV Cache** | `I8` / `Q4_0` Attention-Sink Ring (`sink_len=4`, e.g. 128-256 window) | `F16` / `I8` Attention-Sink Ring or linear KV | Paged `F16`/`I8` KV or DeepSeek MLA compressed latent KV |
 | **Threading** | Single-threaded inline (`ASMIE_NO_THREADS=1`, zero sync overhead) | Cacheline-isolated assembly spin-barrier pool (`N` cores) | NUMA-aware worker pool + Top-K sparse MoE expert fan-out |
 | **Decoding Accel** | `TQ1_58` scalar/DSP LUT + optional N-gram lookback | Fused Norm+Q8, Gate+Up SwiGLU, N-gram / LayerSkip speculation | Tiled prefill GEMM, sparse active-expert streaming, speculative batch verify |
 
@@ -230,14 +239,14 @@ Consider a 4-layer `TQ1_58` micro-LLM (`hidden_size=128`, `intermediate_size=256
 - **Online FlashAttention scratch** (`O(head_dim)` = 32 floats): `128 B`
 - **INT8 Sink-Ring KV Cache** (`4 layers × 2 kv_heads × 128 tokens × 32 dim × 1B × 2 (K+V)` + scales): `~8.2 KB` (or `~4.1 KB` at `max_seq_len=64`)
 - **Model metadata & runtime structs**: `~1.5 KB`
-- **Total SRAM**: **~15.4 KB** — comfortably fits inside a **32 KB SRAM Cortex-M0+ / STM32 / RP2040 / nRF52** with room to spare for RTOS/application stack!
+- **Total SRAM**: **~15.4 KB**, comfortably fitting inside a **32 KB SRAM Cortex-M0+ / STM32 / RP2040 / nRF52** with room to spare for RTOS/application stack!
 
 ### Worked 671B+ MoE Streaming Execution Model
 
-For a 671B MoE model (e.g., DeepSeek-V3 Q4_K ~380 GB on NVMe) running on a 32–64 GB RAM workstation:
+For a 671B MoE model (e.g., DeepSeek-V3 Q4_K ~380 GB on NVMe) running on a 32-64 GB RAM workstation:
 1. Shared dense weights (`tok_emb`, norms, MLA projections, MoE routers, shared experts) are pinned or `mmap`'d.
 2. Routed experts carry `ASMIE_TENSOR_FLAG_STREAM` with exact `(io_offset, io_bytes)`.
-3. After computing `moe_router_w` and selecting the `Top-K` active experts (`K=8` of `256`, only **3.1%** of expert weights!), the runtime issues `io.advise(WILLNEED)` or asynchronous pread into `ctx->stream_staging` for ONLY those 8 experts while issuing `io.advise(DONTNEED)` on the completed previous layer — keeping resident RSS strictly bounded while achieving full NVMe-to-L2 streaming bandwidth!
+3. After computing `moe_router_w` and selecting the `Top-K` active experts (`K=8` of `256`, only **3.1%** of expert weights!), the runtime issues `io.advise(WILLNEED)` or asynchronous pread into `ctx->stream_staging` for ONLY those 8 experts while issuing `io.advise(DONTNEED)` on the completed previous layer, keeping resident RSS strictly bounded while achieving full NVMe-to-L2 streaming bandwidth!
 
 ---
 

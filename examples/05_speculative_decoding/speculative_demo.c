@@ -1,6 +1,6 @@
 /*
  * ASMIE - Assembly Inference Engine
- * Example 05: Lossless Speculative Decoding — All 3 Modes Side-by-Side
+ * Example 05: Lossless Speculative Decoding: All 3 Modes Side-by-Side
  *
  * Compares standard autoregressive decoding against ALL 3 lossless speculative
  * decoding modes built into ASMIE:

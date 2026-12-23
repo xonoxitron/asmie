@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 project(asmie
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "ASMIE - Pure Cross-Platform Assembly LLM Inference Engine"
     LANGUAGES C ASM
 )
@@ -73,6 +73,17 @@ else()
     set(ASMIE_ARCH_DIR "portable")
 endif()
 
+# Hardware CFI compiler flag (strictly hosted ELF x86_64 CET / AArch64 BTI;
+# never applied to freestanding, MCU, Win64, macOS, ARMv7, or RISC-V).
+set(ASMIE_ELF_CFI_FLAG "")
+if(UNIX AND NOT APPLE AND NOT ASMIE_FREESTANDING AND NOT ASMIE_MCU)
+    if(ASMIE_PROC_LOWER MATCHES "^(x86_64|amd64)$")
+        set(ASMIE_ELF_CFI_FLAG "-fcf-protection=full")
+    elseif(ASMIE_PROC_LOWER MATCHES "^(aarch64|arm64)$")
+        set(ASMIE_ELF_CFI_FLAG "-mbranch-protection=bti")
+    endif()
+endif()
+
 message(STATUS "ASMIE v${PROJECT_VERSION} | arch=${ASMIE_ARCH_DIR} | asm=${ASMIE_USE_ASM} | shared=${ASMIE_BUILD_SHARED} | examples=${ASMIE_BUILD_EXAMPLES} | freestanding=${ASMIE_FREESTANDING} | mcu=${ASMIE_MCU}")
 
 # ============================================================================
@@ -131,6 +142,11 @@ function(asmie_configure_lib_target target_name)
             target_compile_options(${target_name} PRIVATE
                 $<$<COMPILE_LANGUAGE:C>:-O3 -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2>
                 $<$<COMPILE_LANGUAGE:ASM>:-O3>
+            )
+        endif()
+        if(ASMIE_ELF_CFI_FLAG)
+            target_compile_options(${target_name} PRIVATE
+                $<$<COMPILE_LANGUAGE:C>:${ASMIE_ELF_CFI_FLAG}>
             )
         endif()
     elseif(MSVC)
@@ -213,11 +229,17 @@ if(ASMIE_LIB_SRCS)
         list(APPEND ASMIE_INSTALL_TARGETS asmie_shared)
     endif()
 
-    # Helper to apply ELF PIE + Full RELRO + NX stack hardening to hosted executables
+    # Helper to apply ELF PIE + Full RELRO + NX stack + hardware CFI to hosted executables
     function(asmie_harden_exe target_name)
         set_target_properties(${target_name} PROPERTIES POSITION_INDEPENDENT_CODE ON)
         if(UNIX AND NOT APPLE AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
             target_link_options(${target_name} PRIVATE -pie -Wl,-z,relro,-z,now,-z,noexecstack)
+            if(ASMIE_ELF_CFI_FLAG)
+                target_compile_options(${target_name} PRIVATE
+                    $<$<COMPILE_LANGUAGE:C>:${ASMIE_ELF_CFI_FLAG}>
+                    $<$<COMPILE_LANGUAGE:CXX>:${ASMIE_ELF_CFI_FLAG}>
+                )
+            endif()
         endif()
     endfunction()
 
@@ -287,6 +309,7 @@ if(ASMIE_LIB_SRCS)
             get_filename_component(test_name ${test_src} NAME_WE)
             add_executable(${test_name} ${test_src})
             target_link_libraries(${test_name} PRIVATE asmie)
+            asmie_harden_exe(${test_name})
             add_test(NAME ${test_name}
                 COMMAND ${test_name}
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -301,6 +324,7 @@ if(ASMIE_LIB_SRCS)
             get_filename_component(bench_name ${bench_src} NAME_WE)
             add_executable(${bench_name} ${bench_src})
             target_link_libraries(${bench_name} PRIVATE asmie)
+            asmie_harden_exe(${bench_name})
         endforeach()
     endif()
 else()

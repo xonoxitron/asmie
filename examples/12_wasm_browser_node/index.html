@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ASMIE — WebAssembly SIMD128 Kernel Playground</title>
+<title>ASMIE: WebAssembly SIMD128 Kernel Playground</title>
 <style>
   :root {
     --bg: #09090B;
@@ -122,18 +122,18 @@
 <div class="shell">
   <header>
     <div>
-      <div class="eyebrow">ASMIE v0.1.0 // WebAssembly 2.0 SIMD128 Silicon Playground</div>
+      <div class="eyebrow">ASMIE v0.2.0 // WebAssembly 2.0 SIMD128 Silicon Playground</div>
       <h1>Pure Assembly Microkernels in the Browser</h1>
       <p class="subtitle">
-        Zero external CDN dependencies. Runs ASMIE's exact 3,268-byte WebAssembly SIMD128 binary
-        compiled from <code>src/kernels/wasm/wasm_simd128.wat</code> (<code>f32x4</code>,
-        <code>i32x4.dot_i16x8_s</code>, <code>i8x16.swizzle</code> T-MAC 1.58-bit LUT, and
-        Cody-Waite degree-6 <code>expf</code>) directly inside your browser engine.
+        Zero external CDN dependencies. Runs ASMIE's exact 3,577-byte WebAssembly SIMD128 binary
+        compiled from <code>src/kernels/wasm/wasm_simd128.wat</code> (bounded 4 GiB memory,
+        <code>f32x4</code>, <code>i32x4.dot_i16x8_s</code> Q8_0/Q4_0, <code>i8x16.swizzle</code>
+        T-MAC 1.58-bit LUT, and Cody-Waite degree-6 <code>expf</code>) directly inside your browser engine.
       </p>
     </div>
     <div class="pill-row">
       <div class="pill ok" id="pill-simd">WASM SIMD128: <strong>CHECKING...</strong></div>
-      <div class="pill" id="pill-size">BINARY: <strong>3,268 B</strong></div>
+      <div class="pill" id="pill-size">BINARY: <strong>3,577 B</strong></div>
     </div>
   </header>
 
@@ -141,10 +141,11 @@
     <div class="field">
       <label for="sel-kernel">KERNEL</label>
       <select id="sel-kernel">
-        <option value="all">All 6 SIMD128 Exports</option>
+        <option value="all">All 7 SIMD128 Exports</option>
         <option value="vec_dot_f32">asmie_vec_dot_f32_wasm</option>
         <option value="gemv_f32">asmie_gemv_f32_wasm</option>
         <option value="vec_dot_q8_0">asmie_vec_dot_q8_0_q8_0_wasm</option>
+        <option value="vec_dot_q4_0">asmie_vec_dot_q4_0_q8_0_wasm</option>
         <option value="gemv_tq1_58">asmie_gemv_tq1_58_lut_wasm (i8x16.swizzle)</option>
         <option value="rmsnorm_f32">asmie_rmsnorm_f32_wasm</option>
         <option value="swiglu_f32">asmie_swiglu_f32_wasm</option>
@@ -161,19 +162,19 @@
   <div class="grid">
     <div class="kpi">
       <div class="kpi-label">Kernels Verified</div>
-      <div class="kpi-val" id="kpi-passed">— / 6</div>
+      <div class="kpi-val" id="kpi-passed">- / 7</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Peak SIMD128 Speedup</div>
-      <div class="kpi-val accent" id="kpi-peak">—</div>
+      <div class="kpi-val accent" id="kpi-peak">-</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">Worst Numerical Drift</div>
-      <div class="kpi-val" id="kpi-err">—</div>
+      <div class="kpi-val" id="kpi-err">-</div>
     </div>
     <div class="kpi">
       <div class="kpi-label">T-MAC LUT Throughput</div>
-      <div class="kpi-val" id="kpi-tmac">—</div>
+      <div class="kpi-val" id="kpi-tmac">-</div>
     </div>
   </div>
 
@@ -210,7 +211,7 @@
   </div>
 
   <footer>
-    <span>ASMIE — Pure Cross-Platform Assembly LLM Inference Engine</span>
+    <span>ASMIE: Pure Cross-Platform Assembly LLM Inference Engine</span>
     <span>Palette: Swiss Architectural Silicon (#09090B / #FF541F) // Zero External Dependencies</span>
   </footer>
 </div>
@@ -219,9 +220,9 @@
 (() => {
   "use strict";
 
-  // Exact validated 3,268-byte WebAssembly 2.0 SIMD128 module from src/kernels/wasm/wasm_simd128.wat
+  // Exact validated 3,577-byte WebAssembly 2.0 SIMD128 module from src/kernels/wasm/wasm_simd128.wat (v0.2.0)
   const WASM_B64 =
-    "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";
+    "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";
 
   function decodeB64(str) {
     const bin = atob(str);
@@ -293,9 +294,10 @@
     return;
   }
 
-  const memory = new WebAssembly.Memory({ initial: 32 });
-  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), { env: { memory } });
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {});
   const ex = instance.exports;
+  const memory = ex.memory;
+  memory.grow(31);
   const u8 = new Uint8Array(memory.buffer);
   const f32 = new Float32Array(memory.buffer);
   const dv = new DataView(memory.buffer);
@@ -374,6 +376,41 @@
       }
       const t1 = performance.now();
       for (let it = 0; it < iters; it++) ex.asmie_vec_dot_q8_0_q8_0_wasm(outOff, wOff, xOff, N);
+      const t2 = performance.now();
+      return { err: Math.abs(dv.getFloat32(outOff, true) - ref), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
+    });
+
+    run("vec_dot_q4_0", "asmie_vec_dot_q4_0_q8_0_wasm", "i8x16.sub + dot_i16x8_s", "N=1024", 1e-3, () => {
+      const N = 1024, nb = N / 32, outOff = 64, wOff = 256, xOff = 4096;
+      for (let b = 0; b < nb; b++) {
+        const wp = wOff + b * 18, xp = xOff + b * 34;
+        dv.setUint16(wp, f32ToF16(0.05 + Math.abs(rng()) * 0.2), true);
+        dv.setUint16(xp, f32ToF16(0.05 + Math.abs(rng()) * 0.2), true);
+        for (let j = 0; j < 16; j++) {
+          const lo = Math.floor((rng() + 1) * 7.99) & 0x0f;
+          const hi = Math.floor((rng() + 1) * 7.99) & 0x0f;
+          u8[wp + 2 + j] = lo | (hi << 4);
+        }
+        for (let j = 0; j < 32; j++) dv.setInt8(xp + 2 + j, Math.round(rng() * 120));
+      }
+      let ref = 0;
+      const t0 = performance.now();
+      for (let it = 0; it < iters; it++) {
+        let sum = 0;
+        for (let b = 0; b < nb; b++) {
+          const wp = wOff + b * 18, xp = xOff + b * 34;
+          let isum = 0;
+          for (let j = 0; j < 16; j++) {
+            const byte = u8[wp + 2 + j];
+            isum += ((byte & 0x0f) - 8) * dv.getInt8(xp + 2 + j) +
+                    ((byte >>> 4) - 8) * dv.getInt8(xp + 18 + j);
+          }
+          sum += isum * (f16ToF32(dv.getUint16(wp, true)) * f16ToF32(dv.getUint16(xp, true)));
+        }
+        ref = sum;
+      }
+      const t1 = performance.now();
+      for (let it = 0; it < iters; it++) ex.asmie_vec_dot_q4_0_q8_0_wasm(outOff, wOff, xOff, N);
       const t2 = performance.now();
       return { err: Math.abs(dv.getFloat32(outOff, true) - ref), jsUs: (t1 - t0) * 1000 / iters, wasmUs: (t2 - t1) * 1000 / iters };
     });
@@ -484,7 +521,7 @@
     document.getElementById("kpi-peak").textContent = `${maxSp.toFixed(2)}x`;
     document.getElementById("kpi-err").textContent = Math.max(...rows.map(r => r.err)).toExponential(2);
     const tmac = rows.find(r => r.key === "gemv_tq1_58");
-    document.getElementById("kpi-tmac").textContent = tmac ? `${tmac.gops.toFixed(2)} GOPS` : "—";
+    document.getElementById("kpi-tmac").textContent = tmac ? `${tmac.gops.toFixed(2)} GOPS` : "-";
     runStatus.textContent = nPass === rows.length ? "ALL PASS" : "CHECK FAILURES";
     logOut.textContent = logs.join("\n");
   }

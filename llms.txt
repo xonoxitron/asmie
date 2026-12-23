@@ -1,0 +1,42 @@
+# ASMIE (Assembly Inference Engine)
+
+> Pure hand-tuned cross-platform assembly LLM inference engine with zero external dependencies and a strictly freestanding ISO C99 core (`v0.2.0`, MIT License). Runs GGUF v2/v3, SafeTensors, ONNX protobuf, llama2.c, and Flash-XIP `.asmie` v1 models from `<24 KB` Flash / `<16 KB` SRAM bare-metal ARM Cortex-M microcontrollers up to 671B+ Sparse MoE servers across x86-64 (SSE2/AVX2/AVX-512), AArch64 (NEON/FP16/DotProd/I8MM/SVE2), ARMv7-A, ARM Cortex-M (M0+/M4/M4F/M7/M55), RISC-V (RV64GC/RVV 1.0), and WebAssembly (WASM32 & WASM64 Memory64 SIMD128).
+
+- Repository: https://github.com/xonoxitron/asmie
+- Version: `0.2.0`
+- License: MIT
+- Core invariants: zero external dependencies, freestanding ISO C99 headers, zero `malloc()` on the inference hot path, fail-closed host ISA gating, ELF hardware CFI (`IBT`/`SHSTK`/`BTI`), FULL RELRO + `BIND_NOW` + PIE + `0 TEXTREL`, 76 chained `ASMIE_0.1`+`ASMIE_0.2` public symbols, 14/14 verified gates (`6,845/6,845` native/ASan/TSan/Valgrind checks, `<24 KB` Cortex-M0+ Flash / `14.23 KB` SRAM).
+
+## Architecture & Public C99 ABI
+- [README.md](README.md): Project overview, 30-second quickstarts, verified benchmarks, 14 production examples, CLI reference
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Frozen C99 ABI, acyclic header DAG, static-liveness arena, `.asmie` v1 XIP container, MCU & 671B MoE scaling
+- [docs/RESEARCH.md](docs/RESEARCH.md): Mathematical derivations, overflow proofs, and arXiv references for all 6 core breakthroughs
+- [docs/ISA_MICROKERNELS.md](docs/ISA_MICROKERNELS.md): Cross-ABI register contracts (`<= 6` args), `asm_macros.inc`, and microkernel blueprints across 6 ISAs
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Reproducible hardware benchmarks, bare-metal MCU sizes, and full multi-platform verification matrix
+- [docs/PORTING.md](docs/PORTING.md): Step-by-step guide to adding a new CPU ISA, OS, or bare-metal MCU target
+- [include/asmie/asmie.h](include/asmie/asmie.h): Top-level single-header C99 umbrella API
+- [include/asmie/asmie_platform.h](include/asmie/asmie_platform.h): ISA detection, fail-closed `asmie_cpu_check_isa()`, SHA-256 / HMAC-SHA256, `asmie_secure_zero()`, `asmie_ct_memeq()`, opt-in Linux `asmie_sandbox_lock()`
+- [include/asmie/asmie_kernels.h](include/asmie/asmie_kernels.h): 57-slot `asmie_kops_t` vtable and fail-closed `asmie_kernels_init_checked()`
+- [include/asmie/asmie_model.h](include/asmie/asmie_model.h): Model, KV cache, zero-malloc JSON/ENUM grammar FSM (`asmie_grammar_t`), logit processor hook, `asmie_ctx_zeroize()`, and per-op cycle profiler (`asmie_op_profile_t`)
+- [include/asmie/asmie_formats.h](include/asmie/asmie_formats.h): 5-format loaders, `.asmie` v1 XIP container spec (CRC32 + optional trailing SHA-256), atomic export
+
+## Agent-Native Interfaces & Security
+- [AGENTS.md](AGENTS.md): Engineering invariants, module boundaries, Cortex-M0+ Flash budget rules, and build/test verification matrix for coding agents
+- [skills/asmie/SKILL.md](skills/asmie/SKILL.md): Compact operational skill for driving `asmie-cli --json`, MCP stdio server, structured JSON/enum decoding, SHA-256 receipts, and sandboxing
+- [SECURITY.md](SECURITY.md): Threat model, parser anti-DoS/anti-traversal caps, ELF CET/BTI/RELRO/PIE hardening, seccomp+Landlock sandbox, HTTP server abuse countermeasures
+- [examples/13_mcp_stdio_server/mcp_server.c](examples/13_mcp_stdio_server/mcp_server.c): Zero-dependency JSON-RPC 2.0 stdio MCP server exposing 5 strict read-only tools (`asmie_info`, `asmie_host_features`, `asmie_estimate_memory`, `asmie_verify_model`, `asmie_generate`)
+- [examples/14_structured_json_agent/structured_json.c](examples/14_structured_json_agent/structured_json.c): Constrained RFC 8259 JSON & ENUM decoding, custom logit processor, per-op profiler, SHA-256 verification, and secret zeroization
+
+## Language Bindings, CLI & Examples
+- [examples/README.md](examples/README.md): Complete catalog of all 14 auto-testable mainstream examples (`make examples && make test-examples`)
+- [bindings/cpp/asmie.hpp](bindings/cpp/asmie.hpp): Header-only zero-dependency C++17/C++20 RAII wrapper (`Model`, `Context`, `Grammar`, `SandboxConfig`, SHA-256, profiler, zeroize)
+- [bindings/python/asmie.py](bindings/python/asmie.py): Zero-pip Python 3 stdlib `ctypes` wrapper (`AsmieModel`, `AsmieContext`, `AsmieGrammar`, `check_isa`, SHA-256/HMAC, profiler, sandbox)
+- [mcu/README.md](mcu/README.md): Bare-metal ARM Cortex-M4F, Cortex-M4, and Cortex-M0+ Flash/SRAM measurements and live QEMU execution guide
+- [tools/convert_to_asmie.py](tools/convert_to_asmie.py): Zero-dependency Python converter (`.gguf`/`.safetensors`/`.onnx`/`.bin` → `.asmie` v1, `--dtype tq1_58`, `--sha256`, `--emit-c-header`)
+- [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and PR checklist
+- [CHANGELOG.md](CHANGELOG.md): Version history (`v0.1.0`, `v0.2.0`)
+
+## CLI Machine Contract (`asmie-cli`)
+- Exit codes: `0` = success, `1` = runtime / verification / unsupported-ISA error (fail-closed, never `SIGILL`), `2` = CLI usage / argument error.
+- Structured JSON mode: pass `--json` with `--info`, `--host-features`, generation (`--model ... --prompt ...`), `--export-asmie`, or `--profile`.
+- Security & attestation flags: `--verify-sha256 <64-hex>`, `--export-sha256`, `--receipt <path>`, `--receipt-key <secret>` (or `ASMIE_RECEIPT_KEY`), `--json-mode`, `--zeroize`, `--sandbox`.

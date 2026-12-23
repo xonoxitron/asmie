@@ -34,6 +34,9 @@ extern void asmie_fused_gate_up_swiglu_q8_0_a64_neon(float *out, const void *w_g
                                                      const void *x_q8, size_t m, size_t k);
 extern void asmie_fused_gate_up_swiglu_q4_0_a64_neon(float *out, const void *w_gate, const void *w_up,
                                                      const void *x_q8, size_t m, size_t k);
+extern void asmie_fused_gate_up_swiglu_tq1_58_neon(float *out, const void *w_gate_tiles,
+                                                   const void *w_up_tiles, const void *lut,
+                                                   size_t m, size_t k);
 
 /* ---- Baseline ARMv8.0 NEON GEMM, Math, Norm, Quant & Barrier ---- */
 extern void asmie_gemm_tiled_f32_a64_neon(float *c, const void *a, const void *b,
@@ -46,7 +49,12 @@ extern void asmie_swiglu_f32_a64_neon(float *out, const float *gate, const float
 extern void asmie_silu_f32_a64_neon(float *out, const float *x, size_t n);
 extern void asmie_softmax_f32_a64_neon(float *out, const float *x, size_t n);
 extern void asmie_rope_f32_a64_neon(float *x, const asmie_rope_params_t *p);
+extern void asmie_flash_attn_head_f32_neon(float *out, const float *q,
+                                           const asmie_attn_params_t *p);
+extern void asmie_portable_flash_attn_head_f32(float *out, const float *q,
+                                               const asmie_attn_params_t *p);
 extern void asmie_quantize_row_q8_0_a64_neon(void *dst_q8, const float *src, size_t n);
+extern void asmie_quantize_row_q8_k_neon(void *dst_q8k, const float *src, size_t n);
 extern void asmie_dequantize_row_f16_a64_neon(float *dst, const asmie_f16_t *src, size_t n);
 extern void asmie_dequantize_row_q8_0_a64_neon(float *dst, const void *src_q8, size_t n);
 extern void asmie_dequantize_row_q4_0_a64_neon(float *dst, const void *src_q4, size_t n);
@@ -64,6 +72,10 @@ extern void asmie_vec_dot_q4_0_q8_0_a64_dotprod(float *out, const void *w, const
 extern void asmie_gemv_q4_0_q8_0_a64_dotprod(float *y, const void *w, const void *x_q8, size_t m, size_t k);
 extern void asmie_vec_dot_q4_k_q8_0_a64_dotprod(float *out, const void *w, const void *x_q8, size_t n);
 extern void asmie_gemv_q4_k_q8_0_a64_dotprod(float *y, const void *w, const void *x_q8, size_t m, size_t k);
+extern void asmie_vec_dot_q4_k_q8_k_dotprod(float *out, const void *w, const void *x_q8k, size_t n);
+extern void asmie_gemv_q4_k_q8_k_dotprod(float *y, const void *w, const void *x_q8k, size_t m, size_t k);
+extern void asmie_vec_dot_q6_k_q8_k_dotprod(float *out, const void *w, const void *x_q8k, size_t n);
+extern void asmie_gemv_q6_k_q8_k_dotprod(float *y, const void *w, const void *x_q8k, size_t m, size_t k);
 extern void asmie_fused_gate_up_swiglu_q8_0_a64_dotprod(float *out, const void *w_gate, const void *w_up,
                                                         const void *x_q8, size_t m, size_t k);
 extern void asmie_fused_gate_up_swiglu_q4_0_a64_dotprod(float *out, const void *w_gate, const void *w_up,
@@ -189,12 +201,26 @@ static void a64_rope_sincos_f64(double angle, float *s_out, float *c_out) {
     *c_out = (float)c;
 }
 
-/* Forward declaration (hidden DSO visibility — invoked only via tail-branch
+/* Forward declaration (hidden DSO visibility, invoked only via tail-branch
  * from asmie_rope_f32_a64_neon when cos_row / sin_row are NULL). */
 #if ASMIE_CC_GCC || ASMIE_CC_CLANG
 __attribute__((visibility("hidden")))
 #endif
 void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p);
+
+/* Safe thread-local-free FlashAttention trampoline: NEON fast path for
+ * F32 / F16 / I8 KV caches; portable fallback for Q8_0 / Q4_0 KV caches. */
+static void asmie_flash_attn_f32_a64_trampoline(float *out, const float *q,
+                                                const asmie_attn_params_t *p) {
+    if (ASMIE_LIKELY(out != NULL && q != NULL && p != NULL &&
+                     (p->kv_dtype == (uint32_t)ASMIE_DTYPE_F32 ||
+                      p->kv_dtype == (uint32_t)ASMIE_DTYPE_F16 ||
+                      p->kv_dtype == (uint32_t)ASMIE_DTYPE_I8))) {
+        asmie_flash_attn_head_f32_neon(out, q, p);
+        return;
+    }
+    asmie_portable_flash_attn_head_f32(out, q, p);
+}
 
 void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p) {
     if (x == NULL || p == NULL || p->n_heads == 0U) {
@@ -261,9 +287,10 @@ void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
         kops->gemv_q4_k_q8_0       = asmie_gemv_q4_k_q8_0_a64_neon;
         kops->gemv_tq1_58_lut      = asmie_gemv_tq1_58_lut_a64_neon;
 
-        kops->fused_gate_up_swiglu_f32  = asmie_fused_gate_up_swiglu_f32_a64_neon;
-        kops->fused_gate_up_swiglu_q8_0 = asmie_fused_gate_up_swiglu_q8_0_a64_neon;
-        kops->fused_gate_up_swiglu_q4_0 = asmie_fused_gate_up_swiglu_q4_0_a64_neon;
+        kops->fused_gate_up_swiglu_f32    = asmie_fused_gate_up_swiglu_f32_a64_neon;
+        kops->fused_gate_up_swiglu_q8_0   = asmie_fused_gate_up_swiglu_q8_0_a64_neon;
+        kops->fused_gate_up_swiglu_q4_0   = asmie_fused_gate_up_swiglu_q4_0_a64_neon;
+        kops->fused_gate_up_swiglu_tq1_58 = asmie_fused_gate_up_swiglu_tq1_58_neon;
 
         kops->gemm_tiled_f32       = asmie_gemm_tiled_f32_a64_neon;
 
@@ -273,8 +300,10 @@ void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
         kops->silu_f32             = asmie_silu_f32_a64_neon;
         kops->softmax_f32          = asmie_softmax_f32_a64_neon;
         kops->rope_f32             = asmie_rope_f32_a64_neon;
+        kops->flash_attn_head_f32  = asmie_flash_attn_f32_a64_trampoline;
 
         kops->quantize_row_q8_0    = asmie_quantize_row_q8_0_a64_neon;
+        kops->quantize_row_q8_k    = asmie_quantize_row_q8_k_neon;
         kops->dequantize_row_f16   = asmie_dequantize_row_f16_a64_neon;
         kops->dequantize_row_q8_0  = asmie_dequantize_row_q8_0_a64_neon;
         kops->dequantize_row_q4_0  = asmie_dequantize_row_q4_0_a64_neon;
@@ -305,6 +334,10 @@ void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
         kops->gemv_q4_0_q8_0            = asmie_gemv_q4_0_q8_0_a64_dotprod;
         kops->vec_dot_q4_k_q8_0         = asmie_vec_dot_q4_k_q8_0_a64_dotprod;
         kops->gemv_q4_k_q8_0            = asmie_gemv_q4_k_q8_0_a64_dotprod;
+        kops->vec_dot_q4_k_q8_k         = asmie_vec_dot_q4_k_q8_k_dotprod;
+        kops->gemv_q4_k_q8_k            = asmie_gemv_q4_k_q8_k_dotprod;
+        kops->vec_dot_q6_k_q8_k         = asmie_vec_dot_q6_k_q8_k_dotprod;
+        kops->gemv_q6_k_q8_k            = asmie_gemv_q6_k_q8_k_dotprod;
         kops->fused_gate_up_swiglu_q8_0 = asmie_fused_gate_up_swiglu_q8_0_a64_dotprod;
         kops->fused_gate_up_swiglu_q4_0 = asmie_fused_gate_up_swiglu_q4_0_a64_dotprod;
         kops->gemm_tiled_q8_0_q8_0      = asmie_gemm_tiled_q8_0_q8_0_a64_dotprod;

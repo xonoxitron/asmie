@@ -749,10 +749,21 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
  * 4. Public Detokenize API (`asmie_detokenize`)
  * ============================================================================ */
 
-asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
-                                int32_t token_id,
-                                char *out_buf, size_t out_cap,
-                                size_t *out_len) {
+int asmie_tok_is_gpt2_encoded(const asmie_tokenizer_t *tok) {
+    if (!tok || tok->type != ASMIE_TOK_BPE ||
+        !tok->string_blob || !tok->token_offsets || !tok->token_lens) {
+        return 0;
+    }
+    const uint8_t gpt2_space[2] = { 0xC4U, 0xA0U }; /* U+0120 */
+    return (tok_find_piece(tok, gpt2_space, 2U) >= 0) &&
+           (tok_find_piece(tok, " ", 1U) < 0);
+}
+
+asmie_status_t asmie_detokenize_with_hint(const asmie_tokenizer_t *tok,
+                                          int32_t token_id,
+                                          int is_gpt2_encoded,
+                                          char *out_buf, size_t out_cap,
+                                          size_t *out_len) {
     if (!tok || (out_cap > 0U && !out_buf)) {
         return ASMIE_ERR_INVALID_ARG;
     }
@@ -840,9 +851,6 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
         }
     } else if (tok->type == ASMIE_TOK_BPE) {
         /* Convert GPT-2 unicode byte-level glyphs back to raw bytes if present */
-        const uint8_t gpt2_space[2] = { 0xC4U, 0xA0U }; /* U+0120 */
-        int is_gpt2_encoded = (tok_find_piece(tok, gpt2_space, 2U) >= 0) &&
-                              (tok_find_piece(tok, " ", 1U) < 0);
         if (is_gpt2_encoded) {
             while (i < plen) {
                 uint32_t cp = 0U;
@@ -896,5 +904,16 @@ asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
         out_buf[written] = '\0';
     }
     return ASMIE_OK;
+}
+
+asmie_status_t asmie_detokenize(const asmie_tokenizer_t *tok,
+                                int32_t token_id,
+                                char *out_buf, size_t out_cap,
+                                size_t *out_len) {
+    int is_gpt2 = (tok && tok->type == ASMIE_TOK_BPE)
+                      ? asmie_tok_is_gpt2_encoded(tok)
+                      : 0;
+    return asmie_detokenize_with_hint(tok, token_id, is_gpt2,
+                                      out_buf, out_cap, out_len);
 }
 #endif /* !ASMIE_ARCH_ARM_CORTEX_M */

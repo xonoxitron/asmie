@@ -9,7 +9,7 @@
  *     transfer with ZERO atomic RMW (`lock xadd`) contention on dispatch.
  *   - Per-worker cacheline-padded completion slots (`done_slots[tid-1].done_gen`):
  *     Each worker signals completion with a plain release store to its own
- *     exclusive 64B cacheline — ZERO false sharing, ZERO `lock` contention!
+ *     exclusive 64B cacheline: ZERO false sharing, ZERO `lock` contention!
  *   - Hybrid spin-before-park: ultra-tight spin -> architecture pause (~440 us,
  *     zero mutex/futex during active token generation) -> OS condvar park
  *     (0% idle CPU between prompts), protected by a SeqCst Dekker wakeup check.

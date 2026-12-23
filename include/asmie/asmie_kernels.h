@@ -27,7 +27,7 @@ ASMIE_EXTERN_C_BEGIN
 #define ASMIE_GEMM_FLAG_B_TRANSPOSE (UINT32_C(1) << 1) /* B is [N, K] row-major (default) */
 
 /*
- * Tiled GEMM parameters (48 bytes — IDENTICAL layout on 32-bit and 64-bit!).
+ * Tiled GEMM parameters (48 bytes; IDENTICAL layout on 32-bit and 64-bit!).
  * Passed as arg 4: gemm_tiled_*(float *c, const void *a, const void *b, const asmie_gemm_params_t *p)
  */
 typedef struct asmie_gemm_params_s {
@@ -240,6 +240,20 @@ typedef struct asmie_kops_s {
  * or `ASMIE_ISA_PORTABLE` to force pure freestanding C99 reference kernels.
  */
 ASMIE_API void asmie_kernels_init(asmie_kops_t *kops, uint64_t isa_override);
+
+/*
+ * Fail-closed kernel dispatcher: validates `isa_override` against host CPU
+ * capabilities before installing assembly microkernels.
+ *   - `isa_override == 0`: auto-detects best supported ISA and returns ASMIE_OK.
+ *   - `isa_override` is a subset of `asmie_cpu_detect_isa()` (or `ASMIE_ISA_PORTABLE`):
+ *     initializes `kops` for that downgraded tier and returns ASMIE_OK.
+ *   - Any feature bit absent on this host: writes the missing mask to
+ *     `*missing_out` (if non-NULL), does NOT install unsupported assembly kernels,
+ *     and returns ASMIE_ERR_UNSUPPORTED.
+ */
+ASMIE_API asmie_status_t asmie_kernels_init_checked(asmie_kops_t *kops,
+                                                    uint64_t isa_override,
+                                                    uint64_t *missing_out);
 
 /* Populate every slot in `kops` with the universal freestanding C99 reference. */
 ASMIE_API void asmie_kernels_init_portable(asmie_kops_t *kops);

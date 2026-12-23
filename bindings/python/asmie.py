@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE (Assembly Inference Engine) — Zero-Dependency Python 3 ctypes Binding.
+ASMIE (Assembly Inference Engine) v0.2.0 - Zero-Dependency Python 3 ctypes Binding.
 
 Requires ZERO pip packages (100% Python 3 standard library). Loads `libasmie.so`
 (Linux/BSD), `libasmie.dylib` (macOS), or `libasmie.dll` / `asmie.dll` (Windows).
@@ -26,24 +26,47 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "AsmieError",
     "CpuInfo",
     "ModelConfig",
     "MemoryBudget",
     "PerfStats",
+    "OpProfileEntry",
+    "OpProfile",
+    "AsmieGrammar",
     "AsmieModel",
     "AsmieContext",
     "load_library",
     "cpu_info",
     "detect_isa",
+    "check_isa",
     "isa_names",
     "dtype_name",
     "format_name",
+    "sha256",
+    "sha256_hex",
+    "hmac_sha256",
+    "ct_memeq",
+    "secure_zero",
+    "sandbox_lock",
     "generate",
-    # Enums / Constants
+    # Status codes
     "OK",
+    "ERR_INVALID_ARG",
+    "ERR_OOM",
+    "ERR_IO",
+    "ERR_FORMAT",
+    "ERR_UNSUPPORTED",
+    "ERR_CORRUPT",
+    "ERR_ALIGN",
+    "ERR_BOUNDS",
+    "ERR_NOT_FOUND",
+    "ERR_STATE",
+    "ERR_OVERFLOW",
+    "ERR_INTERNAL",
+    # Enums / Constants
     "FMT_AUTO",
     "FMT_ASMIE",
     "FMT_GGUF",
@@ -68,17 +91,46 @@ __all__ = [
     "SPEC_NGRAM",
     "SPEC_LAYERSKIP",
     "SPEC_DRAFT_MODEL",
+    "FILE_FLAG_XIP_READY",
+    "FILE_FLAG_LUT_PACKED",
+    "FILE_FLAG_HAS_VOCAB",
+    "FILE_FLAG_HAS_CRC32",
+    "FILE_FLAG_HAS_SHA256",
+    "CTX_FLAG_ZEROIZE_ON_FREE",
+    "CTX_FLAG_PROFILE",
+    "GRAMMAR_NONE",
+    "GRAMMAR_JSON",
+    "GRAMMAR_ENUM",
+    "GRAMMAR_MAX_DEPTH",
+    "SANDBOX_ALLOW_STDOUT",
+    "SANDBOX_ALLOW_NET_CLIENT",
+    "SANDBOX_ALLOW_NET_SERVER",
+    "SANDBOX_ALLOW_FS_READ",
+    "SANDBOX_STRICT",
+    "SANDBOX_LAYER_NO_NEW_PRIVS",
+    "SANDBOX_LAYER_RLIMIT",
+    "SANDBOX_LAYER_SECCOMP",
+    "SANDBOX_LAYER_LANDLOCK",
     "ISA_PORTABLE",
 ]
 
 # ============================================================================
-# 1. Frozen ABI Constants (Synced with include/asmie/*.h)
+# 1. Frozen ABI Constants (Synced with include/asmie/*.h v0.2.0)
 # ============================================================================
 
 OK = 0
+ERR_INVALID_ARG = -1
 ERR_OOM = -2
+ERR_IO = -3
+ERR_FORMAT = -4
+ERR_UNSUPPORTED = -5
+ERR_CORRUPT = -6
+ERR_ALIGN = -7
 ERR_BOUNDS = -8
+ERR_NOT_FOUND = -9
 ERR_STATE = -10
+ERR_OVERFLOW = -11
+ERR_INTERNAL = -12
 
 # asmie_format_t
 FMT_AUTO = 0
@@ -113,6 +165,16 @@ SPEC_NGRAM = 1
 SPEC_LAYERSKIP = 2
 SPEC_DRAFT_MODEL = 3
 
+# asmie_grammar_mode_t
+GRAMMAR_NONE = 0
+GRAMMAR_JSON = 1
+GRAMMAR_ENUM = 2
+GRAMMAR_MAX_DEPTH = 32
+
+# asmie_ctx_params_t.flags
+CTX_FLAG_ZEROIZE_ON_FREE = 1 << 0
+CTX_FLAG_PROFILE = 1 << 1
+
 # asmie_io_flags
 IO_FLAG_READONLY = 1 << 0
 IO_FLAG_XIP = 1 << 1
@@ -122,6 +184,19 @@ FILE_FLAG_XIP_READY = 1 << 0
 FILE_FLAG_LUT_PACKED = 1 << 1
 FILE_FLAG_HAS_VOCAB = 1 << 2
 FILE_FLAG_HAS_CRC32 = 1 << 3
+FILE_FLAG_HAS_SHA256 = 1 << 4
+
+# asmie_sandbox_cfg_t.flags & asmie_sandbox_status_t.active_layers
+SANDBOX_ALLOW_STDOUT = 1 << 0
+SANDBOX_ALLOW_NET_CLIENT = 1 << 1
+SANDBOX_ALLOW_NET_SERVER = 1 << 2
+SANDBOX_ALLOW_FS_READ = 1 << 3
+SANDBOX_STRICT = 1 << 4
+
+SANDBOX_LAYER_NO_NEW_PRIVS = 1 << 0
+SANDBOX_LAYER_RLIMIT = 1 << 1
+SANDBOX_LAYER_SECCOMP = 1 << 2
+SANDBOX_LAYER_LANDLOCK = 1 << 3
 
 # ISA bitmask flags (include/asmie/asmie_platform.h)
 ISA_NONE = 0
@@ -155,7 +230,11 @@ ISA_ARM_MVE = 1 << 27
 ISA_ARM_NEON32 = 1 << 28
 ISA_RV_GC = 1 << 30
 ISA_RV_RVV_1_0 = 1 << 31
+ISA_RV_ZFH = 1 << 32
+ISA_RV_ZVFH = 1 << 33
+ISA_RV_ZBB = 1 << 34
 ISA_WASM_SIMD128 = 1 << 36
+ISA_WASM_RELAXED = 1 << 37
 
 _DTYPE_BY_NAME = {
     "f32": DTYPE_F32,
@@ -179,7 +258,7 @@ _SPEC_BY_NAME = {
 }
 
 # ============================================================================
-# 2. Exact C Struct Mirrors (ABI-Verified Against include/asmie/*.h)
+# 2. Exact C Struct Mirrors (ABI-Verified Against include/asmie/*.h v0.2.0)
 # ============================================================================
 
 _ASMIE_TOKEN_CB = ctypes.CFUNCTYPE(
@@ -187,6 +266,13 @@ _ASMIE_TOKEN_CB = ctypes.CFUNCTYPE(
     ctypes.c_int32,
     ctypes.c_void_p,
     ctypes.c_size_t,
+    ctypes.c_void_p,
+)
+
+_ASMIE_LOGIT_PROC_CB = ctypes.CFUNCTYPE(
+    None,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.c_uint32,
     ctypes.c_void_p,
 )
 
@@ -228,6 +314,22 @@ class _CAsmieIo(ctypes.Structure):
     ]
 
 
+class _CAsmieSandboxCfg(ctypes.Structure):
+    _fields_ = [
+        ("flags", ctypes.c_uint32),
+        ("rlimit_cpu_secs", ctypes.c_uint32),
+        ("rlimit_as_bytes", ctypes.c_uint64),
+        ("readonly_path", ctypes.c_char_p),
+    ]
+
+
+class _CAsmieSandboxStatus(ctypes.Structure):
+    _fields_ = [
+        ("active_layers", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
 class _CAsmieArena(ctypes.Structure):
     _fields_ = [
         ("base", ctypes.c_void_p),
@@ -263,6 +365,8 @@ class _CAsmieLoadOptions(ctypes.Structure):
         ("tokenizer_path", ctypes.c_char_p),
         ("meta_buf", ctypes.c_void_p),
         ("meta_buf_bytes", ctypes.c_size_t),
+        ("verify_sha256", ctypes.c_uint32),
+        ("expected_sha256", ctypes.c_uint8 * 32),
     ]
 
 
@@ -346,6 +450,23 @@ class _CAsmieModel(ctypes.Structure):
     ]
 
 
+class _CAsmieGrammar(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_int),
+        ("stack", ctypes.c_uint8 * GRAMMAR_MAX_DEPTH),
+        ("depth", ctypes.c_uint32),
+        ("state", ctypes.c_uint32),
+        ("substate", ctypes.c_uint32),
+        ("json_flags", ctypes.c_uint32),
+        ("enum_choices", ctypes.POINTER(ctypes.c_char_p)),
+        ("n_choices", ctypes.c_uint32),
+        ("matched_prefix_len", ctypes.c_uint32),
+        ("matched_choice_idx", ctypes.c_uint32),
+        ("failed", ctypes.c_uint32),
+        ("complete", ctypes.c_uint32),
+    ]
+
+
 class _CAsmieSamplerConfig(ctypes.Structure):
     _fields_ = [
         ("temperature", ctypes.c_float),
@@ -357,6 +478,10 @@ class _CAsmieSamplerConfig(ctypes.Structure):
         ("presence_penalty", ctypes.c_float),
         ("repeat_last_n", ctypes.c_uint32),
         ("seed", ctypes.c_uint64),
+        ("logit_proc", ctypes.c_void_p),
+        ("logit_proc_ctx", ctypes.c_void_p),
+        ("grammar", ctypes.POINTER(_CAsmieGrammar)),
+        ("grammar_tok", ctypes.POINTER(_CAsmieTokenizer)),
     ]
 
 
@@ -382,6 +507,7 @@ class _CAsmieCtxParams(ctypes.Structure):
         ("enable_fused_ops", ctypes.c_uint32),
         ("stream_buf_bytes", ctypes.c_uint32),
         ("spec", _CAsmieSpecConfig),
+        ("flags", ctypes.c_uint32),
     ]
 
 
@@ -405,6 +531,28 @@ class _CAsmiePerfStats(ctypes.Structure):
         ("peak_ram_bytes", ctypes.c_size_t),
         ("spec_drafted", ctypes.c_uint64),
         ("spec_accepted", ctypes.c_uint64),
+    ]
+
+
+class _CAsmieOpProfileEntry(ctypes.Structure):
+    _fields_ = [
+        ("calls", ctypes.c_uint64),
+        ("ns", ctypes.c_uint64),
+        ("cycles", ctypes.c_uint64),
+    ]
+
+
+class _CAsmieOpProfile(ctypes.Structure):
+    _fields_ = [
+        ("norm", _CAsmieOpProfileEntry),
+        ("qkv", _CAsmieOpProfileEntry),
+        ("rope", _CAsmieOpProfileEntry),
+        ("attn", _CAsmieOpProfileEntry),
+        ("ffn", _CAsmieOpProfileEntry),
+        ("lm_head", _CAsmieOpProfileEntry),
+        ("sample", _CAsmieOpProfileEntry),
+        ("other", _CAsmieOpProfileEntry),
+        ("tokens_profiled", ctypes.c_uint64),
     ]
 
 
@@ -477,6 +625,7 @@ class _CAsmieCtx(ctypes.Structure):
         ("stream_staging_bytes", ctypes.c_size_t),
         ("owns_backing_ram", ctypes.c_uint32),
         ("owns_tp", ctypes.c_uint32),
+        ("op_profile", _CAsmieOpProfile),
     ]
 
 
@@ -505,7 +654,7 @@ def _candidate_lib_names() -> List[str]:
 
 
 def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
-    # Platform & ISA
+    # Platform & ISA (v0.1.0 + v0.2.0)
     lib.asmie_cpu_detect_isa.argtypes = []
     lib.asmie_cpu_detect_isa.restype = ctypes.c_uint64
 
@@ -523,6 +672,105 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.asmie_format_name.argtypes = [ctypes.c_int]
     lib.asmie_format_name.restype = ctypes.c_char_p
+
+    if hasattr(lib, "asmie_cpu_check_isa"):
+        lib.asmie_cpu_check_isa.argtypes = [
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.asmie_cpu_check_isa.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_kernels_init_checked"):
+        lib.asmie_kernels_init_checked.argtypes = [
+            ctypes.POINTER(_CAsmieKops),
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.asmie_kernels_init_checked.restype = ctypes.c_int
+
+    # Crypto, Secret Zeroization & Sandboxing (v0.2.0)
+    if hasattr(lib, "asmie_secure_zero"):
+        lib.asmie_secure_zero.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.asmie_secure_zero.restype = None
+
+    if hasattr(lib, "asmie_ct_memeq"):
+        lib.asmie_ct_memeq.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
+        lib.asmie_ct_memeq.restype = ctypes.c_bool
+
+    if hasattr(lib, "asmie_sha256"):
+        lib.asmie_sha256.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.asmie_sha256.restype = None
+
+    if hasattr(lib, "asmie_hmac_sha256"):
+        lib.asmie_hmac_sha256.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.asmie_hmac_sha256.restype = None
+
+    if hasattr(lib, "asmie_io_sha256"):
+        lib.asmie_io_sha256.argtypes = [
+            ctypes.POINTER(_CAsmieIo),
+            ctypes.c_uint64,
+            ctypes.c_uint64,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.asmie_io_sha256.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_sha256_hex"):
+        lib.asmie_sha256_hex.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_char_p,
+        ]
+        lib.asmie_sha256_hex.restype = None
+
+    if hasattr(lib, "asmie_sandbox_lock"):
+        lib.asmie_sandbox_lock.argtypes = [
+            ctypes.POINTER(_CAsmieSandboxCfg),
+            ctypes.POINTER(_CAsmieSandboxStatus),
+        ]
+        lib.asmie_sandbox_lock.restype = ctypes.c_int
+
+    # Constrained Decoding Grammar (v0.2.0)
+    if hasattr(lib, "asmie_grammar_init_json"):
+        lib.asmie_grammar_init_json.argtypes = [ctypes.POINTER(_CAsmieGrammar)]
+        lib.asmie_grammar_init_json.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_grammar_init_enum"):
+        lib.asmie_grammar_init_enum.argtypes = [
+            ctypes.POINTER(_CAsmieGrammar),
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_grammar_init_enum.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_grammar_reset"):
+        lib.asmie_grammar_reset.argtypes = [ctypes.POINTER(_CAsmieGrammar)]
+        lib.asmie_grammar_reset.restype = None
+
+    if hasattr(lib, "asmie_grammar_filter_logits"):
+        lib.asmie_grammar_filter_logits.argtypes = [
+            ctypes.POINTER(_CAsmieGrammar),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_grammar_filter_logits.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_grammar_accept_token"):
+        lib.asmie_grammar_accept_token.argtypes = [
+            ctypes.POINTER(_CAsmieGrammar),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_int32,
+        ]
+        lib.asmie_grammar_accept_token.restype = ctypes.c_int
 
     # In-memory / XIP IO
     lib.asmie_io_from_memory.argtypes = [
@@ -584,7 +832,7 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
     ]
     lib.asmie_detokenize.restype = ctypes.c_int
 
-    # Context & Memory Estimation
+    # Context, Memory Estimation, Zeroization & Profiler
     lib.asmie_ctx_default_params.argtypes = []
     lib.asmie_ctx_default_params.restype = _CAsmieCtxParams
 
@@ -607,6 +855,21 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.asmie_ctx_reset_kv.argtypes = [ctypes.POINTER(_CAsmieCtx)]
     lib.asmie_ctx_reset_kv.restype = None
+
+    if hasattr(lib, "asmie_ctx_zeroize"):
+        lib.asmie_ctx_zeroize.argtypes = [ctypes.POINTER(_CAsmieCtx)]
+        lib.asmie_ctx_zeroize.restype = None
+
+    if hasattr(lib, "asmie_ctx_get_profile"):
+        lib.asmie_ctx_get_profile.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(_CAsmieOpProfile),
+        ]
+        lib.asmie_ctx_get_profile.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_ctx_reset_profile"):
+        lib.asmie_ctx_reset_profile.argtypes = [ctypes.POINTER(_CAsmieCtx)]
+        lib.asmie_ctx_reset_profile.restype = None
 
     # Forward & Generation
     lib.asmie_eval_token.argtypes = [
@@ -715,8 +978,18 @@ def _check(lib: ctypes.CDLL, status: int, op: str) -> None:
         raise AsmieError(status, f"{op} failed: {msg} ({status})")
 
 
+def _parse_sha256_digest(digest: Union[str, bytes, bytearray]) -> bytes:
+    if isinstance(digest, str):
+        raw = bytes.fromhex(digest.strip())
+    else:
+        raw = bytes(digest)
+    if len(raw) != 32:
+        raise ValueError("expected_sha256 must be 32 bytes or a 64-character hex string")
+    return raw
+
+
 # ============================================================================
-# 4. Pythonic Data Containers & Global Introspection Helpers
+# 4. Pythonic Data Containers & Global Introspection / Crypto Helpers
 # ============================================================================
 
 
@@ -784,9 +1057,39 @@ class PerfStats:
         return self.prompt_tokens / (self.prompt_time_ns * 1e-9)
 
 
+@dataclasses.dataclass(frozen=True)
+class OpProfileEntry:
+    calls: int
+    ns: int
+    cycles: int
+
+
+@dataclasses.dataclass(frozen=True)
+class OpProfile:
+    norm: OpProfileEntry
+    qkv: OpProfileEntry
+    rope: OpProfileEntry
+    attn: OpProfileEntry
+    ffn: OpProfileEntry
+    lm_head: OpProfileEntry
+    sample: OpProfileEntry
+    other: OpProfileEntry
+    tokens_profiled: int
+
+
 def detect_isa(lib: Optional[ctypes.CDLL] = None) -> int:
     c = lib or load_library()
     return int(c.asmie_cpu_detect_isa())
+
+
+def check_isa(
+    requested_isa: int, lib: Optional[ctypes.CDLL] = None
+) -> Tuple[bool, int]:
+    """Fail-closed ISA validation against host CPU. Returns (supported, missing_mask)."""
+    c = lib or load_library()
+    missing = ctypes.c_uint64(0)
+    st = int(c.asmie_cpu_check_isa(int(requested_isa), ctypes.byref(missing)))
+    return (st == OK, int(missing.value))
 
 
 def isa_names(isa_mask: int, lib: Optional[ctypes.CDLL] = None) -> Tuple[str, ...]:
@@ -830,9 +1133,134 @@ def format_name(fmt: int, lib: Optional[ctypes.CDLL] = None) -> str:
     return raw.decode("utf-8", errors="replace") if raw else "unknown"
 
 
+def sha256(data: Union[bytes, bytearray, str], lib: Optional[ctypes.CDLL] = None) -> bytes:
+    """Compute FIPS 180-4 SHA-256 via ASMIE's freestanding C99 implementation."""
+    c = lib or load_library()
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    out = (ctypes.c_uint8 * 32)()
+    c.asmie_sha256(raw, len(raw), out)
+    return bytes(out)
+
+
+def sha256_hex(data: Union[bytes, bytearray, str], lib: Optional[ctypes.CDLL] = None) -> str:
+    """Compute lowercase 64-char SHA-256 hex digest via ASMIE."""
+    c = lib or load_library()
+    digest = sha256(data, c)
+    arr = (ctypes.c_uint8 * 32)(*digest)
+    out_hex = ctypes.create_string_buffer(65)
+    c.asmie_sha256_hex(arr, out_hex)
+    return out_hex.value.decode("ascii")
+
+
+def hmac_sha256(
+    key: Union[bytes, bytearray, str],
+    data: Union[bytes, bytearray, str],
+    lib: Optional[ctypes.CDLL] = None,
+) -> bytes:
+    """Compute RFC 2104 HMAC-SHA256 via ASMIE (with secure key wipe)."""
+    c = lib or load_library()
+    k = key.encode("utf-8") if isinstance(key, str) else bytes(key)
+    d = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    out = (ctypes.c_uint8 * 32)()
+    c.asmie_hmac_sha256(k, len(k), d, len(d), out)
+    return bytes(out)
+
+
+def ct_memeq(
+    a: Union[bytes, bytearray],
+    b: Union[bytes, bytearray],
+    lib: Optional[ctypes.CDLL] = None,
+) -> bool:
+    """Constant-time byte comparison via ASMIE."""
+    if len(a) != len(b):
+        return False
+    c = lib or load_library()
+    ba = bytes(a)
+    bb = bytes(b)
+    return bool(c.asmie_ct_memeq(ba, bb, len(ba)))
+
+
+def secure_zero(buf: Union[bytearray, ctypes.Array], lib: Optional[ctypes.CDLL] = None) -> None:
+    """Zeroize a writable bytearray or ctypes buffer using ASMIE's volatile barrier."""
+    c = lib or load_library()
+    if isinstance(buf, bytearray):
+        n = len(buf)
+        if n > 0:
+            raw = (ctypes.c_uint8 * n).from_buffer(buf)
+            c.asmie_secure_zero(ctypes.byref(raw), n)
+    else:
+        c.asmie_secure_zero(ctypes.byref(buf), ctypes.sizeof(buf))
+
+
+def sandbox_lock(
+    *,
+    flags: int = SANDBOX_ALLOW_STDOUT,
+    rlimit_cpu_secs: int = 0,
+    rlimit_as_bytes: int = 0,
+    readonly_path: Optional[Union[str, os.PathLike]] = None,
+    lib: Optional[ctypes.CDLL] = None,
+) -> int:
+    """Apply irreversible Linux process sandbox (NO_NEW_PRIVS + RLIMIT + seccomp + Landlock)."""
+    c = lib or load_library()
+    cfg = _CAsmieSandboxCfg()
+    cfg.flags = int(flags)
+    cfg.rlimit_cpu_secs = int(rlimit_cpu_secs)
+    cfg.rlimit_as_bytes = int(rlimit_as_bytes)
+    ro_bytes = os.fsencode(str(readonly_path)) if readonly_path else None
+    if ro_bytes is not None:
+        cfg.readonly_path = ro_bytes
+    status = _CAsmieSandboxStatus()
+    st = c.asmie_sandbox_lock(ctypes.byref(cfg), ctypes.byref(status))
+    _check(c, st, "asmie_sandbox_lock")
+    return int(status.active_layers)
+
+
 # ============================================================================
-# 5. High-Level Model & Execution Context Classes
+# 5. Constrained Decoding Grammar, Model & Execution Context Classes
 # ============================================================================
+
+
+class AsmieGrammar:
+    """Zero-malloc constrained decoding FSM (RFC 8259 JSON or closed-set ENUM)."""
+
+    def __init__(self, lib: Optional[ctypes.CDLL] = None) -> None:
+        self._lib = lib or load_library()
+        self._grammar = _CAsmieGrammar()
+        self._choice_bytes: List[bytes] = []
+        self._choice_arr = None
+
+    @classmethod
+    def json(cls, lib: Optional[ctypes.CDLL] = None) -> "AsmieGrammar":
+        g = cls(lib=lib)
+        st = g._lib.asmie_grammar_init_json(ctypes.byref(g._grammar))
+        _check(g._lib, st, "asmie_grammar_init_json")
+        return g
+
+    @classmethod
+    def enum(
+        cls, choices: Sequence[str], lib: Optional[ctypes.CDLL] = None
+    ) -> "AsmieGrammar":
+        if not choices:
+            raise ValueError("AsmieGrammar.enum() requires at least 1 choice")
+        g = cls(lib=lib)
+        g._choice_bytes = [s.encode("utf-8") for s in choices]
+        g._choice_arr = (ctypes.c_char_p * len(g._choice_bytes))(*g._choice_bytes)
+        st = g._lib.asmie_grammar_init_enum(
+            ctypes.byref(g._grammar), g._choice_arr, len(g._choice_bytes)
+        )
+        _check(g._lib, st, "asmie_grammar_init_enum")
+        return g
+
+    def reset(self) -> None:
+        self._lib.asmie_grammar_reset(ctypes.byref(self._grammar))
+
+    @property
+    def complete(self) -> bool:
+        return bool(self._grammar.complete)
+
+    @property
+    def failed(self) -> bool:
+        return bool(self._grammar.failed)
 
 
 class AsmieModel:
@@ -846,6 +1274,8 @@ class AsmieModel:
         use_mmap: bool = True,
         stream_layers: bool = False,
         verify_crc: bool = True,
+        verify_sha256: bool = False,
+        expected_sha256: Optional[Union[str, bytes, bytearray]] = None,
         config_json_path: Optional[Union[str, os.PathLike]] = None,
         tokenizer_path: Optional[Union[str, os.PathLike]] = None,
         lib_path: Optional[Union[str, os.PathLike]] = None,
@@ -866,6 +1296,13 @@ class AsmieModel:
         opts.use_mmap = 1 if use_mmap else 0
         opts.stream_layers = 1 if stream_layers else 0
         opts.verify_crc = 1 if verify_crc else 0
+        if expected_sha256 is not None:
+            digest = _parse_sha256_digest(expected_sha256)
+            opts.verify_sha256 = 1
+            for i in range(32):
+                opts.expected_sha256[i] = digest[i]
+        else:
+            opts.verify_sha256 = 1 if verify_sha256 else 0
 
         # Keep byte strings alive across the C call
         cfg_bytes = os.fsencode(str(config_json_path)) if config_json_path else None
@@ -889,6 +1326,8 @@ class AsmieModel:
         *,
         fmt: int = FMT_AUTO,
         verify_crc: bool = True,
+        verify_sha256: bool = False,
+        expected_sha256: Optional[Union[str, bytes, bytearray]] = None,
         lib_path: Optional[Union[str, os.PathLike]] = None,
     ) -> "AsmieModel":
         """Load a model directly from an in-memory buffer (zero-copy XIP style)."""
@@ -909,6 +1348,13 @@ class AsmieModel:
         opts = inst._lib.asmie_load_default_options()
         opts.format = int(fmt)
         opts.verify_crc = 1 if verify_crc else 0
+        if expected_sha256 is not None:
+            digest = _parse_sha256_digest(expected_sha256)
+            opts.verify_sha256 = 1
+            for i in range(32):
+                opts.expected_sha256[i] = digest[i]
+        else:
+            opts.verify_sha256 = 1 if verify_sha256 else 0
         st = inst._lib.asmie_model_load_io(
             ctypes.byref(inst._model), ctypes.byref(io), ctypes.byref(opts)
         )
@@ -989,6 +1435,18 @@ class AsmieModel:
         self._ensure_open()
         return dtype_name(int(self._model.cfg.weight_dtype), self._lib)
 
+    def sha256(self) -> str:
+        """Compute lowercase 64-char hex SHA-256 digest of the model IO stream."""
+        self._ensure_open()
+        out = (ctypes.c_uint8 * 32)()
+        st = self._lib.asmie_io_sha256(
+            ctypes.byref(self._model.io), 0, int(self._model.io.size), out
+        )
+        _check(self._lib, st, "asmie_io_sha256")
+        out_hex = ctypes.create_string_buffer(65)
+        self._lib.asmie_sha256_hex(out, out_hex)
+        return out_hex.value.decode("ascii")
+
     def estimate_memory(
         self,
         *,
@@ -1066,13 +1524,15 @@ class AsmieModel:
         *,
         tensor_align: int = 64,
         flags: int = FILE_FLAG_XIP_READY | FILE_FLAG_HAS_VOCAB | FILE_FLAG_HAS_CRC32,
+        with_sha256: bool = False,
     ) -> None:
         self._ensure_open()
+        eff_flags = int(flags) | (FILE_FLAG_HAS_SHA256 if with_sha256 else 0)
         st = self._lib.asmie_native_export_file(
             ctypes.byref(self._model),
             os.fsencode(str(out_path)),
             int(tensor_align),
-            int(flags),
+            eff_flags,
         )
         _check(self._lib, st, "asmie_native_export_file")
 
@@ -1092,6 +1552,8 @@ class AsmieContext:
         isa_force_mask: int = 0,
         enable_fused_ops: bool = True,
         stream_buf_bytes: int = 0,
+        zeroize_on_free: bool = False,
+        profile: bool = False,
         speculative: Union[int, str] = SPEC_NONE,
         spec_draft_k: int = 4,
         spec_exit_layer: int = 0,
@@ -1113,6 +1575,12 @@ class AsmieContext:
         params.isa_force_mask = int(isa_force_mask)
         params.enable_fused_ops = 1 if enable_fused_ops else 0
         params.stream_buf_bytes = int(stream_buf_bytes)
+        ctx_flags = 0
+        if zeroize_on_free:
+            ctx_flags |= CTX_FLAG_ZEROIZE_ON_FREE
+        if profile:
+            ctx_flags |= CTX_FLAG_PROFILE
+        params.flags = ctx_flags
         params.spec.mode = _resolve_spec(speculative)
         params.spec.draft_k = int(spec_draft_k)
         params.spec.draft_exit_layer = int(spec_exit_layer)
@@ -1168,6 +1636,37 @@ class AsmieContext:
         self._ensure_open()
         self._lib.asmie_ctx_reset_kv(self._ctx_ptr)
 
+    def zeroize(self) -> None:
+        """Scrub workspace activations, KV cache, logits & sampler history with volatile barrier."""
+        self._ensure_open()
+        self._lib.asmie_ctx_zeroize(self._ctx_ptr)
+
+    def op_profile(self) -> OpProfile:
+        """Return per-op cycle/ns profiling counters (enable via profile=True)."""
+        self._ensure_open()
+        raw = _CAsmieOpProfile()
+        st = self._lib.asmie_ctx_get_profile(self._ctx_ptr, ctypes.byref(raw))
+        _check(self._lib, st, "asmie_ctx_get_profile")
+
+        def _entry(e: _CAsmieOpProfileEntry) -> OpProfileEntry:
+            return OpProfileEntry(calls=int(e.calls), ns=int(e.ns), cycles=int(e.cycles))
+
+        return OpProfile(
+            norm=_entry(raw.norm),
+            qkv=_entry(raw.qkv),
+            rope=_entry(raw.rope),
+            attn=_entry(raw.attn),
+            ffn=_entry(raw.ffn),
+            lm_head=_entry(raw.lm_head),
+            sample=_entry(raw.sample),
+            other=_entry(raw.other),
+            tokens_profiled=int(raw.tokens_profiled),
+        )
+
+    def reset_profile(self) -> None:
+        self._ensure_open()
+        self._lib.asmie_ctx_reset_profile(self._ctx_ptr)
+
     def perf(self) -> PerfStats:
         self._ensure_open()
         p = self._ctx_ptr.contents.perf
@@ -1221,6 +1720,8 @@ class AsmieContext:
         repeat_last_n: int = 64,
         seed: int = 42,
         stop_token_id: int = -1,
+        grammar: Optional[AsmieGrammar] = None,
+        json_mode: bool = False,
         on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
     ) -> str:
         """Generate text from `prompt`, optionally streaming each token piece via `on_token`."""
@@ -1249,6 +1750,10 @@ class AsmieContext:
                 cb_error.append(exc)
                 return 1
 
+        active_grammar = grammar
+        if active_grammar is None and json_mode:
+            active_grammar = AsmieGrammar.json(lib=self._lib)
+
         gp = self._lib.asmie_gen_default_params()
         gp.max_new_tokens = int(max_tokens)
         gp.stop_token_id = int(stop_token_id)
@@ -1261,6 +1766,9 @@ class AsmieContext:
         gp.sampler.presence_penalty = float(presence_penalty)
         gp.sampler.repeat_last_n = int(repeat_last_n)
         gp.sampler.seed = int(seed)
+        if active_grammar is not None:
+            gp.sampler.grammar = ctypes.pointer(active_grammar._grammar)
+            gp.sampler.grammar_tok = ctypes.pointer(self._model._model.tokenizer)
         gp.on_token = _cb
         gp.user_ctx = None
 
@@ -1288,6 +1796,8 @@ class AsmieContext:
         repeat_last_n: int = 64,
         seed: int = 42,
         stop_token_id: int = -1,
+        grammar: Optional[AsmieGrammar] = None,
+        json_mode: bool = False,
         on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
     ) -> List[int]:
         """Generate raw token IDs from a sequence of prompt token IDs."""
@@ -1304,6 +1814,10 @@ class AsmieContext:
         n_gen = ctypes.c_uint32(0)
         cb_error: List[BaseException] = []
 
+        active_grammar = grammar
+        if active_grammar is None and json_mode:
+            active_grammar = AsmieGrammar.json(lib=self._lib)
+
         gp = self._lib.asmie_gen_default_params()
         gp.max_new_tokens = int(max_tokens)
         gp.stop_token_id = int(stop_token_id)
@@ -1316,6 +1830,9 @@ class AsmieContext:
         gp.sampler.presence_penalty = float(presence_penalty)
         gp.sampler.repeat_last_n = int(repeat_last_n)
         gp.sampler.seed = int(seed)
+        if active_grammar is not None:
+            gp.sampler.grammar = ctypes.pointer(active_grammar._grammar)
+            gp.sampler.grammar_tok = ctypes.pointer(self._model._model.tokenizer)
 
         _cb_ref = None
         if on_token is not None:
@@ -1358,6 +1875,7 @@ def generate(
     threads: int = 0,
     kv_dtype: Union[int, str] = DTYPE_F16,
     speculative: Union[int, str] = SPEC_NONE,
+    json_mode: bool = False,
     on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
 ) -> str:
     """One-liner convenience helper to load a model and generate text."""
@@ -1369,6 +1887,7 @@ def generate(
                 prompt,
                 max_tokens=max_tokens,
                 temperature=temperature,
+                json_mode=json_mode,
                 on_token=on_token,
             )
 
@@ -1406,6 +1925,8 @@ def _cli_main(argv: Sequence[str]) -> int:
     p.add_argument("--threads", type=int, default=0, help="Worker thread count (0 = auto)")
     p.add_argument("--kv-dtype", default="f16", help="KV cache dtype (f32|f16|i8|q8_0|q4_0)")
     p.add_argument("--speculative", default="off", help="Speculative decoding (off|ngram|layerskip)")
+    p.add_argument("--json-mode", action="store_true", help="Enable RFC 8259 JSON constrained decoding")
+    p.add_argument("--verify-sha256", action="store_true", help="Verify embedded .asmie SHA-256")
     args = p.parse_args(argv)
 
     info = cpu_info()
@@ -1416,7 +1937,7 @@ def _cli_main(argv: Sequence[str]) -> int:
         if not args.model:
             return 0
 
-    with AsmieModel(args.model) as model:
+    with AsmieModel(args.model, verify_sha256=args.verify_sha256) as model:
         print(
             f"Model: {args.model} ({model.format_name}, {model.weight_dtype}, "
             f"{model.n_layers}L x {model.hidden_size}D, vocab={model.vocab_size})"
@@ -1432,6 +1953,7 @@ def _cli_main(argv: Sequence[str]) -> int:
                 args.prompt,
                 max_tokens=args.max_tokens,
                 temperature=args.temp,
+                json_mode=args.json_mode,
                 on_token=lambda _tid, s: (sys.stdout.write(s), sys.stdout.flush(), True)[-1],
             )
             print()

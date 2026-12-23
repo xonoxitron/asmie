@@ -88,6 +88,9 @@ ASMIE_L(gemv_expf_consts):
     fadd    v17.4s, v17.4s, v30.4s          /* 1 + exp(-g) */
     fmul    \v_out\().4s, \v_g\().4s, \v_u\().4s
     fdiv    \v_out\().4s, \v_out\().4s, v17.4s
+    fneg    v16.4s, \v_g\().4s
+    fcmge   v16.4s, v16.4s, v21.4s          /* flush g <= -88.376f (incl. -Inf) -> 0 */
+    bic     \v_out\().16b, \v_out\().16b, v16.16b
 .endm
 
 /* ============================================================================
@@ -1655,6 +1658,203 @@ ASMIE_L(fguq4n_exit):
     ret
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q4_0_a64_neon
 
+/*
+ * 1.11 Fused Gate+Up SwiGLU TQ1_58 (16-row T-MAC tbl + inline NEON Cody-Waite SiLU)
+ *      void asmie_fused_gate_up_swiglu_tq1_58_neon(float *out,
+ *                                                  const void *w_gate_tiles,
+ *                                                  const void *w_up_tiles,
+ *                                                  const void *lut,
+ *                                                  size_t m, size_t k)
+ *      x0=out, x1=w_gate_tiles, x2=w_up_tiles, x3=lut, x4=m, x5=k
+ *      Reads activation LUT ONCE for both gate & up 16-row tiles (2x LUT BW cut!).
+ */
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_tq1_58_neon
+    cbz     x0, ASMIE_L(fgutq_exit)
+    cbz     x4, ASMIE_L(fgutq_exit)
+    lsr     x5, x5, #7                      /* nb = k / 128 */
+    cbz     x5, ASMIE_L(fgutq_zero_all)
+    cbz     x1, ASMIE_L(fgutq_zero_all)
+    cbz     x2, ASMIE_L(fgutq_zero_all)
+    cbz     x3, ASMIE_L(fgutq_zero_all)
+
+    /* Stack: [sp, #0..#63] = up_acc[0..15], [sp, #64..#127] = <16-row tail buf */
+    sub     sp, sp, #128
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgutq_tile_row):
+    movi    v30.16b, #0x0f                  /* reload nibble mask (clobbered by SwiGLU) */
+    movi    v0.4s, #0                       /* gate rows 0..3 */
+    movi    v1.4s, #0                       /* gate rows 4..7 */
+    movi    v2.4s, #0                       /* gate rows 8..11 */
+    movi    v3.4s, #0                       /* gate rows 12..15 */
+    stp     q0, q1, [sp, #0]                /* up rows 0..7 = 0 */
+    stp     q2, q3, [sp, #32]               /* up rows 8..15 = 0 */
+
+    mov     x6, x3                          /* lut ptr */
+    mov     x7, x5                          /* nb */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgutq_kblk):
+    mov     x9,  x1                         /* gate tile base (d[0..15]) */
+    add     x10, x1, #ASMIE_OFF_TQ1_58_TILE_QS
+    add     x1,  x1, #ASMIE_SIZEOF_TILE_TQ1_58
+    ASMIE_A64_PREFETCH_STRM x1, 0
+
+    mov     x11, x2                         /* up tile base (d[0..15]) */
+    add     x12, x2, #ASMIE_OFF_TQ1_58_TILE_QS
+    add     x2,  x2, #ASMIE_SIZEOF_TILE_TQ1_58
+    ASMIE_A64_PREFETCH_STRM x2, 0
+
+    movi    v4.8h, #0                       /* gate int16 rows 0..7 */
+    movi    v5.8h, #0                       /* gate int16 rows 8..15 */
+    movi    v6.8h, #0                       /* up   int16 rows 0..7 */
+    movi    v7.8h, #0                       /* up   int16 rows 8..15 */
+    mov     w13, #16                        /* 16 pair-groups */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgutq_g16):
+    /* Load 4 activation LUT vectors ONCE for both gate & up tiles */
+    ldp     q16, q17, [x6], #32             /* lut[4g], lut[4g+1] */
+    ldp     q18, q19, [x6], #32             /* lut[4g+2], lut[4g+3] */
+
+    /* Gate tile lookup & int16 accumulate */
+    ldp     q20, q21, [x10], #32
+    and     v22.16b, v20.16b, v30.16b
+    ushr    v23.16b, v20.16b, #4
+    and     v24.16b, v21.16b, v30.16b
+    ushr    v25.16b, v21.16b, #4
+    tbl     v22.16b, {v16.16b}, v22.16b
+    tbl     v23.16b, {v18.16b}, v23.16b
+    tbl     v24.16b, {v17.16b}, v24.16b
+    tbl     v25.16b, {v19.16b}, v25.16b
+    saddw   v4.8h,   v4.8h,  v22.8b
+    saddw2  v5.8h,   v5.8h,  v22.16b
+    saddw   v4.8h,   v4.8h,  v23.8b
+    saddw2  v5.8h,   v5.8h,  v23.16b
+    saddw   v4.8h,   v4.8h,  v24.8b
+    saddw2  v5.8h,   v5.8h,  v24.16b
+    saddw   v4.8h,   v4.8h,  v25.8b
+    saddw2  v5.8h,   v5.8h,  v25.16b
+
+    /* Up tile lookup & int16 accumulate (reuses resident v16..v19 LUTs!) */
+    ldp     q20, q21, [x12], #32
+    and     v22.16b, v20.16b, v30.16b
+    ushr    v23.16b, v20.16b, #4
+    and     v24.16b, v21.16b, v30.16b
+    ushr    v25.16b, v21.16b, #4
+    tbl     v22.16b, {v16.16b}, v22.16b
+    tbl     v23.16b, {v18.16b}, v23.16b
+    tbl     v24.16b, {v17.16b}, v24.16b
+    tbl     v25.16b, {v19.16b}, v25.16b
+    saddw   v6.8h,   v6.8h,  v22.8b
+    saddw2  v7.8h,   v7.8h,  v22.16b
+    saddw   v6.8h,   v6.8h,  v23.8b
+    saddw2  v7.8h,   v7.8h,  v23.16b
+    saddw   v6.8h,   v6.8h,  v24.8b
+    saddw2  v7.8h,   v7.8h,  v24.16b
+    saddw   v6.8h,   v6.8h,  v25.8b
+    saddw2  v7.8h,   v7.8h,  v25.16b
+
+    subs    w13, w13, #1
+    b.ne    ASMIE_L(fgutq_g16)
+
+    /* x6 is at +1024 (lut.d); read lut.d and advance +32 to next LUT block */
+    ldr     s24, [x6]
+    add     x6, x6, #32
+
+    /* Scale & accumulate Gate into v0..v3 */
+    ldp     q25, q26, [x9]
+    fcvtl   v27.4s, v25.4h
+    fcvtl2  v28.4s, v25.8h
+    fmul    v27.4s, v27.4s, v24.s[0]
+    fmul    v28.4s, v28.4s, v24.s[0]
+    sxtl    v16.4s, v4.4h
+    sxtl2   v17.4s, v4.8h
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    fmla    v0.4s, v16.4s, v27.4s
+    fmla    v1.4s, v17.4s, v28.4s
+
+    fcvtl   v27.4s, v26.4h
+    fcvtl2  v28.4s, v26.8h
+    fmul    v27.4s, v27.4s, v24.s[0]
+    fmul    v28.4s, v28.4s, v24.s[0]
+    sxtl    v18.4s, v5.4h
+    sxtl2   v19.4s, v5.8h
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    fmla    v2.4s, v18.4s, v27.4s
+    fmla    v3.4s, v19.4s, v28.4s
+
+    /* Scale & accumulate Up into [sp, #0..#63] */
+    ldp     q20, q21, [sp, #0]
+    ldp     q22, q23, [sp, #32]
+    ldp     q25, q26, [x11]
+    fcvtl   v27.4s, v25.4h
+    fcvtl2  v28.4s, v25.8h
+    fmul    v27.4s, v27.4s, v24.s[0]
+    fmul    v28.4s, v28.4s, v24.s[0]
+    sxtl    v16.4s, v6.4h
+    sxtl2   v17.4s, v6.8h
+    scvtf   v16.4s, v16.4s
+    scvtf   v17.4s, v17.4s
+    fmla    v20.4s, v16.4s, v27.4s
+    fmla    v21.4s, v17.4s, v28.4s
+
+    fcvtl   v27.4s, v26.4h
+    fcvtl2  v28.4s, v26.8h
+    fmul    v27.4s, v27.4s, v24.s[0]
+    fmul    v28.4s, v28.4s, v24.s[0]
+    sxtl    v18.4s, v7.4h
+    sxtl2   v19.4s, v7.8h
+    scvtf   v18.4s, v18.4s
+    scvtf   v19.4s, v19.4s
+    fmla    v22.4s, v18.4s, v27.4s
+    fmla    v23.4s, v19.4s, v28.4s
+    stp     q20, q21, [sp, #0]
+    stp     q22, q23, [sp, #32]
+
+    subs    x7, x7, #1
+    b.ne    ASMIE_L(fgutq_kblk)
+
+    /* Load up[0..15] into v4..v7 and apply 4x inline NEON Cody-Waite SwiGLU */
+    ldp     q4, q5, [sp, #0]
+    ldp     q6, q7, [sp, #32]
+    A64_INLINE_SWIGLU_4S v0, v0, v4, x14
+    A64_INLINE_SWIGLU_4S v1, v1, v5, x14
+    A64_INLINE_SWIGLU_4S v2, v2, v6, x14
+    A64_INLINE_SWIGLU_4S v3, v3, v7, x14
+
+    cmp     x4, #16
+    b.lo    ASMIE_L(fgutq_tail_store)
+    stp     q0, q1, [x0], #32
+    stp     q2, q3, [x0], #32
+    subs    x4, x4, #16
+    b.ne    ASMIE_L(fgutq_tile_row)
+    b       ASMIE_L(fgutq_done)
+
+ASMIE_L(fgutq_tail_store):
+    stp     q0, q1, [sp, #64]
+    stp     q2, q3, [sp, #96]
+    add     x9, sp, #64
+ASMIE_L(fgutq_tail_cp):
+    ldr     w10, [x9], #4
+    str     w10, [x0], #4
+    subs    x4, x4, #1
+    b.ne    ASMIE_L(fgutq_tail_cp)
+
+ASMIE_L(fgutq_done):
+    add     sp, sp, #128
+ASMIE_L(fgutq_exit):
+    ret
+
+ASMIE_L(fgutq_zero_all):
+    str     wzr, [x0], #4
+    subs    x4, x4, #1
+    b.ne    ASMIE_L(fgutq_zero_all)
+    ret
+ASMIE_FUNC_END asmie_fused_gate_up_swiglu_tq1_58_neon
+
 /* ============================================================================
  * PART 2: FP16 ARITHMETIC EXTENSION (.arch_extension fp16)
  * ============================================================================ */
@@ -1736,7 +1936,7 @@ ASMIE_L(vdf16h_st):
 ASMIE_FUNC_END asmie_vec_dot_f16_a64_fp16
 
 /* ============================================================================
- * PART 3: DOTPROD EXTENSION (.arch_extension dotprod — sdot 16 MACs/insn!)
+ * PART 3: DOTPROD EXTENSION (.arch_extension dotprod: sdot 16 MACs/insn!)
  * ============================================================================ */
 ASMIE_A64_EXT_DOTPROD
 
@@ -2353,6 +2553,345 @@ ASMIE_L(fguq4d_act):
 ASMIE_L(fguq4d_exit):
     ret
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q4_0_a64_dotprod
+
+/* ----------------------------------------------------------------------------
+ * 3.5 DotProd Q4_K x Q8_K (sdot + precomputed Q8_K bsums, integer inner sum!)
+ *     void asmie_vec_dot_q4_k_q8_k_dotprod(float *out, const void *w,
+ *                                          const void *x_q8k, size_t n)
+ *     x0=out, x1=w (asmie_block_q4_k_t), x2=x_q8k (asmie_block_q8_k_t), x3=n
+ * ---------------------------------------------------------------------------- */
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_k_q8_k_dotprod
+    cbz     x0, ASMIE_L(vdq4kk_ret)
+    lsr     x3, x3, #8                      /* nb = n / 256 */
+    fmov    s0, wzr
+    cbz     x3, ASMIE_L(vdq4kk_st)
+    cbz     x1, ASMIE_L(vdq4kk_st)
+    cbz     x2, ASMIE_L(vdq4kk_st)
+    movi    v28.16b, #0x0f
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(vdq4kk_blk):
+    ldr     h1, [x1, #ASMIE_OFF_Q4_K_D]
+    fcvt    s1, h1                          /* d_w */
+    ldr     h2, [x1, #ASMIE_OFF_Q4_K_DMIN]
+    fcvt    s2, h2                          /* dmin_w */
+    add     x4, x1, #ASMIE_OFF_Q4_K_SCALES
+    add     x5, x1, #ASMIE_OFF_Q4_K_QS
+    add     x1, x1, #ASMIE_SIZEOF_BLOCK_Q4_K
+
+    ldr     s3, [x2, #ASMIE_OFF_Q8_K_D]     /* d_x (FP32) */
+    add     x15, x2, #ASMIE_OFF_Q8_K_QS     /* x_q ptr */
+    add     x16, x2, #ASMIE_OFF_Q8_K_BSUMS  /* bsums ptr */
+    add     x2, x2, #ASMIE_SIZEOF_BLOCK_Q8_K
+
+    mov     w17, #0                         /* sumi (int32) */
+    mov     w8,  #0                         /* sum_min (int32) */
+    mov     x6,  #0                         /* sub-block pair index 0, 2, 4, 6 */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(vdq4kk_chunk):
+    ldp     q16, q17, [x5], #32             /* 32 bytes = 64 nibbles */
+    and     v18.16b, v16.16b, v28.16b       /* lo 32 weights [0..15] */
+    and     v19.16b, v17.16b, v28.16b
+    ushr    v20.16b, v16.16b, #4            /* hi 32 weights [0..15] */
+    ushr    v21.16b, v17.16b, #4
+
+    /* Unpack (sc0=w9, mn0=w10) for sub-block x6 */
+    cmp     x6, #4
+    b.hs    ASMIE_L(vdq4kk_sc_hi0)
+    ldrb    w7,  [x4, x6]
+    and     w9,  w7, #63
+    add     x10, x6, #4
+    ldrb    w11, [x4, x10]
+    and     w10, w11, #63
+    b       ASMIE_L(vdq4kk_sb0)
+ASMIE_L(vdq4kk_sc_hi0):
+    add     x10, x6, #4
+    ldrb    w7,  [x4, x10]
+    sub     x11, x6, #4
+    ldrb    w12, [x4, x11]
+    and     w9,  w7, #15
+    lsr     w12, w12, #6
+    orr     w9,  w9, w12, lsl #4
+    ldrb    w13, [x4, x6]
+    lsr     w10, w7, #4
+    lsr     w13, w13, #6
+    orr     w10, w10, w13, lsl #4
+
+ASMIE_L(vdq4kk_sb0):
+    ldp     q22, q23, [x15], #32            /* x0[0..31] */
+    movi    v24.4s, #0
+    sdot    v24.4s, v18.16b, v22.16b
+    sdot    v24.4s, v19.16b, v23.16b
+    addv    s24, v24.4s
+    fmov    w7, s24
+    madd    w17, w9, w7, w17                /* sumi += sc0 * isum0 */
+
+    /* Load 4 int16 bsums[4c..4c+3], pairwise-sum to (xsum0, xsum1) */
+    ldr     d25, [x16], #8
+    saddlp  v25.2s, v25.4h
+    umov    w7, v25.s[0]
+    madd    w8, w10, w7, w8                 /* sum_min += mn0 * xsum0 */
+
+    /* Unpack (sc1=w9, mn1=w10) for sub-block x14 = x6 + 1 */
+    add     x14, x6, #1
+    cmp     x14, #4
+    b.hs    ASMIE_L(vdq4kk_sc_hi1)
+    ldrb    w7,  [x4, x14]
+    and     w9,  w7, #63
+    add     x10, x14, #4
+    ldrb    w11, [x4, x10]
+    and     w10, w11, #63
+    b       ASMIE_L(vdq4kk_sb1)
+ASMIE_L(vdq4kk_sc_hi1):
+    add     x10, x14, #4
+    ldrb    w7,  [x4, x10]
+    sub     x11, x14, #4
+    ldrb    w12, [x4, x11]
+    and     w9,  w7, #15
+    lsr     w12, w12, #6
+    orr     w9,  w9, w12, lsl #4
+    ldrb    w13, [x4, x14]
+    lsr     w10, w7, #4
+    lsr     w13, w13, #6
+    orr     w10, w10, w13, lsl #4
+
+ASMIE_L(vdq4kk_sb1):
+    ldp     q22, q23, [x15], #32            /* x1[0..31] */
+    movi    v24.4s, #0
+    sdot    v24.4s, v20.16b, v22.16b
+    sdot    v24.4s, v21.16b, v23.16b
+    addv    s24, v24.4s
+    fmov    w7, s24
+    madd    w17, w9, w7, w17                /* sumi += sc1 * isum1 */
+    umov    w7, v25.s[1]
+    madd    w8, w10, w7, w8                 /* sum_min += mn1 * xsum1 */
+
+    add     x6, x6, #2
+    cmp     x6, #8
+    b.lo    ASMIE_L(vdq4kk_chunk)
+
+    /* acc += d_x * (d_w * (float)sumi - dmin_w * (float)sum_min) */
+    scvtf   s24, w17
+    scvtf   s25, w8
+    fmul    s24, s1, s24
+    fmsub   s24, s2, s25, s24
+    fmadd   s0,  s3, s24, s0
+
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(vdq4kk_blk)
+
+ASMIE_L(vdq4kk_st):
+    str     s0, [x0]
+ASMIE_L(vdq4kk_ret):
+    ret
+ASMIE_FUNC_END asmie_vec_dot_q4_k_q8_k_dotprod
+
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_k_q8_k_dotprod
+    ASMIE_A64_PROLOGUE 3, 0, 1, 0
+    cbz     x0, ASMIE_L(gq4kk_exit)
+    cbz     x3, ASMIE_L(gq4kk_exit)
+    lsr     x24, x4, #8                     /* nb = k / 256 */
+    cbz     x24, ASMIE_L(gq4kk_zero)
+    cbz     x1, ASMIE_L(gq4kk_zero)
+    cbz     x2, ASMIE_L(gq4kk_zero)
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    mov     x9, #ASMIE_SIZEOF_BLOCK_Q4_K
+    mul     x24, x24, x9
+ASMIE_ALIGN_LOOP
+ASMIE_L(gq4kk_row):
+    add     x10, x20, x24
+    ASMIE_A64_PREFETCH_STRM x10, 0
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
+    mov     x3, x23
+    bl      ASMIE_SYM(asmie_vec_dot_q4_k_q8_k_dotprod)
+    add     x19, x19, #4
+    add     x20, x20, x24
+    subs    x22, x22, #1
+    b.ne    ASMIE_L(gq4kk_row)
+    b       ASMIE_L(gq4kk_exit)
+ASMIE_L(gq4kk_zero):
+    str     wzr, [x0], #4
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(gq4kk_zero)
+ASMIE_L(gq4kk_exit):
+    ASMIE_A64_EPILOGUE 3, 0, 1, 0
+ASMIE_FUNC_END asmie_gemv_q4_k_q8_k_dotprod
+
+/* ----------------------------------------------------------------------------
+ * 3.6 DotProd Q6_K x Q8_K (6-bit signed unpack + sdot + signed i8 scales)
+ *     void asmie_vec_dot_q6_k_q8_k_dotprod(float *out, const void *w,
+ *                                          const void *x_q8k, size_t n)
+ *     x0=out, x1=w (asmie_block_q6_k_t), x2=x_q8k (asmie_block_q8_k_t), x3=n
+ * ---------------------------------------------------------------------------- */
+ASMIE_FUNC_HIDDEN asmie_vec_dot_q6_k_q8_k_dotprod
+    cbz     x0, ASMIE_L(vdq6kk_ret)
+    lsr     x3, x3, #8                      /* nb = n / 256 */
+    fmov    s0, wzr
+    cbz     x3, ASMIE_L(vdq6kk_st)
+    cbz     x1, ASMIE_L(vdq6kk_st)
+    cbz     x2, ASMIE_L(vdq6kk_st)
+    movi    v28.16b, #0x0f
+    movi    v29.16b, #0x03
+    movi    v30.16b, #32
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(vdq6kk_blk):
+    ldr     h1, [x1, #ASMIE_OFF_Q6_K_D]
+    fcvt    s1, h1                          /* d_w */
+    ldr     s2, [x2, #ASMIE_OFF_Q8_K_D]     /* d_x (FP32) */
+    mov     x4, x1                          /* ql ptr */
+    add     x5, x1, #ASMIE_OFF_Q6_K_QH      /* qh ptr */
+    add     x6, x1, #ASMIE_OFF_Q6_K_SCALES  /* sc ptr */
+    add     x1, x1, #ASMIE_SIZEOF_BLOCK_Q6_K
+    add     x7, x2, #ASMIE_OFF_Q8_K_QS      /* xq ptr */
+    add     x2, x2, #ASMIE_SIZEOF_BLOCK_Q8_K
+
+    mov     w9,  #0                         /* sumi (int32) */
+    mov     w12, #2                         /* 2 halves of 128 weights */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(vdq6kk_half):
+    mov     w13, #2                         /* 2 parts: l=0..15, l=16..31 */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(vdq6kk_part):
+    ldr     q16, [x4]                       /* ql[0..15] */
+    ldr     q17, [x4, #32]                  /* ql[32..47] */
+    ldr     q18, [x5]                       /* qh[0..15] */
+
+    /* q1 = ((ql[l] & 0x0F) | ((qh[l] & 3) << 4)) - 32 */
+    and     v19.16b, v16.16b, v28.16b
+    and     v23.16b, v18.16b, v29.16b
+    shl     v23.16b, v23.16b, #4
+    orr     v19.16b, v19.16b, v23.16b
+    sub     v19.16b, v19.16b, v30.16b
+
+    /* q2 = ((ql[l+32] & 0x0F) | (((qh[l] >> 2) & 3) << 4)) - 32 */
+    and     v20.16b, v17.16b, v28.16b
+    ushr    v23.16b, v18.16b, #2
+    and     v23.16b, v23.16b, v29.16b
+    shl     v23.16b, v23.16b, #4
+    orr     v20.16b, v20.16b, v23.16b
+    sub     v20.16b, v20.16b, v30.16b
+
+    /* q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32 */
+    ushr    v21.16b, v16.16b, #4
+    ushr    v23.16b, v18.16b, #4
+    and     v23.16b, v23.16b, v29.16b
+    shl     v23.16b, v23.16b, #4
+    orr     v21.16b, v21.16b, v23.16b
+    sub     v21.16b, v21.16b, v30.16b
+
+    /* q4 = ((ql[l+32] >> 4) | ((qh[l] >> 6) << 4)) - 32 */
+    ushr    v22.16b, v17.16b, #4
+    ushr    v23.16b, v18.16b, #6
+    shl     v23.16b, v23.16b, #4
+    orr     v22.16b, v22.16b, v23.16b
+    sub     v22.16b, v22.16b, v30.16b
+
+    ldr     q4, [x7]                        /* xq[0..15] */
+    ldr     q5, [x7, #32]                   /* xq[32..47] */
+    ldr     q6, [x7, #64]                   /* xq[64..79] */
+    ldr     q7, [x7, #96]                   /* xq[96..111] */
+
+    movi    v24.4s, #0
+    sdot    v24.4s, v19.16b, v4.16b
+    addv    s24, v24.4s
+    fmov    w10, s24
+    ldrsb   w11, [x6, #0]
+    madd    w9,  w11, w10, w9
+
+    movi    v24.4s, #0
+    sdot    v24.4s, v20.16b, v5.16b
+    addv    s24, v24.4s
+    fmov    w10, s24
+    ldrsb   w11, [x6, #2]
+    madd    w9,  w11, w10, w9
+
+    movi    v24.4s, #0
+    sdot    v24.4s, v21.16b, v6.16b
+    addv    s24, v24.4s
+    fmov    w10, s24
+    ldrsb   w11, [x6, #4]
+    madd    w9,  w11, w10, w9
+
+    movi    v24.4s, #0
+    sdot    v24.4s, v22.16b, v7.16b
+    addv    s24, v24.4s
+    fmov    w10, s24
+    ldrsb   w11, [x6, #6]
+    madd    w9,  w11, w10, w9
+
+    add     x4, x4, #16
+    add     x5, x5, #16
+    add     x7, x7, #16
+    add     x6, x6, #1
+    subs    w13, w13, #1
+    b.ne    ASMIE_L(vdq6kk_part)
+
+    /* Advance past rest of half: ql += 32 (total 64), qh += 0 (total 32), xq += 96 (128), sc += 6 (8) */
+    add     x4, x4, #32
+    add     x7, x7, #96
+    add     x6, x6, #6
+    subs    w12, w12, #1
+    b.ne    ASMIE_L(vdq6kk_half)
+
+    fmul    s4, s1, s2
+    scvtf   s5, w9
+    fmadd   s0, s4, s5, s0
+
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(vdq6kk_blk)
+
+ASMIE_L(vdq6kk_st):
+    str     s0, [x0]
+ASMIE_L(vdq6kk_ret):
+    ret
+ASMIE_FUNC_END asmie_vec_dot_q6_k_q8_k_dotprod
+
+ASMIE_FUNC_HIDDEN asmie_gemv_q6_k_q8_k_dotprod
+    ASMIE_A64_PROLOGUE 3, 0, 1, 0
+    cbz     x0, ASMIE_L(gq6kk_exit)
+    cbz     x3, ASMIE_L(gq6kk_exit)
+    lsr     x24, x4, #8                     /* nb = k / 256 */
+    cbz     x24, ASMIE_L(gq6kk_zero)
+    cbz     x1, ASMIE_L(gq6kk_zero)
+    cbz     x2, ASMIE_L(gq6kk_zero)
+    mov     x19, x0
+    mov     x20, x1
+    mov     x21, x2
+    mov     x22, x3
+    mov     x23, x4
+    mov     x9, #ASMIE_SIZEOF_BLOCK_Q6_K
+    mul     x24, x24, x9
+ASMIE_ALIGN_LOOP
+ASMIE_L(gq6kk_row):
+    add     x10, x20, x24
+    ASMIE_A64_PREFETCH_STRM x10, 0
+    mov     x0, x19
+    mov     x1, x20
+    mov     x2, x21
+    mov     x3, x23
+    bl      ASMIE_SYM(asmie_vec_dot_q6_k_q8_k_dotprod)
+    add     x19, x19, #4
+    add     x20, x20, x24
+    subs    x22, x22, #1
+    b.ne    ASMIE_L(gq6kk_row)
+    b       ASMIE_L(gq6kk_exit)
+ASMIE_L(gq6kk_zero):
+    str     wzr, [x0], #4
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(gq6kk_zero)
+ASMIE_L(gq6kk_exit):
+    ASMIE_A64_EPILOGUE 3, 0, 1, 0
+ASMIE_FUNC_END asmie_gemv_q6_k_q8_k_dotprod
 
 #endif /* __aarch64__ || _M_ARM64 */
 

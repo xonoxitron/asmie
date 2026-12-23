@@ -401,6 +401,29 @@ uint64_t asmie_cpu_detect_isa(void) {
 #endif
 }
 
+asmie_status_t asmie_cpu_check_isa(uint64_t requested_isa, uint64_t *missing_out) {
+    uint64_t host_isa;
+    uint64_t req;
+    uint64_t missing;
+
+    if (missing_out != NULL) {
+        *missing_out = UINT64_C(0);
+    }
+    if (requested_isa == ASMIE_ISA_NONE || requested_isa == ASMIE_ISA_PORTABLE) {
+        return ASMIE_OK;
+    }
+    host_isa = asmie_cpu_detect_isa() | ASMIE_ISA_PORTABLE;
+    req      = requested_isa | ASMIE_ISA_PORTABLE;
+    missing  = req & ~host_isa;
+    if (missing != UINT64_C(0)) {
+        if (missing_out != NULL) {
+            *missing_out = missing;
+        }
+        return ASMIE_ERR_UNSUPPORTED;
+    }
+    return ASMIE_OK;
+}
+
 #if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
 static uint32_t asmie_linux_read_cache_size(const char *path) {
     FILE *fp = fopen(path, "r");

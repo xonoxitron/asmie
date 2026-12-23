@@ -110,6 +110,13 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
     const asmie_model_t *model = ctx->model;
     uint32_t vocab_size = model->cfg.vocab_size;
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (eff.sampler.grammar && !eff.sampler.grammar_tok) {
+        eff.sampler.grammar_tok = &model->tokenizer;
+    }
+    int prof_on = ((ctx->params.flags & ASMIE_CTX_FLAG_PROFILE) != 0U) ? 1 : 0;
+#endif
+
     int32_t stop_id = eff.stop_token_id;
     if (stop_id < 0 &&
         model->tokenizer.type != ASMIE_TOK_NONE &&
@@ -140,6 +147,11 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
         }
         st = asmie_eval_batch(ctx, prompt_tokens, n_prompt, pos, &logits);
         if (st != ASMIE_OK) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+                asmie_secure_zero(recent_buf, sizeof(recent_buf));
+            }
+#endif
             return st;
         }
         pos += n_prompt;
@@ -154,6 +166,11 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
         asmie_spec_record_token(&ctx->spec, seed_tok);
         st = asmie_eval_token(ctx, seed_tok, pos, &logits);
         if (st != ASMIE_OK) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+                asmie_secure_zero(recent_buf, sizeof(recent_buf));
+            }
+#endif
             return st;
         }
         pos += 1U;
@@ -161,11 +178,32 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
 
     /* 2. Sample first generated token from prompt logits */
     uint32_t generated = 0U;
-    int32_t  next_tok  = asmie_sampler_sample(&sampler, logits, vocab_size, &ctx->workspace);
+    int32_t  next_tok;
+    {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        uint64_t s_ns0  = prof_on ? asmie_time_ns()     : 0U;
+        uint64_t s_cyc0 = prof_on ? asmie_cycle_count() : 0U;
+#endif
+        next_tok = asmie_sampler_sample(&sampler, logits, vocab_size, &ctx->workspace);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (prof_on) {
+            uint64_t s_ns1  = asmie_time_ns();
+            uint64_t s_cyc1 = asmie_cycle_count();
+            ctx->op_profile.sample.calls++;
+            if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+            if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+        }
+#endif
+    }
     asmie_spec_record_token(&ctx->spec, next_tok);
 
     if (stop_id >= 0 && next_tok == stop_id) {
         if (n_generated_out) *n_generated_out = 0U;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+            asmie_secure_zero(recent_buf, sizeof(recent_buf));
+        }
+#endif
         return ASMIE_OK;
     }
 
@@ -175,8 +213,24 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
     generated++;
     if (gen_emit_token(model, &eff, next_tok) != 0) {
         if (n_generated_out) *n_generated_out = generated;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+            asmie_secure_zero(recent_buf, sizeof(recent_buf));
+        }
+#endif
         return ASMIE_OK;
     }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (stop_id < 0 && eff.sampler.grammar &&
+        asmie_grammar_is_terminal(eff.sampler.grammar)) {
+        if (n_generated_out) *n_generated_out = generated;
+        if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+            asmie_secure_zero(recent_buf, sizeof(recent_buf));
+        }
+        return ASMIE_OK;
+    }
+#endif
 
     /* 3. Autoregressive / Speculative decode loop */
     while (generated < eff.max_new_tokens) {
@@ -194,6 +248,11 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
             st = asmie_eval_speculative(ctx, next_tok, pos, &sampler,
                                         accepted, room, &n_acc);
             if (st != ASMIE_OK) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+                    asmie_secure_zero(recent_buf, sizeof(recent_buf));
+                }
+#endif
                 return st;
             }
             if (n_acc == 0U) {
@@ -225,16 +284,42 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
             }
             pos += consumed;
             next_tok = (consumed > 0U) ? accepted[consumed - 1U] : accepted[0];
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (!stopped && stop_id < 0 && eff.sampler.grammar &&
+                asmie_grammar_is_terminal(eff.sampler.grammar)) {
+                stopped = 1;
+            }
+#endif
             if (stopped) {
                 break;
             }
         } else {
             st = asmie_eval_token(ctx, next_tok, pos, &logits);
             if (st != ASMIE_OK) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+                    asmie_secure_zero(recent_buf, sizeof(recent_buf));
+                }
+#endif
                 return st;
             }
             pos++;
-            next_tok = asmie_sampler_sample(&sampler, logits, vocab_size, &ctx->workspace);
+            {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                uint64_t s_ns0  = prof_on ? asmie_time_ns()     : 0U;
+                uint64_t s_cyc0 = prof_on ? asmie_cycle_count() : 0U;
+#endif
+                next_tok = asmie_sampler_sample(&sampler, logits, vocab_size, &ctx->workspace);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                if (prof_on) {
+                    uint64_t s_ns1  = asmie_time_ns();
+                    uint64_t s_cyc1 = asmie_cycle_count();
+                    ctx->op_profile.sample.calls++;
+                    if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+                    if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+                }
+#endif
+            }
             asmie_spec_record_token(&ctx->spec, next_tok);
 
             if (stop_id >= 0 && next_tok == stop_id) {
@@ -247,9 +332,20 @@ asmie_status_t asmie_generate_tokens(asmie_ctx_t *ctx,
             if (gen_emit_token(model, &eff, next_tok) != 0) {
                 break;
             }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (stop_id < 0 && eff.sampler.grammar &&
+                asmie_grammar_is_terminal(eff.sampler.grammar)) {
+                break;
+            }
+#endif
         }
     }
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+        asmie_secure_zero(recent_buf, sizeof(recent_buf));
+    }
+#endif
     if (n_generated_out) {
         *n_generated_out = generated;
     }
@@ -300,6 +396,11 @@ asmie_status_t asmie_generate_text(asmie_ctx_t *ctx,
         }
     }
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+        asmie_secure_zero(ids_buf, ids_cap * sizeof(int32_t));
+    }
+#endif
 #if !ASMIE_FREESTANDING
     if (heap_alloc) {
         free(ids_buf);

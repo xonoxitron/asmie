@@ -1,16 +1,18 @@
 /* ============================================================================
- * ASMIE (Assembly Inference Engine) — RISC-V RVV 1.0 VLA Assembly Microkernels
+ * ASMIE (Assembly Inference Engine) - RISC-V RVV 1.0 VLA Assembly Microkernels
  * File: src/kernels/riscv/riscv_rvv.S
  *
  * Vector-Length-Agnostic (VLA) RVV 1.0 kernels (works across VLEN=128..1024+):
  *   - asmie_vec_dot_f32_rvv
- *   - asmie_gemv_f32_rvv        (4-row unrolled VLA, loads x once per 4 rows)
+ *   - asmie_gemv_f32_rvv                   (4-row unrolled VLA, loads x once per 4 rows)
  *   - asmie_vec_dot_q8_0_q8_0_rvv
  *   - asmie_vec_dot_q4_0_q8_0_rvv
- *   - asmie_gemv_tq1_58_lut_rvv (16-row T-MAC register-LUT via vrgather.vv)
+ *   - asmie_gemv_q4_0_q8_0_rvv             (2-row unrolled VLA, loads x_q8 once per 2 rows)
+ *   - asmie_gemv_tq1_58_lut_rvv            (16-row T-MAC register-LUT via vrgather.vv)
+ *   - asmie_fused_gate_up_swiglu_tq1_58_rvv(16-row dual T-MAC LUT + inline Cody-Waite SiLU)
  *   - asmie_rmsnorm_f32_rvv
  *   - asmie_vec_add_f32_rvv
- *   - asmie_spin_barrier_wait_rv (amoadd.w.aqrl + Zihintpause)
+ *   - asmie_spin_barrier_wait_rv           (amoadd.w.aqrl + Zihintpause)
  * ============================================================================ */
 
 #include "../common/asm_macros.inc"
@@ -680,6 +682,437 @@ ASMIE_ALIGN_LOOP
 .L_va_done:
     ret
 ASMIE_FUNC_END asmie_vec_add_f32_rvv
+
+/* ----------------------------------------------------------------------------
+ * 9. gemv_q4_0_q8_0 (2-row unrolled VLA Q4_0 x Q8_0 GEMV, loads x once/2 rows)
+ *    void asmie_gemv_q4_0_q8_0_rvv(float *y, const void *w, const void *x_q8,
+ *                                  size_t m, size_t k)
+ *      a0 = y, a1 = w, a2 = x_q8, a3 = m, a4 = k
+ * ---------------------------------------------------------------------------- */
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_q8_0_rvv
+    ASMIE_RV_PROLOGUE 8, 1, 0
+    beqz    a0, .L_gq4_done
+    beqz    a3, .L_gq4_done
+    srli    s0, a4, 5                   /* s0 = nb = k / 32 */
+    beqz    s0, .L_gq4_zero_y
+    beqz    a1, .L_gq4_zero_y
+    beqz    a2, .L_gq4_zero_y
+
+    slli    t0, s0, 4                   /* nb * 16 */
+    slli    t1, s0, 1                   /* nb * 2 */
+    add     s1, t0, t1                  /* s1 = row_bytes = nb * 18 */
+    mv      s2, a0                      /* cur y ptr */
+    mv      s3, a1                      /* cur w row ptr */
+    mv      s4, a2                      /* x_q8 base ptr */
+    mv      s5, a3                      /* remaining m */
+
+.L_gq4_row2_check:
+    li      t0, 2
+    bltu    s5, t0, .L_gq4_row1_check
+
+.L_gq4_row2:
+    mv      t5, s3                      /* w0 block ptr */
+    add     t6, s3, s1                  /* w1 block ptr */
+    add     s3, t6, s1                  /* advance w by 2 rows */
+    mv      s6, s0                      /* kb counter */
+    mv      s7, s4                      /* x block ptr */
+    fmv.w.x ft5, zero                   /* acc row 0 */
+    fmv.w.x ft6, zero                   /* acc row 1 */
+
+ASMIE_ALIGN_LOOP
+.L_gq4_r2_blk:
+    lhu     t0, ASMIE_OFF_Q8_0_D(s7)
+    call    asmie_rv_f16_to_f32
+    fmv.s   ft4, ft0                    /* ft4 = d_x */
+    lhu     t0, ASMIE_OFF_Q4_0_D(t5)
+    call    asmie_rv_f16_to_f32
+    fmul.s  ft1, ft0, ft4               /* ft1 = d_w0 * d_x */
+    lhu     t0, ASMIE_OFF_Q4_0_D(t6)
+    call    asmie_rv_f16_to_f32
+    fmul.s  ft2, ft0, ft4               /* ft2 = d_w1 * d_x */
+
+    addi    a1, t5, ASMIE_OFF_Q4_0_QS   /* w0 qs */
+    addi    a2, t6, ASMIE_OFF_Q4_0_QS   /* w1 qs */
+    addi    a3, s7, ASMIE_OFF_Q8_0_QS   /* x[0..15] */
+    addi    a4, a3, 16                  /* x[16..31] */
+    li      t3, 16
+    vsetvli t0, t3, e32, m1, ta, ma
+    vmv.s.x v0, zero                    /* int32 sum row 0 */
+    vmv.s.x v1, zero                    /* int32 sum row 1 */
+
+.L_gq4_r2_inner:
+    vsetvli t0, t3, e8, m1, ta, ma
+    vle8.v  v7, (a3)                    /* x_lo (loaded ONCE for both rows) */
+    vle8.v  v8, (a4)                    /* x_hi */
+
+    vle8.v  v4, (a1)                    /* row 0 nibbles */
+    vand.vi v5, v4, 0x0F
+    vadd.vi v5, v5, -8
+    vsrl.vi v6, v4, 4
+    vadd.vi v6, v6, -8
+    vwmul.vv  v10, v5, v7
+    vwmacc.vv v10, v6, v8
+
+    vle8.v  v4, (a2)                    /* row 1 nibbles */
+    vand.vi v5, v4, 0x0F
+    vadd.vi v5, v5, -8
+    vsrl.vi v6, v4, 4
+    vadd.vi v6, v6, -8
+    vwmul.vv  v12, v5, v7
+    vwmacc.vv v12, v6, v8
+
+    vsetvli zero, t0, e16, m2, ta, ma
+    vwredsum.vs v0, v10, v0
+    vwredsum.vs v1, v12, v1
+
+    add     a1, a1, t0
+    add     a2, a2, t0
+    add     a3, a3, t0
+    add     a4, a4, t0
+    sub     t3, t3, t0
+    bnez    t3, .L_gq4_r2_inner
+
+    /* Restore SEW=32 before vmv.x.s to extract full 32-bit sums */
+    li      t0, 1
+    vsetvli zero, t0, e32, m1, ta, ma
+    vmv.x.s t2, v0
+    fcvt.s.w ft3, t2
+    fmadd.s ft5, ft3, ft1, ft5
+    vmv.x.s t2, v1
+    fcvt.s.w ft3, t2
+    fmadd.s ft6, ft3, ft2, ft6
+
+    addi    t5, t5, ASMIE_SIZEOF_BLOCK_Q4_0
+    addi    t6, t6, ASMIE_SIZEOF_BLOCK_Q4_0
+    addi    s7, s7, ASMIE_SIZEOF_BLOCK_Q8_0
+    addi    s6, s6, -1
+    bnez    s6, .L_gq4_r2_blk
+
+    fsw     ft5, 0(s2)
+    fsw     ft6, 4(s2)
+    addi    s2, s2, 8
+    addi    s5, s5, -2
+    li      t0, 2
+    bgeu    s5, t0, .L_gq4_row2
+
+.L_gq4_row1_check:
+    beqz    s5, .L_gq4_done
+
+    mv      t5, s3                      /* final odd row w ptr */
+    mv      s6, s0
+    mv      s7, s4
+    fmv.w.x ft5, zero
+
+ASMIE_ALIGN_LOOP
+.L_gq4_r1_blk:
+    lhu     t0, ASMIE_OFF_Q4_0_D(t5)
+    call    asmie_rv_f16_to_f32
+    fmv.s   ft1, ft0
+    lhu     t0, ASMIE_OFF_Q8_0_D(s7)
+    call    asmie_rv_f16_to_f32
+    fmul.s  ft1, ft1, ft0
+
+    addi    a1, t5, ASMIE_OFF_Q4_0_QS
+    addi    a3, s7, ASMIE_OFF_Q8_0_QS
+    addi    a4, a3, 16
+    li      t3, 16
+    vsetvli t0, t3, e32, m1, ta, ma
+    vmv.s.x v0, zero
+
+.L_gq4_r1_inner:
+    vsetvli t0, t3, e8, m1, ta, ma
+    vle8.v  v4, (a1)
+    vand.vi v5, v4, 0x0F
+    vadd.vi v5, v5, -8
+    vsrl.vi v6, v4, 4
+    vadd.vi v6, v6, -8
+    vle8.v  v7, (a3)
+    vle8.v  v8, (a4)
+    vwmul.vv  v10, v5, v7
+    vwmacc.vv v10, v6, v8
+    vsetvli zero, t0, e16, m2, ta, ma
+    vwredsum.vs v0, v10, v0
+    add     a1, a1, t0
+    add     a3, a3, t0
+    add     a4, a4, t0
+    sub     t3, t3, t0
+    bnez    t3, .L_gq4_r1_inner
+
+    li      t0, 1
+    vsetvli zero, t0, e32, m1, ta, ma
+    vmv.x.s t2, v0
+    fcvt.s.w ft3, t2
+    fmadd.s ft5, ft3, ft1, ft5
+
+    addi    t5, t5, ASMIE_SIZEOF_BLOCK_Q4_0
+    addi    s7, s7, ASMIE_SIZEOF_BLOCK_Q8_0
+    addi    s6, s6, -1
+    bnez    s6, .L_gq4_r1_blk
+
+    fsw     ft5, 0(s2)
+    j       .L_gq4_done
+
+.L_gq4_zero_y:
+    mv      t2, a0
+    mv      t3, a3
+.L_gq4_zero_loop:
+    sw      zero, 0(t2)
+    addi    t2, t2, 4
+    addi    t3, t3, -1
+    bnez    t3, .L_gq4_zero_loop
+
+.L_gq4_done:
+    ASMIE_RV_EPILOGUE 8, 1, 0
+ASMIE_FUNC_END asmie_gemv_q4_0_q8_0_rvv
+
+/* ----------------------------------------------------------------------------
+ * 10. fused_gate_up_swiglu_tq1_58 (16-row dual T-MAC LUT + inline Cody-Waite SiLU)
+ *     void asmie_fused_gate_up_swiglu_tq1_58_rvv(float *out,
+ *         const void *w_gate_tiles, const void *w_up_tiles,
+ *         const void *lut, size_t m, size_t k)
+ *       a0 = out, a1 = w_gate_tiles, a2 = w_up_tiles, a3 = lut, a4 = m, a5 = k
+ *
+ *     Loads each 16B register LUT ONCE and reuses it across both gate and up
+ *     16-row tiles, then computes SwiGLU = silu(gate) * up inline in RVV regs!
+ *     Local stack (128B): [sp+0..63] gate row scales, [sp+64..127] up row scales.
+ * ---------------------------------------------------------------------------- */
+ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_tq1_58_rvv
+    ASMIE_RV_PROLOGUE 8, 1, 128
+    beqz    a0, .L_ftq_done
+    beqz    a4, .L_ftq_done
+    srli    s0, a5, 7                   /* s0 = nb = k / 128 */
+    beqz    s0, .L_ftq_zero_y
+    beqz    a1, .L_ftq_zero_y
+    beqz    a2, .L_ftq_zero_y
+    beqz    a3, .L_ftq_zero_y
+
+    mv      s1, a0                      /* cur out ptr */
+    mv      s2, a1                      /* cur gate tile ptr */
+    mv      s3, a2                      /* cur up tile ptr */
+    mv      s4, a4                      /* remaining m */
+    mv      a7, a3                      /* lut base ptr (preserved across calls) */
+
+.L_ftq_strip:
+    li      s5, 16
+    bltu    s4, s5, .L_ftq_tail_rcnt
+    j       .L_ftq_rcnt_ok
+.L_ftq_tail_rcnt:
+    mv      s5, s4
+.L_ftq_rcnt_ok:
+
+    /* Zero gate (v0) and up (v4) float32 accumulators (e32, m4: up to 16 rows) */
+    vsetvli t0, s5, e32, m4, ta, ma
+    vmv.v.i v0, 0
+    vmv.v.i v4, 0
+
+    mv      s6, s0                      /* kb counter = nb */
+    mv      s7, a7                      /* cur lut_blk ptr */
+
+ASMIE_ALIGN_LOOP
+.L_ftq_kb_loop:
+    /* Zero int16 tile accumulators: v8 (gate, e16,m2) and v10 (up, e16,m2) */
+    vsetvli t0, s5, e16, m2, ta, ma
+    vmv.v.i v8,  0
+    vmv.v.i v10, 0
+
+    addi    t5, s2, ASMIE_OFF_TQ1_58_TILE_QS /* gate tile->qs[0] */
+    addi    t6, s3, ASMIE_OFF_TQ1_58_TILE_QS /* up   tile->qs[0] */
+    mv      a6, s7                           /* lut->lut[0] */
+    li      t4, 16                           /* 16 groups of 4 pairs */
+
+ASMIE_ALIGN_LOOP
+.L_ftq_g16:
+    /* Load 4 x 16B LUTs ONCE for both gate and up tiles */
+    li      t1, 16
+    vsetvli zero, t1, e8, m1, ta, ma
+    vle8.v  v12, (a6)
+    addi    t2, a6, 16
+    vle8.v  v13, (t2)
+    addi    t2, a6, 32
+    vle8.v  v14, (t2)
+    addi    t2, a6, 48
+    vle8.v  v15, (t2)
+
+    vsetvli zero, s5, e8, m1, ta, ma
+
+    /* Gate tile lookups + exact widening int8 -> int16 accumulation into v8 */
+    vle8.v  v16, (t5)
+    addi    t2, t5, 16
+    vle8.v  v17, (t2)
+    vand.vi v18, v16, 0x0F
+    vsrl.vi v19, v16, 4
+    vand.vi v20, v17, 0x0F
+    vsrl.vi v21, v17, 4
+    vrgather.vv v22, v12, v18
+    vrgather.vv v23, v14, v19
+    vrgather.vv v24, v13, v20
+    vrgather.vv v25, v15, v21
+    vwadd.wv v8, v8, v22
+    vwadd.wv v8, v8, v23
+    vwadd.wv v8, v8, v24
+    vwadd.wv v8, v8, v25
+
+    /* Up tile lookups + exact widening int8 -> int16 accumulation into v10 */
+    vle8.v  v16, (t6)
+    addi    t2, t6, 16
+    vle8.v  v17, (t2)
+    vand.vi v18, v16, 0x0F
+    vsrl.vi v19, v16, 4
+    vand.vi v20, v17, 0x0F
+    vsrl.vi v21, v17, 4
+    vrgather.vv v22, v12, v18
+    vrgather.vv v23, v14, v19
+    vrgather.vv v24, v13, v20
+    vrgather.vv v25, v15, v21
+    vwadd.wv v10, v10, v22
+    vwadd.wv v10, v10, v23
+    vwadd.wv v10, v10, v24
+    vwadd.wv v10, v10, v25
+
+    addi    t5, t5, 32
+    addi    t6, t6, 32
+    addi    a6, a6, 64
+    addi    t4, t4, -1
+    bnez    t4, .L_ftq_g16
+
+    /* Block epilogue: decode rcnt gate & up FP16 scales * lut->d onto stack */
+    flw     ft5, ASMIE_OFF_TQ1_58_LUT_D(s7)
+    li      t5, 0
+    mv      t6, s2                      /* &gate_tile->d[0] */
+    mv      a6, s3                      /* &up_tile->d[0] */
+.L_ftq_dec_scales:
+    lhu     t0, 0(t6)
+    call    asmie_rv_f16_to_f32
+    fmul.s  ft0, ft0, ft5
+    slli    t1, t5, 2
+    add     t1, sp, t1
+    fsw     ft0, 0(t1)
+
+    lhu     t0, 0(a6)
+    call    asmie_rv_f16_to_f32
+    fmul.s  ft0, ft0, ft5
+    slli    t1, t5, 2
+    add     t1, sp, t1
+    fsw     ft0, 64(t1)
+
+    addi    t6, t6, 2
+    addi    a6, a6, 2
+    addi    t5, t5, 1
+    bltu    t5, s5, .L_ftq_dec_scales
+
+    /* Widen int16 -> int32 -> f32 and FMA into v0 (gate) & v4 (up) */
+    vsetvli zero, s5, e32, m4, ta, ma
+    vsext.vf2   v12, v8
+    vfcvt.f.x.v v12, v12
+    vle32.v     v16, (sp)
+    vfmacc.vv   v0,  v12, v16
+
+    vsext.vf2   v12, v10
+    vfcvt.f.x.v v12, v12
+    addi        t1, sp, 64
+    vle32.v     v16, (t1)
+    vfmacc.vv   v4,  v12, v16
+
+    addi    s2, s2, ASMIE_SIZEOF_TILE_TQ1_58
+    addi    s3, s3, ASMIE_SIZEOF_TILE_TQ1_58
+    addi    s7, s7, ASMIE_SIZEOF_LUT_TQ1_58
+    addi    s6, s6, -1
+    bnez    s6, .L_ftq_kb_loop
+
+    /* Strip epilogue: Inline RVV 1.0 Cody-Waite Degree-6 SwiGLU = silu(v0) * v4 */
+    vsetvli zero, s5, e32, m4, ta, ma
+    vmv.v.v v20, v0                     /* preserve g in v20 (frees v0 for mask) */
+    vfneg.v v8,  v20                    /* x = -g */
+
+    li      t0, ASMIE_EXPF_LO_HEX
+    fmv.w.x ft0, t0
+    vfmax.vf v8, v8, ft0
+    li      t0, ASMIE_EXPF_HI_HEX
+    fmv.w.x ft0, t0
+    vfmin.vf v8, v8, ft0                /* xc = clamp(-g, lo, hi) */
+
+    li      t0, ASMIE_EXPF_LOG2E_HEX
+    fmv.w.x ft0, t0
+    vfmul.vf    v12, v8, ft0            /* fx = xc * log2e */
+    vfcvt.x.f.v v16, v12                /* ki = round_rne(fx) */
+    li      t0, -126
+    vmax.vx v16, v16, t0
+    li      t0, 127
+    vmin.vx v16, v16, t0
+    vfcvt.f.x.v v12, v16                /* kf = (float)ki */
+
+    /* Cody-Waite reduction: r = (xc - kf*ln2_hi) - kf*ln2_lo */
+    li      t0, ASMIE_EXPF_LN2_HI_HEX
+    fmv.w.x ft0, t0
+    vfnmsac.vf v8, ft0, v12
+    li      t0, ASMIE_EXPF_LN2_LO_HEX
+    fmv.w.x ft0, t0
+    vfnmsac.vf v8, ft0, v12             /* v8 = r */
+
+    /* Degree-6 Horner polynomial */
+    li      t0, ASMIE_EXPF_C6_HEX
+    fmv.w.x ft0, t0
+    vfmv.v.f v12, ft0
+    li      t0, ASMIE_EXPF_C5_HEX
+    fmv.w.x ft0, t0
+    vfmul.vv v12, v12, v8
+    vfadd.vf v12, v12, ft0
+    li      t0, ASMIE_EXPF_C4_HEX
+    fmv.w.x ft0, t0
+    vfmul.vv v12, v12, v8
+    vfadd.vf v12, v12, ft0
+    li      t0, ASMIE_EXPF_C3_HEX
+    fmv.w.x ft0, t0
+    vfmul.vv v12, v12, v8
+    vfadd.vf v12, v12, ft0
+    li      t0, ASMIE_EXPF_C2_HEX
+    fmv.w.x ft0, t0
+    vfmul.vv v12, v12, v8
+    vfadd.vf v12, v12, ft0
+    li      t0, ASMIE_EXPF_ONE_HEX
+    fmv.w.x ft1, t0                     /* ft1 = 1.0f */
+    vfmul.vv v12, v12, v8
+    vfadd.vf v12, v12, ft1
+    vfmul.vv v12, v12, v8
+    vfadd.vf v12, v12, ft1              /* v12 = poly(r) */
+
+    /* Scale by 2^ki via IEEE-754 exponent injection */
+    li      t0, 127
+    vadd.vx v16, v16, t0
+    vsll.vi v16, v16, 23
+    vfmul.vv v12, v12, v16              /* v12 = exp(-g) */
+
+    /* silu(g) = (g < -88.0f) ? 0.0f : (g / (1.0f + exp(-g))) */
+    vfadd.vf v12, v12, ft1              /* 1.0f + exp(-g) */
+    vfdiv.vv v8,  v20, v12              /* g / (1.0f + exp(-g)) */
+    li      t0, 0xC2B00000              /* -88.0f */
+    fmv.w.x ft0, t0
+    vmflt.vf v0, v20, ft0               /* mask v0 = (g < -88.0f) */
+    fmv.w.x ft2, zero
+    vmerge.vfm v8, v8, ft2, v0          /* flush underflow / -Inf cleanly to 0.0f */
+
+    /* out = silu(g) * up */
+    vfmul.vv v8, v8, v4
+    vse32.v  v8, (s1)
+
+    slli    t1, s5, 2
+    add     s1, s1, t1
+    sub     s4, s4, s5
+    bnez    s4, .L_ftq_strip
+    j       .L_ftq_done
+
+.L_ftq_zero_y:
+    mv      t2, a0
+    mv      t3, a4
+.L_ftq_zero_loop:
+    sw      zero, 0(t2)
+    addi    t2, t2, 4
+    addi    t3, t3, -1
+    bnez    t3, .L_ftq_zero_loop
+
+.L_ftq_done:
+    ASMIE_RV_EPILOGUE 8, 1, 128
+ASMIE_FUNC_END asmie_fused_gate_up_swiglu_tq1_58_rvv
 
 #endif /* ASMIE_HAVE_RVV */
 

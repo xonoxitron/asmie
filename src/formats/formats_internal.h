@@ -386,6 +386,27 @@ ASMIE_INLINE void *fmt_arena_calloc(asmie_arena_t *a, size_t size_bytes, size_t 
 uint32_t fmt_crc32_update(uint32_t crc, const uint8_t *data, size_t len);
 uint32_t fmt_crc32_compute(const uint8_t *data, size_t len);
 
+/* Internal streaming SHA-256 context (implemented in format_crypto.c) */
+typedef struct fmt_sha256_ctx_s {
+    uint32_t state[8];
+    uint64_t total_bytes;
+    uint8_t  buf[64];
+    size_t   buf_len;
+} fmt_sha256_ctx_t;
+
+void fmt_sha256_init(fmt_sha256_ctx_t *ctx);
+void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
+void fmt_sha256_final(fmt_sha256_ctx_t *ctx, uint8_t out_digest[32]);
+
+ASMIE_INLINE int fmt_has_non_zero_sha256(const uint8_t digest[32]) {
+    uint8_t acc = 0U;
+    size_t i;
+    for (i = 0U; i < 32U; ++i) {
+        acc |= digest[i];
+    }
+    return (acc != 0U) ? 1 : 0;
+}
+
 /* FNV-1a 64-bit string hash */
 uint64_t fmt_fnv1a_64(const char *data, size_t len);
 

@@ -1,7 +1,7 @@
 # ASMIE Research Foundation & Novel Synthesis Architecture
 
 **Document Status:** Normative Research Specification (v1.0)  
-**Target Engine:** **ASMIE** (*Assembly Inference Engine*) — Universal Pure-Assembly LLM Inference Engine  
+**Target Engine:** **ASMIE** (*Assembly Inference Engine*): Universal Pure-Assembly LLM Inference Engine  
 **Target Scale:** 50 KB micro-LLMs on `<32 KB` SRAM bare-metal microcontrollers (Cortex-M0+/M4/M7/M55) to 671B+ Sparse MoE models on multi-core servers (x86_64 AVX2/AVX-512, AArch64 NEON/DotProd/I8MM/SVE2, RISC-V RV64GC+RVV 1.0, WebAssembly SIMD128, and freestanding ISO C99).
 
 ---
@@ -12,24 +12,24 @@ Autoregressive Large Language Model (LLM) inference operates across two radicall
 
 1. **Autoregressive Token Decode ($B = 1$):** Strictly **memory-bandwidth bound**. Computing a projection $y = W x$ with $W \in \mathbb{R}^{M \times K}$ performs $2MK$ FLOPs while streaming $MK \cdot b_{\text{eff}} / 8$ bytes of weights. Its operational intensity is:
    $$I_{\text{decode}}(b_{\text{eff}}) = \frac{2MK}{MK \cdot b_{\text{eff}} / 8} = \frac{16}{b_{\text{eff}}} \;\text{FLOP/byte}$$
-   At FP16 ($b_{\text{eff}} = 16$), $I_{\text{decode}} = 1.0\;\text{FLOP/byte}$ — an order of magnitude below modern CPU/MCU ridge points ($I_{\text{ridge}} \in [8, 40]\;\text{FLOP/byte}$). Pushing effective weight width down to 4-bit ($I = 4.0$) or ternary 1.58-bit ($I \approx 7.5\text{–}9.6$) directly multiplies decode speed, **provided** that dequantization and scalar-overhead instructions do not move the kernel back into a compute/frontend-bound stall.
+   At FP16 ($b_{\text{eff}} = 16$), $I_{\text{decode}} = 1.0\;\text{FLOP/byte}$, an order of magnitude below modern CPU/MCU ridge points ($I_{\text{ridge}} \in [8, 40]\;\text{FLOP/byte}$). Pushing effective weight width down to 4-bit ($I = 4.0$) or ternary 1.58-bit ($I \approx 7.5\text{-}9.6$) directly multiplies decode speed, **provided** that dequantization and scalar-overhead instructions do not move the kernel back into a compute/frontend-bound stall.
 2. **Prompt Prefill & Speculative Verification ($B \ge 8$):** Transitions into a **compute- and L1/L2-cache-bound GEMM** regime where operational intensity scales as $I_{\text{prefill}} \approx \frac{16 B}{b_{\text{eff}}}$, demanding GotoBLAS/BLIS-style register-blocked microkernels ($M_R \times N_R$) and cache-tiled weight reuse.
-3. **Long-Context & Micro-SRAM Attention:** Standard attention materializes an $O(S)$ score buffer per head and an $O(L \cdot S \cdot H_{kv} \cdot d)$ KV cache, breaking both CPU L1d cache residency ($32\text{–}64\;\text{KB}$) and microcontroller SRAM budgets ($<32\;\text{KB}$).
+3. **Long-Context & Micro-SRAM Attention:** Standard attention materializes an $O(S)$ score buffer per head and an $O(L \cdot S \cdot H_{kv} \cdot d)$ KV cache, breaking both CPU L1d cache residency ($32\text{-}64\;\text{KB}$) and microcontroller SRAM budgets ($<32\;\text{KB}$).
 
-ASMIE synthesizes six orthogonal breakthroughs from 2022–2026 arXiv literature into a single, cohesive, pure-assembly execution architecture:
+ASMIE synthesizes six orthogonal breakthroughs from 2022-2026 arXiv literature into a single, cohesive, pure-assembly execution architecture:
 
 | # | ASMIE Synthesis Pillar | Primary arXiv Lineage | Concrete Hardware Gain |
 |---|---|---|---|
 | **1** | **Dual-Path Register-LUT (`TQ1_58`) + Fused Integer-Dot (`Q8_0`/`Q4_0`/`Q4_K`/`Q6_K`) + SWAR MCU Microkernels** | BitNet b1.58 (`2402.17764`), T-MAC (`2407.00088`), `bitnet.cpp` (`2410.16144`, `2502.11880`), Vec-LUT (`2512.06443`), BLIS (`1511.06649`), CMSIS-NN (`1801.06601`) | Eliminates dequantization & multiplications for ternary via 1-cycle `vpshufb`/`tbl`/`vrgather`/`swizzle` (128 MACs / 14 AVX2 insns); native `sdot`/`vpdpbusd` on GGUF 4/8-bit; zero-mul SWAR on Cortex-M0+. |
 | **2** | **Fused RMSNorm + On-the-Fly Dynamic `Q8_0` / `TQ1_58`-LUT Quantization** | RMSNorm (`1910.07467`), SmoothQuant (`2211.10438`), BitNet (`2310.11453`) | Eliminates 2 full activation memory round-trips per Transformer block (reads `x` once, outputs quantized `Q8_0` or `TQ1_58` LUT directly into L1d). |
 | **3** | **Fused Dual-Projection Gate+Up SwiGLU & QKV Microkernels** | SwiGLU (`2002.05202`), Cody-Waite Minimax `expf` | Single L1 load of input activation/LUT across `W_gate` + `W_up`; zero intermediate `gate[d_ff]` / `up[d_ff]` SRAM buffers; vectorized 2-ULP SIMD `silu`. |
-| **4** | **Online-Tiled FlashAttention + Quantized Sink-Ring KV Cache (`O(head_dim)` SRAM)** | Online Softmax (`1805.02867`), FlashAttention-2 (`2307.08691`), StreamingLLM (`2309.17453`), KIVI (`2402.02750`), KVQuant (`2401.18079`), GQA (`2305.13245`), DeepSeek MLA (`2405.04434`) | Exact attention in `O(head_dim)` scratchpad (`<= 1 KB` SRAM), infinite bounded-memory streaming via attention sinks, 4×–8× KV compression, native MLA support (`d_qk != d_v`). |
-| **5** | **Static-Liveness Zero-Alloc Arena + XIP Flash / Mmap Streaming** | MCUNet (`2007.10319`, `2110.15352`), TFLite Micro (`2010.08678`), LLM in a flash (`2312.11514`) | Zero `malloc`/`free` during inference; interval-graph buffer aliasing cuts peak activation SRAM by 3×–5×; zero-copy `mmap` on OS and direct XIP Flash execution on MCUs. |
-| **6** | **Zero-Overhead Hybrid N-Gram + Layer-Skip Self-Speculative Decoding** | Speculative Decoding (`2211.17192`), Draft & Verify (`2309.08168`), REST (`2311.08252`), LayerSkip (`2404.16710`), Lookahead (`2402.02057`), EAGLE-2/3 (`2406.16858`, `2503.01840`) | Mathematically lossless 1.6×–3.0× decode acceleration with zero extra draft-model weights and zero extra KV-cache allocation. |
+| **4** | **Online-Tiled FlashAttention + Quantized Sink-Ring KV Cache (`O(head_dim)` SRAM)** | Online Softmax (`1805.02867`), FlashAttention-2 (`2307.08691`), StreamingLLM (`2309.17453`), KIVI (`2402.02750`), KVQuant (`2401.18079`), GQA (`2305.13245`), DeepSeek MLA (`2405.04434`) | Exact attention in `O(head_dim)` scratchpad (`<= 1 KB` SRAM), infinite bounded-memory streaming via attention sinks, 4×-8× KV compression, native MLA support (`d_qk != d_v`). |
+| **5** | **Static-Liveness Zero-Alloc Arena + XIP Flash / Mmap Streaming** | MCUNet (`2007.10319`, `2110.15352`), TFLite Micro (`2010.08678`), LLM in a flash (`2312.11514`) | Zero `malloc`/`free` during inference; interval-graph buffer aliasing cuts peak activation SRAM by 3×-5×; zero-copy `mmap` on OS and direct XIP Flash execution on MCUs. |
+| **6** | **Zero-Overhead Hybrid N-Gram + Layer-Skip Self-Speculative Decoding** | Speculative Decoding (`2211.17192`), Draft & Verify (`2309.08168`), REST (`2311.08252`), LayerSkip (`2404.16710`), Lookahead (`2402.02057`), EAGLE-2/3 (`2406.16858`, `2503.01840`) | Mathematically lossless 1.6×-3.0× decode acceleration with zero extra draft-model weights and zero extra KV-cache allocation. |
 
 ---
 
-## 2. Comprehensive Verified arXiv Literature Review (2015–2026)
+## 2. Comprehensive Verified arXiv Literature Review (2015-2026)
 
 Every arXiv identifier, author list, and quantitative result below has been verified against primary arXiv publications.
 
@@ -37,20 +37,20 @@ Every arXiv identifier, author list, and quantitative result below has been veri
 
 | Paper | arXiv ID | Authors (Year) | Core Technique & Quantitative Takeaways |
 |---|---|---|---|
-| **MADDNESS:** *Multiplying Matrices Without Multiplying* | [`2106.10860`](https://arxiv.org/abs/2106.10860) | D. Blalock, J. Guttag (2021) | Foundational CPU SIMD `pshufb` product-quantization LUT matmul; replaces FMAs with register-resident 16-entry byte lookups, demonstrating 10×–100× throughput on approximate GEMM. |
+| **MADDNESS:** *Multiplying Matrices Without Multiplying* | [`2106.10860`](https://arxiv.org/abs/2106.10860) | D. Blalock, J. Guttag (2021) | Foundational CPU SIMD `pshufb` product-quantization LUT matmul; replaces FMAs with register-resident 16-entry byte lookups, demonstrating 10×-100× throughput on approximate GEMM. |
 | **LUT-GEMM:** *Quantized Matrix Multiplication based on LUTs for Efficient Inference in Large-Scale Generative LLMs* | [`2206.09557`](https://arxiv.org/abs/2206.09557) | G. Park, B. Park, M. Kim, S. Lee, J. Kim, B. Kwon, S. J. Kwon, B. Kim, Y. Lee, D. Lee (2022) | Binary-Coding Quantization (BCQ) with bit-sliced LUTs removing dequantization overhead; achieves **2.1×** lower token-generation latency on 3-bit OPT-175B vs. GPTQ/OPTQ. |
-| **GPTQ:** *Accurate Post-Training Quantization for Generative Pre-trained Transformers* | [`2210.17323`](https://arxiv.org/abs/2210.17323) | E. Frantar, S. Ashkboos, T. Hoefler, D. Alistarh (2022) | One-shot approximate second-order (inverse Hessian / OBQ) weight quantization down to 3–4 bits on 175B models with negligible perplexity loss; 3.25×–4.5× memory reduction. |
+| **GPTQ:** *Accurate Post-Training Quantization for Generative Pre-trained Transformers* | [`2210.17323`](https://arxiv.org/abs/2210.17323) | E. Frantar, S. Ashkboos, T. Hoefler, D. Alistarh (2022) | One-shot approximate second-order (inverse Hessian / OBQ) weight quantization down to 3-4 bits on 175B models with negligible perplexity loss; 3.25×-4.5× memory reduction. |
 | **SmoothQuant:** *Accurate and Efficient Post-Training Quantization for LLMs* | [`2211.10438`](https://arxiv.org/abs/2211.10438) | G. Xiao, J. Lin, M. Seznec, H. Wu, J. Demouth, S. Han (2022) | Migrates activation outlier difficulty into weights via per-channel smoothing factor $s_j = \max(|X_j|)^\alpha / \max(|W_j|)^{1-\alpha}$, enabling lossless W8A8 INT8 inference (1.56× speedup, 2× memory reduction). |
 | **AWQ:** *Activation-aware Weight Quantization for LLM Compression and Acceleration* | [`2306.00978`](https://arxiv.org/abs/2306.00978) | J. Lin, J. Tang, H. Tang, S. Yang, W.-M. Chen, W.-C. Wang, G. Xiao, S. Han (2023) | Protects salient ~1% weight channels identified by activation magnitude via equivalent per-channel scaling (zero mixed-precision storage overhead); hardware-friendly INT4 kernels with strong generalization. |
 | **BitNet:** *Scaling 1-bit Transformers for Large Language Models* | [`2310.11453`](https://arxiv.org/abs/2310.11453) | H. Wang, S. Ma, L. Dong, S. Huang, H. Wang, L. Ma, F. Yang, R. Wang, Y. Wu, F. Wei (2023) | Replaces `nn.Linear` with `BitLinear` using 1-bit weights $\{-1, +1\}$ and absmax 8-bit activations; establishes 1-bit scaling laws and SubLN placement before projections. |
-| **AQLM:** *Extreme Compression of Large Language Models via Additive Quantization* | [`2401.06118`](https://arxiv.org/abs/2401.06118) | V. Egiazarian, A. Panferov, D. Kuznedelev, E. Frantar, A. Babenko, M. Jaggi (2024) | Multi-codebook additive vector quantization achieving state-of-the-art 2-bit LLM compression via learned codebooks looked up per group of 8–16 weights. |
+| **AQLM:** *Extreme Compression of Large Language Models via Additive Quantization* | [`2401.06118`](https://arxiv.org/abs/2401.06118) | V. Egiazarian, A. Panferov, D. Kuznedelev, E. Frantar, A. Babenko, M. Jaggi (2024) | Multi-codebook additive vector quantization achieving state-of-the-art 2-bit LLM compression via learned codebooks looked up per group of 8-16 weights. |
 | **QuIP#:** *Even Better LLM Quantization with Hadamard Incoherence and Lattice Codebooks* | [`2402.04396`](https://arxiv.org/abs/2402.04396) | A. Tseng, J. Chee, Q. Sun, V. Kuleshov, C. De Sa (2024) | Randomized Hadamard Transform (RHT, $O(n \log n)$) incoherence processing + $E_8$ lattice vector quantization, enabling near-lossless 2-bit inference. |
 | **BitNet b1.58:** *The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits* | [`2402.17764`](https://arxiv.org/abs/2402.17764) | S. Ma, H. Wang, L. Ma, L. Wang, W. Wang, S. Huang, L. Dong, H. Wang, J. Xue, F. Wei (2024) | Ternary weights $W_{ij} \in \{-1, 0, +1\}$ ($\log_2 3 \approx 1.585$ bits) via absmean quantization + per-token INT8 activations. Matches full-precision FP16 LLaMA perplexity & zero-shot accuracy starting at 3B scale while replacing MACs with pure integer additions/subtractions. |
 | **QuaRot:** *Outlier-Free 4-Bit Inference in Rotated LLMs* | [`2404.00456`](https://arxiv.org/abs/2404.00456) | S. Ashkboos, A. Mohtashami, M. L. Croci, B. Li, P. Cameron, M. Jaggi, D. Alistarh, T. Hoefler, J. Hensman (2024) | Exploits RMSNorm orthogonal invariance ($Q^T Q = I$) using fused Hadamard rotations to eliminate outliers across weights, activations, and KV cache simultaneously, unlocking end-to-end W4A4KV4 inference. |
 | **SpinQuant:** *LLM Quantization with Learned Rotations* | [`2405.16406`](https://arxiv.org/abs/2405.16406) | Z. Liu, C. Zhao, I. Fedorov, B. Soran, D. Choudhary, R. Krishnamoorthi, V. Chandra, Y. Tian, T. Blankevoort (2024) | Replaces random rotations with Cayley-SGD *learned* orthogonal matrices $R_1, R_2$ absorbed into weights with zero runtime overhead; narrows W4A4KV4 accuracy gap on outlier-heavy LLaMA-3 models to <0.5% zero-shot loss. |
 | **QTIP:** *Quantization with Trellises and Incoherence Processing* | [`2406.11235`](https://arxiv.org/abs/2406.11235) | A. Tseng, J. Chee, C. De Sa, V. Kuleshov (2024) | Replaces lookup codebooks with compute-only bitshift trellis decoding (Viterbi-coded weights) + RHT, achieving superior 2-bit/3-bit rate-distortion without large codebook SRAM footprint. |
 | **T-MAC:** *CPU Renaissance via Table Lookup for Low-Bit LLM Deployment on Edge* | [`2407.00088`](https://arxiv.org/abs/2407.00088) | J. Wei, S. Cao, T. Cao, L. Ma, L. Wang, Y. Zhang, M. Yang (2024) | Bit-wise 4-weight register LUT paradigm using `vpshufb` (x86) and `tbl` (ARM NEON) for 1/2/3/4-bit mpGEMM. Delivers up to **4× end-to-end** (**6.6× kernel**) speedup over `llama.cpp` and **70% energy reduction** (71 tok/s on M2 Ultra, 11 tok/s on Raspberry Pi 5 for BitNet-3B). |
-| **bitnet.cpp (Part 1.1):** *1-bit AI Infra: Fast and Lossless BitNet b1.58 Inference on CPUs* | [`2410.16144`](https://arxiv.org/abs/2410.16144) | J. Wang, H. Zhou, T. Song, S. Mao, S. Ma, H. Wang, Y. Xia, F. Wei (2024) | Introduces `I2_S`, **TL1** (2 ternary weights $\to$ 4-bit index, 2.0 bpw), and **TL2** (3 ternary weights $\to$ 5-bit signed-index, 1.67 bpw) lossless CPU kernels achieving **1.37×–5.07×** speedup on ARM and **2.37×–6.17×** on x86 with 55%–82% energy reduction. |
+| **bitnet.cpp (Part 1.1):** *1-bit AI Infra: Fast and Lossless BitNet b1.58 Inference on CPUs* | [`2410.16144`](https://arxiv.org/abs/2410.16144) | J. Wang, H. Zhou, T. Song, S. Mao, S. Ma, H. Wang, Y. Xia, F. Wei (2024) | Introduces `I2_S`, **TL1** (2 ternary weights $\to$ 4-bit index, 2.0 bpw), and **TL2** (3 ternary weights $\to$ 5-bit signed-index, 1.67 bpw) lossless CPU kernels achieving **1.37×-5.07×** speedup on ARM and **2.37×-6.17×** on x86 with 55%-82% energy reduction. |
 | **BitMoD:** *Bit-serial Mixture-of-Datatype LLM Acceleration* | [`2411.11745`](https://arxiv.org/abs/2411.11745) | Y. Chen, A. F. AbouElhamayed, X. Dai, Y. Wang, M. Andronic, G. A. Constantinides, M. S. Abdelfattah (2024) | Per-group fine-grained low-bit datatype selection executed uniformly over bit-serial hardware, informing ASMIE's uniform bit-plane fallback design. |
 | **Bitnet.cpp (Extended):** *Efficient Edge Inference for Ternary LLMs* | [`2502.11880`](https://arxiv.org/abs/2502.11880) | J. Wang et al. (2025) | Formalizes signed-unsigned weight splitting for TL2 (1.67 bpw), element-wise LUTs (ELUT), and $b_m \times b_y$ register/cache blocking analysis for ternary mpGEMM. |
 | **BitNet b1.58 2B4T Technical Report** | [`2504.12285`](https://arxiv.org/abs/2504.12285) | S. Ma, H. Wang, S. Huang, X. Zhang, Y. Hu, T. Song, Y. Xia, F. Wei (2025) | First open-weight native 1.58-bit 2B LLM trained on 4T tokens (using squared-ReLU / SubLN); proves production-grade quality at 0.4 GB memory footprint and 29 ms/token CPU latency. |
@@ -64,10 +64,10 @@ Every arXiv identifier, author list, and quantitative result below has been veri
 | **GotoBLAS:** *Anatomy of High-Performance Matrix Multiplication* | ACM TOMS 34(3) (2008) | K. Goto, R. A. van de Geijn (2008) | Establishes the canonical 5-loop cache-blocked GEMM hierarchy ($M_C \times K_C$ packed $A$ in L2, $K_C \times N_C$ packed $B$ in L3, $M_R \times N_R$ inner microkernel accumulating $C$ purely in SIMD registers) minimizing TLB misses and amortizing loads. |
 | **BLIS:** *A Framework for Rapidly Instantiating BLAS Functionality* | [`1511.06649`](https://arxiv.org/abs/1511.06649) | F. G. Van Zee, R. A. van de Geijn (2015) | Isolates ALL ISA-specific assembly into a single tiny $M_R \times N_R$ microkernel while keeping outer cache-blocking loops portable; directly inspires ASMIE's `asmie_kops_t` vtable + portable outer-loop architecture. |
 | **CMSIS-NN:** *Efficient Neural Network Kernels for Arm Cortex-M CPUs* | [`1801.06601`](https://arxiv.org/abs/1801.06601) | L. Lai, N. Suda, V. Chandra (2018) | Exploits ARMv7E-M DSP SIMD instructions (`smlad` dual 16×16→32 MAC in 1 cycle, `__SXTB16` sign-extension, `pkhtb`) with $2 \times 2$ register tiling to achieve **4.6× throughput** and **4.9× energy efficiency** on Cortex-M4/M7. |
-| **MCUNet:** *Tiny Deep Learning on IoT Devices* (TinyEngine) | [`2007.10319`](https://arxiv.org/abs/2007.10319) | J. Lin, W.-M. Chen, Y. Lin, J. Cohn, C. Gan, S. Han (2020) | Compile-time static memory planning and zero-interpreter codegen; cuts peak SRAM by **3.4×** and speeds up Cortex-M inference by **1.7×–3.3×** vs. CMSIS-NN/TFLM. |
+| **MCUNet:** *Tiny Deep Learning on IoT Devices* (TinyEngine) | [`2007.10319`](https://arxiv.org/abs/2007.10319) | J. Lin, W.-M. Chen, Y. Lin, J. Cohn, C. Gan, S. Han (2020) | Compile-time static memory planning and zero-interpreter codegen; cuts peak SRAM by **3.4×** and speeds up Cortex-M inference by **1.7×-3.3×** vs. CMSIS-NN/TFLM. |
 | **TensorFlow Lite Micro:** *Embedded Machine Learning on TinyML Systems* | [`2010.08678`](https://arxiv.org/abs/2010.08678) | R. David, J. Duke, A. Jain, V. J. Reddi et al. (2020) | Formalizes zero-`malloc`, zero-OS-dependency single-arena runtime design with two-phase static tensor allocation and XIP Flash model execution (`<20 KB` runtime footprint). |
-| **MCUNetV2:** *Memory-Efficient Patch-based Inference for Tiny Deep Learning* | [`2110.15352`](https://arxiv.org/abs/2110.15352) | J. Lin, W.-M. Chen, H. Cai, C. Gan, S. Han (2021) | Patch/tile-wise operator fusion eliminating peak intermediate activation tensors by **4×–8×** — directly motivating ASMIE's fused Gate+Up SwiGLU and K-tiled LUT buffers on `<32 KB` SRAM MCUs. |
-| **LLM in a flash:** *Efficient LLM Inference with Limited Memory* | [`2312.11514`](https://arxiv.org/abs/2312.11514) | K. Alizadeh, I. Mirzadeh, D. Belenko, K. Khatamifard, M. Cho, C. C. Del Mundo, M. Rastegari, M. Farajtabar (2023) | Windowed neuron caching + contiguous **row-column bundling** matching Flash sequential read granularity; runs models 2× larger than DRAM with **4×–5× CPU speedup** and **20×–25× GPU speedup** over naive page faults. |
+| **MCUNetV2:** *Memory-Efficient Patch-based Inference for Tiny Deep Learning* | [`2110.15352`](https://arxiv.org/abs/2110.15352) | J. Lin, W.-M. Chen, H. Cai, C. Gan, S. Han (2021) | Patch/tile-wise operator fusion eliminating peak intermediate activation tensors by **4×-8×**, directly motivating ASMIE's fused Gate+Up SwiGLU and K-tiled LUT buffers on `<32 KB` SRAM MCUs. |
+| **LLM in a flash:** *Efficient LLM Inference with Limited Memory* | [`2312.11514`](https://arxiv.org/abs/2312.11514) | K. Alizadeh, I. Mirzadeh, D. Belenko, K. Khatamifard, M. Cho, C. C. Del Mundo, M. Rastegari, M. Farajtabar (2023) | Windowed neuron caching + contiguous **row-column bundling** matching Flash sequential read granularity; runs models 2× larger than DRAM with **4×-5× CPU speedup** and **20×-25× GPU speedup** over naive page faults. |
 | **PowerInfer / PowerInfer-2:** *Fast LLM Serving exploiting Activation Sparsity* | [`2312.12456`](https://arxiv.org/abs/2312.12456) / [`2406.06282`](https://arxiv.org/abs/2406.06282) | Y. Song, Z. Mi, H. Xie, H. Chen (2023/2024) | Exploits power-law hot/cold neuron locality and neuron-cluster Flash I/O pipelines for out-of-core execution on consumer CPUs/smartphones. |
 
 ### 2.3 Pillar C: Attention, KV-Cache Compression, Infinite Context & MLA
@@ -76,43 +76,43 @@ Every arXiv identifier, author list, and quantitative result below has been veri
 |---|---|---|---|
 | **Online Softmax:** *Online normalizer calculation for softmax* | [`1805.02867`](https://arxiv.org/abs/1805.02867) | M. Milakov, N. Gimelshein (2018) | Reduces safe softmax from 3 passes to 2 passes (and 1 fused pass inside attention) via running max $m_i$ and rescaled normalizer $d_i = d_{i-1} e^{m_{i-1}-m_i} + e^{x_i - m_i}$. |
 | **FlashAttention:** *Fast and Memory-Efficient Exact Attention with IO-Awareness* | [`2205.14135`](https://arxiv.org/abs/2205.14135) | T. Dao, D. Y. Fu, S. Ermon, A. Rudra, C. Ré (2022) | Tiles $Q, K, V$ in fast SRAM using online softmax rescaling, eliminating $O(S^2)$ HBM materialization and cutting SRAM working memory to $O(B_r d + B_c d)$. |
-| **GQA:** *Training Generalized Multi-Query Transformer Models* | [`2305.13245`](https://arxiv.org/abs/2305.13245) | J. Ainslie, J. Lee-Thorp, M. de Jong, Y. Zemlyanskiy, F. Lebron, S. Sanghai (2023) | Shares $H_{kv} \ll H_q$ KV heads across groups of $G = H_q / H_{kv}$ query heads; reduces KV bandwidth and memory by $G\times$ (typically 4×–8×) with MHA-equivalent quality. |
+| **GQA:** *Training Generalized Multi-Query Transformer Models* | [`2305.13245`](https://arxiv.org/abs/2305.13245) | J. Ainslie, J. Lee-Thorp, M. de Jong, Y. Zemlyanskiy, F. Lebron, S. Sanghai (2023) | Shares $H_{kv} \ll H_q$ KV heads across groups of $G = H_q / H_{kv}$ query heads; reduces KV bandwidth and memory by $G\times$ (typically 4×-8×) with MHA-equivalent quality. |
 | **H2O:** *Heavy-Hitter Oracle for Efficient Generative Inference of LLMs* | [`2306.14048`](https://arxiv.org/abs/2306.14048) | Z. Zhang, Y. Sheng, T. Zhou, T. Chen, L. Zheng, R. Cai, Z. Song, Y. Tian, C. Ré, C. Barrett, Z. Wang, B. Chen (2023) | Dynamic KV eviction retaining recent tokens + top cumulative-attention "Heavy Hitters" under a fixed memory budget; up to 5× KV reduction with negligible degradation. |
 | **FlashAttention-2:** *Faster Attention with Better Parallelism and Work Partitioning* | [`2307.08691`](https://arxiv.org/abs/2307.08691) | T. Dao (2023) | Defers final $1/\ell$ normalization to loop exit (eliminating per-tile division & rescaling of $O$ by $\ell^{-1}$), cuts non-matmul FLOPs, achieves **2×** speedup over FlashAttention-1. |
-| **PagedAttention (vLLM):** *Efficient Memory Management for LLM Serving* | [`2309.06180`](https://arxiv.org/abs/2309.06180) | W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez, H. Zhang, I. Stoica (2023) | OS-style virtual memory block tables for non-contiguous KV pages; eliminates internal fragmentation (<4% waste) and yields **2×–4×** serving throughput. |
-| **StreamingLLM:** *Efficient Streaming Language Models with Attention Sinks* | [`2309.17453`](https://arxiv.org/abs/2309.17453) | G. Xiao, Y. Tian, B. Chen, S. Han, M. Lewis (2023) | Discovers the **Attention Sink** phenomenon (initial 1–4 tokens absorb surplus softmax mass). Keeping $S_{\text{sink}} = 4$ initial KV slots + sliding ring buffer of $W$ recent tokens stabilizes **4M+ token** infinite generation with **22.2×** speedup over sliding recomputation and strictly $O(1)$ RAM. |
-| **KVQuant:** *Towards 10 Million Context Length LLM Inference with KV Cache Quantization* | [`2401.18079`](https://arxiv.org/abs/2401.18079) | C. Hooper, S. Kim, H. Mohammadzadeh, M. W. Mahoney, Y. S. Shao, K. Keutzer, A. Gholami (2024) | Pre-RoPE per-channel Key quantization, per-token Value quantization, non-uniform sensitivity datatypes, and dense-and-sparse outlier isolation; scales 7B models to 1M–10M context with <0.1 ppl degradation and 1.7× faster matvec. |
+| **PagedAttention (vLLM):** *Efficient Memory Management for LLM Serving* | [`2309.06180`](https://arxiv.org/abs/2309.06180) | W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez, H. Zhang, I. Stoica (2023) | OS-style virtual memory block tables for non-contiguous KV pages; eliminates internal fragmentation (<4% waste) and yields **2×-4×** serving throughput. |
+| **StreamingLLM:** *Efficient Streaming Language Models with Attention Sinks* | [`2309.17453`](https://arxiv.org/abs/2309.17453) | G. Xiao, Y. Tian, B. Chen, S. Han, M. Lewis (2023) | Discovers the **Attention Sink** phenomenon (initial 1-4 tokens absorb surplus softmax mass). Keeping $S_{\text{sink}} = 4$ initial KV slots + sliding ring buffer of $W$ recent tokens stabilizes **4M+ token** infinite generation with **22.2×** speedup over sliding recomputation and strictly $O(1)$ RAM. |
+| **KVQuant:** *Towards 10 Million Context Length LLM Inference with KV Cache Quantization* | [`2401.18079`](https://arxiv.org/abs/2401.18079) | C. Hooper, S. Kim, H. Mohammadzadeh, M. W. Mahoney, Y. S. Shao, K. Keutzer, A. Gholami (2024) | Pre-RoPE per-channel Key quantization, per-token Value quantization, non-uniform sensitivity datatypes, and dense-and-sparse outlier isolation; scales 7B models to 1M-10M context with <0.1 ppl degradation and 1.7× faster matvec. |
 | **KIVI:** *A Tuning-Free Asymmetric 2bit Quantization for KV Cache* | [`2402.02750`](https://arxiv.org/abs/2402.02750) | Z. Liu, J. Yuan, H. Jin, S. Zhong, Z. Xu, V. Braverman, B. Chen, X. Hu (2024) | Tuning-free asymmetric quantization: **per-channel Keys** (matching persistent channel outliers) + **per-token Values** + small FP16 residual buffer; cuts peak memory by **2.6×** at 2-bit with near-FP16 accuracy. |
 | **DeepSeek-V2 (MLA):** *Multi-Head Latent Attention* | [`2405.04434`](https://arxiv.org/abs/2405.04434) | DeepSeek-AI (2024) | Projects KV into a shared low-rank compressed latent $c_t^{KV} \in \mathbb{R}^{d_c}$ ($d_c \ll H \cdot d_h$) plus a decoupled RoPE key $k_t^R$, absorbing $W^{UK}$ into $W^Q$ and $W^{UV}$ into $W^O$. Cuts KV cache by **93.3%** and boosts max generation throughput **5.76×**. |
-| **FlashAttention-3:** *Fast and Accurate Attention with Asynchrony and Low-precision* | [`2407.08608`](https://arxiv.org/abs/2407.08608) | J. Shah, G. Bikshandi, Y. Zhang, V. Thakkar, P. Ramani, T. Dao (2024) | Asynchronous producer-consumer overlap and blockwise FP8 incoherent scaling (**1.5×–2.0×** over FA-2, 2.6× lower FP8 error); motivates ASMIE's decoupled prefetch + block-scaled quantized KV attention loop. |
+| **FlashAttention-3:** *Fast and Accurate Attention with Asynchrony and Low-precision* | [`2407.08608`](https://arxiv.org/abs/2407.08608) | J. Shah, G. Bikshandi, Y. Zhang, V. Thakkar, P. Ramani, T. Dao (2024) | Asynchronous producer-consumer overlap and blockwise FP8 incoherent scaling (**1.5×-2.0×** over FA-2, 2.6× lower FP8 error); motivates ASMIE's decoupled prefetch + block-scaled quantized KV attention loop. |
 | **DeepSeek-V3 Technical Report** | [`2412.19437`](https://arxiv.org/abs/2412.19437) | DeepSeek-AI (2024) | Scales MLA + DeepSeekMoE to **671B total / 37B active** parameters with auxiliary-loss-free load balancing, native FP8 block scaling, and Multi-Token Prediction (MTP) heads usable for speculative decoding. |
 
 ### 2.4 Pillar D: Speculative Decoding, Sparse MoE & Linear-Time SSMs
 
 | Paper | arXiv ID | Authors (Year) | Core Technique & Quantitative Takeaways |
 |---|---|---|---|
-| **Speculative Decoding:** *Fast Inference from Transformers via Speculative Decoding* | [`2211.17192`](https://arxiv.org/abs/2211.17192) | Y. Leviathan, M. Kalman, Y. Matias (2022) | Establishes mathematically lossless rejection-sampling verification of $\gamma$ draft tokens in a single batched target forward pass; **2×–3×** decode speedup with identical output distribution. |
+| **Speculative Decoding:** *Fast Inference from Transformers via Speculative Decoding* | [`2211.17192`](https://arxiv.org/abs/2211.17192) | Y. Leviathan, M. Kalman, Y. Matias (2022) | Establishes mathematically lossless rejection-sampling verification of $\gamma$ draft tokens in a single batched target forward pass; **2×-3×** decode speedup with identical output distribution. |
 | **RWKV:** *Reinventing RNNs for the Transformer Era* | [`2305.13048`](https://arxiv.org/abs/2305.13048) | B. Peng et al. (2023) | Linear-time WKV recurrence ($O(1)$ state per token, zero KV cache growth), enabling constant-memory inference on edge/MCU hardware. |
-| **Draft & Verify:** *Lossless LLM Acceleration via Self-Speculative Decoding* | [`2309.08168`](https://arxiv.org/abs/2309.08168) | J. Zhang, J. Wang, H. Li, L. Shou, K. Chen, G. Chen, S. Mehrotra (2023) | Plug-and-play zero-training self-speculative drafting by skipping selected intermediate attention/MLP layers, verified by the full model; **1.73×–1.99×** lossless speedup with zero extra parameters. |
-| **REST:** *Retrieval-Based Speculative Decoding* | [`2311.08252`](https://arxiv.org/abs/2311.08252) | Z. He, Z. Zhong, T. Cai, J. D. Lee, D. He (2023) | Replaces neural draft models with exact n-gram / datastore prefix retrieval to build draft token continuations; **1.62×–2.36×** lossless speedup with negligible CPU lookup cost. |
+| **Draft & Verify:** *Lossless LLM Acceleration via Self-Speculative Decoding* | [`2309.08168`](https://arxiv.org/abs/2309.08168) | J. Zhang, J. Wang, H. Li, L. Shou, K. Chen, G. Chen, S. Mehrotra (2023) | Plug-and-play zero-training self-speculative drafting by skipping selected intermediate attention/MLP layers, verified by the full model; **1.73×-1.99×** lossless speedup with zero extra parameters. |
+| **REST:** *Retrieval-Based Speculative Decoding* | [`2311.08252`](https://arxiv.org/abs/2311.08252) | Z. He, Z. Zhong, T. Cai, J. D. Lee, D. He (2023) | Replaces neural draft models with exact n-gram / datastore prefix retrieval to build draft token continuations; **1.62×-2.36×** lossless speedup with negligible CPU lookup cost. |
 | **Mamba:** *Linear-Time Sequence Modeling with Selective State Spaces* | [`2312.00752`](https://arxiv.org/abs/2312.00752) | A. Gu, T. Dao (2023) | Input-dependent selective SSM recurrence $h_t = \bar{A}_t h_{t-1} + \bar{B}_t x_t$, $y_t = C_t h_t$ achieving **5× higher decode throughput** than Transformers with constant $O(d_{\text{inner}} \cdot d_{\text{state}})$ state. |
 | **Mixtral of Experts** | [`2401.04088`](https://arxiv.org/abs/2401.04088) | A. Q. Jiang et al. (2024) | Top-2 of 8 Sparse MoE FFN routing ($46.7\text{B}$ total / $12.9\text{B}$ active), proving 3.6× active compute reduction at equal/superior quality. |
 | **DeepSeekMoE:** *Towards Ultimate Expert Specialization* | [`2401.06066`](https://arxiv.org/abs/2401.06066) | D. Dai et al. (2024) | Fine-grained expert segmentation + always-active **shared experts** isolated alongside top-$K$ routed experts. |
-| **Medusa:** *Simple LLM Inference Acceleration Framework with Multiple Decoding Heads* | [`2401.10774`](https://arxiv.org/abs/2401.10774) | T. Cai, Y. Li, Z. Geng, H. Peng, J. D. Lee, D. Chen, T. Dao (2024) | Parallel FFN prediction heads + tree-structured causal attention verification; **2.2×–3.6×** speedup without a separate draft model. |
-| **EAGLE:** *Speculative Sampling Requires Rethinking Feature Uncertainty* | [`2401.15077`](https://arxiv.org/abs/2401.15077) | Y. Li, F. Wei, C. Zhang, H. Zhang (2024) | Autoregresses at the penultimate hidden-feature level conditioned on shifted token embeddings; **2.7×–3.5×** lossless latency reduction on LLaMA2-70B. |
-| **Lookahead Decoding:** *Break the Sequential Dependency of LLM Inference* | [`2402.02057`](https://arxiv.org/abs/2402.02057) | Y. Fu, P. Bailis, I. Stoica, H. Zhang (2024) | Draft-model-free Jacobi iteration + parallel n-gram pool verification, accelerating greedy decoding by **1.5×–2.3×** with zero auxiliary weights. |
+| **Medusa:** *Simple LLM Inference Acceleration Framework with Multiple Decoding Heads* | [`2401.10774`](https://arxiv.org/abs/2401.10774) | T. Cai, Y. Li, Z. Geng, H. Peng, J. D. Lee, D. Chen, T. Dao (2024) | Parallel FFN prediction heads + tree-structured causal attention verification; **2.2×-3.6×** speedup without a separate draft model. |
+| **EAGLE:** *Speculative Sampling Requires Rethinking Feature Uncertainty* | [`2401.15077`](https://arxiv.org/abs/2401.15077) | Y. Li, F. Wei, C. Zhang, H. Zhang (2024) | Autoregresses at the penultimate hidden-feature level conditioned on shifted token embeddings; **2.7×-3.5×** lossless latency reduction on LLaMA2-70B. |
+| **Lookahead Decoding:** *Break the Sequential Dependency of LLM Inference* | [`2402.02057`](https://arxiv.org/abs/2402.02057) | Y. Fu, P. Bailis, I. Stoica, H. Zhang (2024) | Draft-model-free Jacobi iteration + parallel n-gram pool verification, accelerating greedy decoding by **1.5×-2.3×** with zero auxiliary weights. |
 | **LayerSkip:** *Enabling Early Exit Inference and Self-Speculative Decoding* | [`2404.16710`](https://arxiv.org/abs/2404.16710) | M. Elhoushi, A. Shrivastava, D. Liskovich, B. Hosmer, B. Wasti, L. Lai et al. (2024) | Early-exit drafting at layer $E < L$ with **shared KV cache** across early layers $0..E-1$ and single-pass verification through remaining layers $E..L-1$; up to **2.16×** lossless speedup with zero extra memory. |
-| **Mamba-2:** *Transformers are SSMs (Structured State Space Duality)* | [`2405.21060`](https://arxiv.org/abs/2405.21060) | T. Dao, A. Gu (2024) | Unifies scalar-diagonal SSMs and linear attention via block-structured matrix multiplication (2×–8× faster prefill via GEMM kernels while preserving $O(1)$ decode state). |
-| **EAGLE-2:** *Faster Inference with Dynamic Draft Trees* | [`2406.16858`](https://arxiv.org/abs/2406.16858) | Y. Li, F. Wei, C. Zhang, H. Zhang (2024) | Confidence-guided dynamic draft tree pruning; raises lossless speedups to **3.0×–4.2×**. |
+| **Mamba-2:** *Transformers are SSMs (Structured State Space Duality)* | [`2405.21060`](https://arxiv.org/abs/2405.21060) | T. Dao, A. Gu (2024) | Unifies scalar-diagonal SSMs and linear attention via block-structured matrix multiplication (2×-8× faster prefill via GEMM kernels while preserving $O(1)$ decode state). |
+| **EAGLE-2:** *Faster Inference with Dynamic Draft Trees* | [`2406.16858`](https://arxiv.org/abs/2406.16858) | Y. Li, F. Wei, C. Zhang, H. Zhang (2024) | Confidence-guided dynamic draft tree pruning; raises lossless speedups to **3.0×-4.2×**. |
 | **EAGLE-3:** *Scaling up Inference Acceleration via Training-Time Test* | [`2503.01840`](https://arxiv.org/abs/2503.01840) | Y. Li, F. Wei, C. Zhang, H. Zhang (2025) | Multi-layer feature fusion + direct token prediction trained with test-time rollout simulation; achieves up to **6.5×** lossless speedup on reasoning/chat LLMs. |
 
 ### 2.5 Pillar E: Core Transformer Primitives & Fast Numerical Math
 
 | Paper | Reference / arXiv ID | Authors (Year) | Core Technique & Quantitative Takeaways |
 |---|---|---|---|
-| **Schraudolph Fast `exp`:** *A Fast, Compact Approximation of the Exponential Function* | *Neural Computation* 11(4):853–862 (1999) | N. N. Schraudolph (1999) | IEEE-754 exponent bit injection `bits = (int)(A*x + B)` computing `expf` in 3 instructions (~3% max relative error); forms the ultra-tiny MCU/FPU-less fallback and the integer scaling stage of minimax `expf`. |
+| **Schraudolph Fast `exp`:** *A Fast, Compact Approximation of the Exponential Function* | *Neural Computation* 11(4):853-862 (1999) | N. N. Schraudolph (1999) | IEEE-754 exponent bit injection `bits = (int)(A*x + B)` computing `expf` in 3 instructions (~3% max relative error); forms the ultra-tiny MCU/FPU-less fallback and the integer scaling stage of minimax `expf`. |
 | **Lomont Fast `rsqrt`:** *Fast Inverse Square Root* | Tech. Report (2003) | C. Lomont (2003) | Optimal IEEE-754 initial-guess constant `0x5F375A86` reducing 1-step Newton-Raphson error to $1.75 \times 10^{-3}$ and 2-step error to $4.63 \times 10^{-6}$ on targets lacking hardware `vrsqrtps`/`frsqrte`. |
-| **RMSNorm:** *Root Mean Square Layer Normalization* | [`1910.07467`](https://arxiv.org/abs/1910.07467) | B. Zhang, R. Sennrich (2019) | Removes mean re-centering from LayerNorm: $\bar{x}_i = \frac{x_i}{\text{RMS}(x)} g_i$, cutting normalization runtime by 7%–64% while preserving accuracy. |
+| **RMSNorm:** *Root Mean Square Layer Normalization* | [`1910.07467`](https://arxiv.org/abs/1910.07467) | B. Zhang, R. Sennrich (2019) | Removes mean re-centering from LayerNorm: $\bar{x}_i = \frac{x_i}{\text{RMS}(x)} g_i$, cutting normalization runtime by 7%-64% while preserving accuracy. |
 | **SwiGLU:** *GLU Variants Improve Transformer* | [`2002.05202`](https://arxiv.org/abs/2002.05202) | N. Shazeer (2020) | Gated FFN $\text{FFN}_{\text{SwiGLU}}(x) = (\text{SiLU}(x W_{\text{gate}}) \odot (x W_{\text{up}})) W_{\text{down}}$; standard in LLaMA, Mistral, Qwen, DeepSeek, Gemma (GeGLU). |
 | **RoFormer (RoPE):** *Enhanced Transformer with Rotary Position Embedding* | [`2104.09864`](https://arxiv.org/abs/2104.09864) | J. Su, Y. Lu, S. Pan, B. Wen, Y. Liu (2021) | Encodes relative position via orthogonal 2D complex rotations $R_{\Theta, m}^d$ on $(q, k)$ pairs; zero extra parameters, compatible with linear/sliding/sink-ring KV caches. |
 
@@ -128,9 +128,9 @@ Every algorithm below is specified down to exact mathematical recurrences, regis
 
 #### 3.1.1 Architectural Insight: Why Dual-Path?
 A single low-bit strategy is suboptimal across the full hardware spectrum:
-- **Path 1 — Register-LUT (`TQ1_58` Pair-Ternary TL1):** For ternary BitNet b1.58 weights $w \in \{-1, 0, +1\}$, explicit multiplication wastes silicon and energy. By precomputing small partial sums of input activations into 16-byte tables held inside vector registers, every SIMD shuffle (`vpshufb` on x86_64, `tbl` on AArch64, `vrgather.vv` on RVV 1.0, `i8x16.swizzle` on WASM SIMD128) evaluates **32–64 ternary MACs in 1 instruction** with zero dequantization and zero multiplication.
-- **Path 2 — Fused Integer-Dot (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`):** Existing GGUF ecosystems store billions of weights in row-major `Q4_0`/`Q4_K`/`Q6_K`/`Q8_0` blocks. On CPUs with fused integer dot-product pipelines (`vpmaddubsw`/`vpdpbusd` on AVX2/AVX-512 VNNI, `sdot`/`smmla` on AArch64 DotProd/I8MM, `smlad` on Cortex-M4/M7), unpacking nibbles in registers directly into fused integer dot products runs at peak memory bandwidth with **zero offline weight repacking** and **zero-copy GGUF `mmap`**.
-- **Path 3 — SWAR Bit-Parallel / Branchless Ternary (Non-SIMD MCUs):** On ARM Cortex-M0+ (ARMv6-M, no DSP/SIMD, slow multiplier) and RV32I, ASMIE executes branchless bit-parallel ternary accumulation (`pos_mask` / `neg_mask` or scalar pair-LUT) requiring **zero hardware multiplications** in the inner loop.
+- **Path 1: Register-LUT (`TQ1_58` Pair-Ternary TL1):** For ternary BitNet b1.58 weights $w \in \{-1, 0, +1\}$, explicit multiplication wastes silicon and energy. By precomputing small partial sums of input activations into 16-byte tables held inside vector registers, every SIMD shuffle (`vpshufb` on x86_64, `tbl` on AArch64, `vrgather.vv` on RVV 1.0, `i8x16.swizzle` on WASM SIMD128) evaluates **32-64 ternary MACs in 1 instruction** with zero dequantization and zero multiplication.
+- **Path 2: Fused Integer-Dot (`Q8_0`, `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`):** Existing GGUF ecosystems store billions of weights in row-major `Q4_0`/`Q4_K`/`Q6_K`/`Q8_0` blocks. On CPUs with fused integer dot-product pipelines (`vpmaddubsw`/`vpdpbusd` on AVX2/AVX-512 VNNI, `sdot`/`smmla` on AArch64 DotProd/I8MM, `smlad` on Cortex-M4/M7), unpacking nibbles in registers directly into fused integer dot products runs at peak memory bandwidth with **zero offline weight repacking** and **zero-copy GGUF `mmap`**.
+- **Path 3: SWAR Bit-Parallel / Branchless Ternary (Non-SIMD MCUs):** On ARM Cortex-M0+ (ARMv6-M, no DSP/SIMD, slow multiplier) and RV32I, ASMIE executes branchless bit-parallel ternary accumulation (`pos_mask` / `neg_mask` or scalar pair-LUT) requiring **zero hardware multiplications** in the inner loop.
 
 #### 3.1.2 Mathematical Derivation & Overflow Proof for `TQ1_58` Pair-Ternary TL1
 
@@ -172,7 +172,7 @@ To execute `vpshufb`/`tbl`/`vrgather.vv`/`i8x16.swizzle` at full vector width wi
   - `qs[g][r]` $= (\text{idx}_{r, 4g+2} \ll 4) \mid \text{idx}_{r, 4g}$
   - `qs[g][16 + r]` $= (\text{idx}_{r, 4g+3} \ll 4) \mid \text{idx}_{r, 4g+1}$
 
-**Algorithm 1 — `gemv_tq1_58_lut` (16-Row Tile Inner Loop — Exact AVX2 + NEON Mapping):**
+**Algorithm 1: `gemv_tq1_58_lut` (16-Row Tile Inner Loop, Exact AVX2 + NEON Mapping):**
 ```text
 Inputs:
   tile_ptr -> asmie_tile_tq1_58_t[num_k_blocks]   // 16 rows x K cols
@@ -232,11 +232,11 @@ Store acc_f32[0..1] -> y[0..15]
 - **WebAssembly SIMD128:** Uses `i8x16.swizzle` + `i16x8.extend_low/high_i8x16_s` + `i16x8.add` on the identical 544B tile.
 - **ARM Cortex-M (Thumb-2 / M0+ / M4 / M7):**
   - *LUT Mode (when SRAM allows 1056B K-tile buffer):* Zero multiplications! For each byte `b = qs[g][r]`: `acc[r] += lut[4g][b & 0xF] + lut[4g+2][b >> 4]`.
-  - *SWAR Bit-Parallel Mode (ultra-tiny `<8 KB` SRAM MCUs, row-major `TQ2_0` or `TQ1_58`):* Decodes 2-bit ternary weights $(b^+, b^-) \in \{0,1\}^2$ directly into branchless mask masks `m_pos`, `m_neg` and accumulates `acc += (x & -m_pos) - (x & -m_neg)` — **zero hardware `MUL` instructions** (critical on Cortex-M0+ where `MULS` can take up to 32 cycles on small-area silicon!).
+  - *SWAR Bit-Parallel Mode (ultra-tiny `<8 KB` SRAM MCUs, row-major `TQ2_0` or `TQ1_58`):* Decodes 2-bit ternary weights $(b^+, b^-) \in \{0,1\}^2$ directly into branchless bit masks `m_pos`, `m_neg` and accumulates `acc += (x & -m_pos) - (x & -m_neg)` with **zero hardware `MUL` instructions** (critical on Cortex-M0+ where `MULS` can take up to 32 cycles on small-area silicon!).
 - **Multi-Token Prefill & Speculative Verification (Vec-LUT Extension, `arXiv:2512.06443`):** When $B \in \{2, 4, 8\}$ tokens are evaluated simultaneously, ASMIE loads each 32B weight chunk `ymm_w` **once** and executes `vpshufb` against $B$ token LUTs (`lut_t0..lut_t{B-1}`) held in registers/L1d, multiplying weight reuse by $B\times$ and eliminating the memory-bandwidth bottleneck during prefill and speculative verification.
 
 #### 3.1.4 Ultra-Dense Storage Tier (`TL2` 1.67 bpw & GGUF `TQ1_0` 1.69 bpw)
-For extreme storage-constrained deployments (e.g., 70B+ models or 256 KB MCU Flash), ASMIE also supports ultra-dense 1.67–1.69 bpw ternary storage:
+For extreme storage-constrained deployments (e.g., 70B+ models or 256 KB MCU Flash), ASMIE also supports ultra-dense 1.67-1.69 bpw ternary storage:
 - **GGUF `TQ1_0` (`54B` per 256 weights = `1.6875 bpw`):** Packs 5 ternary weights per byte in base-3 ($3^5 = 243 < 256$) for 240 weights (`qs[48]`) plus 4 weights per byte for the remaining 16 weights (`qh[4]`) + FP16 scale (`d`). Unpacked via reciprocal multiply-shift (`(q * 3) >> 8`) in registers without division.
 - **TL2 Signed-Index (`5` bits per 3 weights = `1.667 bpw`, `arXiv:2410.16144` / `2502.11880`):** Exploits negation symmetry of $3^3 = 27$ states: 1 zero state + 13 negated pairs $\to$ 4-bit unsigned magnitude index (`0..13`) + 1 sign bit (`0`/`1`), reconstructed via `vpshufb` + `vpsignb` (x86) or XOR-sub sign flip (ARM).
 
@@ -254,7 +254,7 @@ For standard GGUF models, ASMIE's integer-dot microkernels execute directly on z
   - **x86_64 AVX2 (16 `ymm` regs):** $M_R = 6, N_R = 16$ (`12` accumulator `ymm`s + `2` $B$-panel regs + `2` $A$-broadcast regs); L1/L2 tile $M_C = 96, K_C = 256, N_C = 256$.
   - **x86_64 AVX-512 (32 `zmm` regs):** $M_R = 8, N_R = 48$ (`24` accumulator `zmm`s) or $12 \times 32$.
   - **AArch64 NEON (32 `v` regs):** $M_R = 8, N_R = 12$ (`24` accumulator `v`s + `4` $A$ + `3` $B$ + `1` scratch).
-  - **Prefetching & Non-Temporal Streaming:** For decode GEMV where weight matrices exceed L3 cache ($W \gg \text{LLC}$), ASMIE issues `prefetcht0 [w + 256]` (2–4 cachelines ahead) for weight tiles and non-temporal stores (`vmovntps` / `stnp`) only when writing large activation outputs exceeding L2.
+  - **Prefetching & Non-Temporal Streaming:** For decode GEMV where weight matrices exceed L3 cache ($W \gg \text{LLC}$), ASMIE issues `prefetcht0 [w + 256]` (2-4 cachelines ahead) for weight tiles and non-temporal stores (`vmovntps` / `stnp`) only when writing large activation outputs exceeding L2.
 
 ---
 
@@ -287,13 +287,13 @@ $$\text{Pass 2 (Per-Block } b = 0 \dots D/32 - 1 \text{, entirely in SIMD regist
 In modern SwiGLU FFNs (LLaMA, Mistral, Qwen, DeepSeek):
 $$h_r = \operatorname{SiLU}\!\left(\langle W_{\text{gate}}[r],\, x \rangle\right) \cdot \langle W_{\text{up}}[r],\, x \rangle, \qquad \operatorname{SiLU}(z) = \frac{z}{1 + e^{-z}}, \qquad r \in [0, d_{\text{ff}})$$
 
-A naive implementation computes two separate GEMVs (`gate = W_gate * x`, `up = W_up * x`) followed by a third elementwise pass (`out = silu(gate) * up`), loading the entire quantized activation vector $x$ (or LUT) **twice** and allocating two large $d_{\text{ff}}$-element float buffers (e.g., $2 \times 14336 \times 4 = 114.7\;\text{KB}$ — larger than L1d cache and 3.5× larger than an entire 32 KB MCU SRAM!).
+A naive implementation computes two separate GEMVs (`gate = W_gate * x`, `up = W_up * x`) followed by a third elementwise pass (`out = silu(gate) * up`), loading the entire quantized activation vector $x$ (or LUT) **twice** and allocating two large $d_{\text{ff}}$-element float buffers (e.g., $2 \times 14336 \times 4 = 114.7\;\text{KB}$, larger than L1d cache and 3.5× larger than an entire 32 KB MCU SRAM!).
 
 **ASMIE Fused Kernel (`fused_gate_up_swiglu_*`):**
 Processes $M_R$ output rows simultaneously (e.g., $M_R = 8$ on AVX2/NEON, $M_R = 16$ on `TQ1_58`, $M_R = 1$ on Cortex-M):
 1. Stream the input vector $x$ (or LUT) **once** through L1d, maintaining paired register accumulators `acc_gate[0..M_R-1]` and `acc_up[0..M_R-1]` while streaming row tiles of `W_gate` and `W_up` in lockstep.
 2. At the end of the $K$-reduction, evaluate vectorized **Cody-Waite Degree-6 Minimax `expf(-acc_gate)`** directly in SIMD registers (Section 5.1, max error 2 ULP), compute `acc_gate * rcp(1.0 + expf(-acc_gate)) * acc_up`, and write **only** the final activated `out[r..r+M_R-1]`!
-3. **Zero `gate[d_ff]` buffer, zero `up[d_ff]` buffer** — cuts FFN peak activation SRAM by **3×** (from $3 d_{\text{ff}}$ floats to $1 d_{\text{ff}}$ float, or even $O(1)$ if fused directly into `W_down` column accumulation on ultra-tiny MCUs!).
+3. **Zero `gate[d_ff]` buffer, zero `up[d_ff]` buffer**: cuts FFN peak activation SRAM by **3×** (from $3 d_{\text{ff}}$ floats to $1 d_{\text{ff}}$ float, or even $O(1)$ if fused directly into `W_down` column accumulation on ultra-tiny MCUs!).
 4. Identical single-load fusion applies to **QKV projection** (`W_q`, `W_k`, `W_v` sharing a single quantized `x_q8` / `x_lut` input pass).
 
 ---
@@ -312,10 +312,10 @@ Standard multi-head decode attention computes $s_t = \frac{q \cdot k_t}{\sqrt{d_
    - `Q8_KV` (primary low-overhead mode): Symmetric per-token `int8_t` with `float` (or `fp16`) scale per head-token (`k_scales[phys]`, `v_scales[phys]`). Cuts KV memory & bandwidth by **4× vs. F32 (2× vs. F16)** with `<0.02` perplexity delta; dot product $q \cdot k_t$ runs natively in integer/SIMD without writing dequantized keys to RAM!
    - `Q4_KV` (extreme memory / MCU mode): Asymmetric 4-bit nibbles (`qs[d/2]` + scale + zero-point), cutting KV cache by **8× vs. F32 (4× vs. F16)**.
 4. **GQA / MQA (`2305.13245`) & Gemma-2 Logit Softcapping:** Query heads $h \in [0, H_q)$ map to KV head $h_{kv} = \lfloor h / G \rfloor$; optional logit softcapping $s_t \leftarrow c \cdot \tanh(s_t / c)$ is applied in-register before online softmax when `softcap > 0`.
-5. **DeepSeek MLA Support (`2405.04434`, `2412.19437`):** Supports asymmetric $d_{qk} \ne d_v$ (`head_dim != v_head_dim`, e.g., $d_{qk} = 192, d_v = 128$ in DeepSeek-V2/V3) AND compressed latent KV cache mode where only $c_t^{KV} \in \mathbb{R}^{d_c}$ (`kv_lora_rank`, e.g. $512$) and decoupled rotary key $k_t^R \in \mathbb{R}^{d_r}$ ($64$) are cached per token — **93.3% smaller KV cache** — via matrix absorption:
+5. **DeepSeek MLA Support (`2405.04434`, `2412.19437`):** Supports asymmetric $d_{qk} \ne d_v$ (`head_dim != v_head_dim`, e.g., $d_{qk} = 192, d_v = 128$ in DeepSeek-V2/V3) AND compressed latent KV cache mode where only $c_t^{KV} \in \mathbb{R}^{d_c}$ (`kv_lora_rank`, e.g. $512$) and decoupled rotary key $k_t^R \in \mathbb{R}^{d_r}$ ($64$) are cached per token (**93.3% smaller KV cache**) via matrix absorption:
    $$q_t^{\text{abs}} = (q_t^{\text{nope}})\, W^{UK} \in \mathbb{R}^{d_c}, \qquad s_{t,i} = \frac{\langle q_t^{\text{abs}}, c_i^{KV} \rangle + \langle q_t^R, k_i^R \rangle}{\sqrt{d_{\text{nope}} + d_r}}, \qquad o_t^{\text{latent}} = \sum_i p_{t,i}\, c_i^{KV}, \qquad o_t = o_t^{\text{latent}}\, W^{UV}$$
 
-**Algorithm 2 — `flash_attn_head_f32` (Online-Tiled Sink-Ring Quantized FlashAttention):**
+**Algorithm 2: `flash_attn_head_f32` (Online-Tiled Sink-Ring Quantized FlashAttention):**
 ```text
 Inputs:
   q[0..d_qk-1] : query vector (F32, L1/register resident)
@@ -365,7 +365,7 @@ inv_l = 1.0f / l
 out[0..d_v-1] = o[0..d_v-1] * inv_l
 ```
 
-**Working SRAM Proof:** Total scratchpad for `flash_attn_head_f32` is strictly $4 d_v + 4 B_c + 4 B_c = 4 d_v + 128$ bytes (for $d_v = 64$: **384 bytes**; for $d_v = 128$: **640 bytes**!) — independent of context length $S$, whether $S = 64$ or $S = 1{,}000{,}000$!
+**Working SRAM Proof:** Total scratchpad for `flash_attn_head_f32` is strictly $4 d_v + 4 B_c + 4 B_c = 4 d_v + 128$ bytes (for $d_v = 64$: **384 bytes**; for $d_v = 128$: **640 bytes**!), independent of context length $S$, whether $S = 64$ or $S = 1{,}000{,}000$!
 
 ---
 
@@ -387,15 +387,15 @@ Inspired by **MCUNet/TinyEngine** (`2007.10319`), **TensorFlow Lite Micro** (`20
    | 6. Fused Gate+Up SwiGLU | `x` ($4D$), `x_q8` ($1.0625D$), `ffn_h` ($4 d_{\text{ff}}$) | $5.06 D + 4 d_{\text{ff}}$ | `1,012 B` |
    | 7. Down-Proj + Residual | `x` ($4D$), `ffn_q8` ($1.0625 d_{\text{ff}}$) | $4 D + 1.0625 d_{\text{ff}}$ | `439 B` |
 
-   **Result for a 260K–1M Parameter Micro-LLM (`d=64, L=5, H_kv=4, S_max=256, Q8_KV`) on a 32 KB SRAM Cortex-M4:**
+   **Result for a 260K-1M Parameter Micro-LLM (`d=64, L=5, H_kv=4, S_max=256, Q8_KV`) on a 32 KB SRAM Cortex-M4:**
    - Peak Transient Scratchpad: **1.01 KB** (vs. ~4.8 KB unfused)!
    - Persistent `Q8_KV` Cache ($5 \text{ layers} \times 2 \times 256 \text{ tok} \times 64\text{B} + \text{scales}$): **16.4 KB** (or **8.2 KB** at $S_{\max} = 128$ / `Q4_KV`)!
    - Total RAM Footprint (Runtime + Arena + Stack + KV): **~19 KB < 32 KB SRAM**, with weights executed **in-place (XIP)** directly from on-chip NOR Flash via `.asmie` 64-byte-aligned tensor pointers!
 
 2. **`.asmie` XIP Flash & `mmap` Zero-Copy Streaming Execution:**
    - All tensor weight payloads in `.asmie` v1 are stored at **64-byte-aligned offsets** in execution order (layer-by-layer, with **row-column bundled** FFN Gate+Up tiles per *LLM in a flash*, `arXiv:2312.11514`, so sequential Flash/NVMe reads fetch matched `W_gate[r]` and `W_up[r]` blocks in a single contiguous burst).
-   - **OS Tier (Linux/macOS/Windows):** Direct read-only `mmap` + `madvise(MADV_SEQUENTIAL | MADV_WILLNEED)` — runs 671B DeepSeek-V3 MoE models out-of-core from NVMe with zero weight copies.
-   - **Bare-Metal MCU Tier:** `asmie_io_t` maps either direct XIP memory-mapped Flash (`const uint8_t *base`, zero RAM copy) or double-buffered DMA streaming from external SPI/QSPI Flash into a small 2–4 KB SRAM staging buffer.
+   - **OS Tier (Linux/macOS/Windows):** Direct read-only `mmap` + `madvise(MADV_SEQUENTIAL | MADV_WILLNEED)`: runs 671B DeepSeek-V3 MoE models out-of-core from NVMe with zero weight copies.
+   - **Bare-Metal MCU Tier:** `asmie_io_t` maps either direct XIP memory-mapped Flash (`const uint8_t *base`, zero RAM copy) or double-buffered DMA streaming from external SPI/QSPI Flash into a small 2-4 KB SRAM staging buffer.
 
 ---
 
@@ -404,8 +404,8 @@ Inspired by **MCUNet/TinyEngine** (`2007.10319`), **TensorFlow Lite Micro** (`20
 ASMIE integrates a **zero-extra-weight, zero-extra-KV** hybrid speculative decoder combining **Prompt-Lookup / REST N-gram Matching** (`2311.08252`), **LayerSkip / Draft & Verify Self-Speculation** (`2404.16710`, `2309.08168`), and **Leviathan Lossless Rejection Sampling** (`2211.17192`):
 
 1. **Draft Proposal Stage (Hierarchical, Zero Memory Overhead):**
-   - **Tier A — Suffix N-Gram Lookup (`O(1)` hash over rolling prompt + output history):** Matches the last $n \in \{4, 3, 2\}$ tokens against a tiny ring hash table of the current conversation/document. Whenever a match exists (code editing, RAG, summarization, structured JSON, repetition), proposes $\gamma \le 8$ continuation tokens in **< 1 microsecond** (0 FLOPs!).
-   - **Tier B — LayerSkip Early-Exit Self-Drafting (Fallback when no N-gram matches):** Runs only the first $E$ layers (e.g., $E = \lfloor L / 4 \rfloor$, skipping $75\%$ of weights) followed by the shared final RMSNorm + `lm_head` to draft $\gamma$ tokens, **writing their KV entries into layers $0 \dots E-1$ directly** (reused during verification!).
+   - **Tier A: Suffix N-Gram Lookup (`O(1)` hash over rolling prompt + output history):** Matches the last $n \in \{4, 3, 2\}$ tokens against a tiny ring hash table of the current conversation/document. Whenever a match exists (code editing, RAG, summarization, structured JSON, repetition), proposes $\gamma \le 8$ continuation tokens in **< 1 microsecond** (0 FLOPs!).
+   - **Tier B: LayerSkip Early-Exit Self-Drafting (Fallback when no N-gram matches):** Runs only the first $E$ layers (e.g., $E = \lfloor L / 4 \rfloor$, skipping $75\%$ of weights) followed by the shared final RMSNorm + `lm_head` to draft $\gamma$ tokens, **writing their KV entries into layers $0 \dots E-1$ directly** (reused during verification!).
 2. **Parallel Verification Stage (`gemm_tiled` / `Vec-LUT` Batched Pass):**
    - Evaluates the $\gamma$ draft tokens in a single batched forward pass (for LayerSkip, skipping layers $0 \dots E-1$ for already-computed draft prefixes and running only layers $E \dots L-1$!), producing exact target distributions $p_1, \dots, p_{\gamma+1}$.
 3. **Mathematically Lossless Acceptance Criterion (Leviathan et al., `2211.17192` Theorem 1):**
@@ -414,7 +414,7 @@ ASMIE integrates a **zero-extra-weight, zero-extra-KV** hybrid speculative decod
    - On the first rejection at index $k \le \gamma$, rollback KV cache logical position by $(\gamma - k + 1)$ slots (**O(1) pointer decrement**) and sample the corrected token from the exact residual distribution:
      $$x_k \sim \operatorname{norm}\!\left(\max\!\left(0,\; p_k(x) - q_k(x)\right)\right)$$
    - If all $\gamma$ tokens are accepted, sample the bonus $(\gamma+1)$-th token directly from $p_{\gamma+1}$.
-   - **Guarantee:** Every accepted output sequence is drawn from the **exact** target model probability distribution $p$, achieving **1.6×–3.0×** real-world speedup with **zero quality loss** and **zero extra model weights**.
+   - **Guarantee:** Every accepted output sequence is drawn from the **exact** target model probability distribution $p$, achieving **1.6×-3.0×** real-world speedup with **zero quality loss** and **zero extra model weights**.
 
 ---
 
@@ -434,13 +434,13 @@ All block layouts below are frozen for `include/asmie/asmie_types.h` (`@architec
 | `asmie_block_q6_k_t` | 256 | **210 B** | 2 B | 6.5625 | High-precision 6-bit K-quant (embeddings/`lm_head`); **bit-exact GGUF `Q6_K`** |
 | `asmie_block_tq1_58_t` | 128 | **34 B** | 2 B | 2.125 | **ASMIE Canonical Row-Major Ternary** (pair-ternary TL1 nibbles; `vec_dot` & MCU) |
 | `asmie_tile_tq1_58_t` | $16 \times 128$ | **544 B** | 32 B | 2.125 | **ASMIE 16-Row T-MAC Compute Tile** (`gemv_tq1_58_lut` & `.asmie` XIP storage) |
-| `asmie_lut_block_tq1_58_t` | 128 (act) | **1056 B** | 32 B | — | **ASMIE Online Activation LUT Block** (built by `lut_build_tq1_58`, 64×16B `int8`) |
+| `asmie_lut_block_tq1_58_t` | 128 (act) | **1056 B** | 32 B | N/A | **ASMIE Online Activation LUT Block** (built by `lut_build_tq1_58`, 64×16B `int8`) |
 | `asmie_block_tq1_0_t` | 256 | **54 B** | 2 B | 1.6875 | Ultra-dense base-3 ternary storage; **bit-exact GGUF `TQ1_0`** |
 | `asmie_block_tq2_0_t` | 256 | **66 B** | 2 B | 2.0625 | 2-bit ternary storage; **bit-exact GGUF `TQ2_0`** |
 
 ### 4.2 Exact C99 Byte-Level Struct Layouts & Dequantization Formulas
 
-#### (1) `Q8_0` — 34 Bytes (`QK8_0 = 32`)
+#### (1) `Q8_0`: 34 Bytes (`QK8_0 = 32`)
 ```c
 typedef struct {
     uint16_t d;       /* +0  (2B): FP16 scale = max(|x|) / 127.0f */
@@ -449,7 +449,7 @@ typedef struct {
 ```
 Dequantization: $x_i = \text{fp16}(d) \cdot \text{qs}[i]$ for $i \in [0, 31]$.
 
-#### (2) `Q8_K` — 292 Bytes (`QK_K = 256`)
+#### (2) `Q8_K`: 292 Bytes (`QK_K = 256`)
 ```c
 typedef struct {
     float   d;          /* +0   (4B): FP32 scale                      */
@@ -458,7 +458,7 @@ typedef struct {
 } asmie_block_q8_k_t;   /* _Static_assert(sizeof == 292)              */
 ```
 
-#### (3) `Q4_0` — 18 Bytes (`QK4_0 = 32`)
+#### (3) `Q4_0`: 18 Bytes (`QK4_0 = 32`)
 ```c
 typedef struct {
     uint16_t d;       /* +0  (2B): FP16 scale                                    */
@@ -468,7 +468,7 @@ typedef struct {
 Dequantization (split-half GGML layout):
 $$w_j = \text{fp16}(d)\cdot\left((\text{qs}[j] \mathbin{\&} \text{0x0F}) - 8\right), \qquad w_{j+16} = \text{fp16}(d)\cdot\left((\text{qs}[j] \gg 4) - 8\right), \qquad j \in [0, 15]$$
 
-#### (4) `Q4_1` — 20 Bytes (`QK4_1 = 32`)
+#### (4) `Q4_1`: 20 Bytes (`QK4_1 = 32`)
 ```c
 typedef struct {
     uint16_t d;       /* +0  (2B): FP16 scale                                    */
@@ -478,7 +478,7 @@ typedef struct {
 ```
 Dequantization: $w_j = \text{fp16}(d)\cdot(\text{qs}[j] \mathbin{\&} \text{0x0F}) + \text{fp16}(m)$, $w_{j+16} = \text{fp16}(d)\cdot(\text{qs}[j] \gg 4) + \text{fp16}(m)$.
 
-#### (5) `Q4_K` — 144 Bytes (`QK_K = 256`, 8 sub-blocks of 32)
+#### (5) `Q4_K`: 144 Bytes (`QK_K = 256`, 8 sub-blocks of 32)
 ```c
 typedef struct {
     uint16_t d;           /* +0  (2B): FP16 super-scale for scales             */
@@ -490,7 +490,7 @@ typedef struct {
 For chunk $c \in \{0, 1, 2, 3\}$ (`q = qs + 32*c`), unpack $(s_{2c}, m_{2c})$ and $(s_{2c+1}, m_{2c+1})$ via `get_scale_min_k4` (Section 3.1.5):
 $$w_{64c + j} = d \cdot s_{2c} \cdot (q[j] \mathbin{\&} \text{0x0F}) - d_{\min} \cdot m_{2c}, \qquad w_{64c + 32 + j} = d \cdot s_{2c+1} \cdot (q[j] \gg 4) - d_{\min} \cdot m_{2c+1}, \qquad j \in [0, 31]$$
 
-#### (6) `Q6_K` — 210 Bytes (`QK_K = 256`, 16 sub-blocks of 16)
+#### (6) `Q6_K`: 210 Bytes (`QK_K = 256`, 16 sub-blocks of 16)
 ```c
 typedef struct {
     uint8_t  ql[128];     /* +0   (128B): lower 4 bits of 256 weights */
@@ -501,7 +501,7 @@ typedef struct {
 ```
 Dequantization: Each 128-weight half ($n \in \{0, 128\}$) combines 4-bit `ql` nibbles with 2-bit `qh` slices into 6-bit unsigned $u \in [0, 63]$ and outputs $w = \text{fp16}(d) \cdot \text{scales}[sb] \cdot (u - 32)$.
 
-#### (7) `TQ1_58` Row-Major Block — 34 Bytes (`QK_TQ1_58 = 128`)
+#### (7) `TQ1_58` Row-Major Block: 34 Bytes (`QK_TQ1_58 = 128`)
 ```c
 typedef struct {
     uint16_t d;       /* +0  (2B):  FP16 block scale                                    */
@@ -510,7 +510,7 @@ typedef struct {
 ```
 Pair decode table `T_DEC[9] = {{-1,-1},{-1,0},{-1,1},{0,-1},{0,0},{0,1},{1,-1},{1,0},{1,1}}`. Byte `j` ($0 \le j < 32$): low nibble `qs[j] & 0x0F` encodes $(w_{2j}, w_{2j+1})$; high nibble `qs[j] >> 4` encodes $(w_{2j+64}, w_{2j+65})$.
 
-#### (8) `TQ1_58` 16-Row T-MAC Compute Tile — 544 Bytes (`BM = 16, BK = 128`)
+#### (8) `TQ1_58` 16-Row T-MAC Compute Tile: 544 Bytes (`BM = 16, BK = 128`)
 ```c
 typedef struct {
     uint16_t d[16];       /* +0   (32B):  FP16 scale for each of the 16 rows           */
@@ -521,7 +521,7 @@ Group $g \in [0, 15]$, row $r \in [0, 15]$:
 - `qs[g][r]` $= (\text{idx}_{r, 4g+2} \ll 4) \mid \text{idx}_{r, 4g}$
 - `qs[g][16 + r]` $= (\text{idx}_{r, 4g+3} \ll 4) \mid \text{idx}_{r, 4g+1}$
 
-#### (9) `TQ1_58` Online Activation LUT Block — 1056 Bytes (`BK = 128`)
+#### (9) `TQ1_58` Online Activation LUT Block: 1056 Bytes (`BK = 128`)
 ```c
 typedef struct {
     int8_t  lut[64][16];  /* +0    (1024B): 64 pair LUTs x 16B signed int8 (0..8 valid) */
@@ -596,7 +596,7 @@ out   = p * scale
 
 | Target ISA | Seed Instruction | Newton-Raphson Step $y_{n+1} = y_n \cdot (1.5 - 0.5 x y_n^2)$ | Verified Max Rel. Error |
 |---|---|---|---:|
-| **x86_64 SSE2/AVX2/AVX-512** | `vrsqrtps` / `vrsqrt14ps` (~12–14 bit) | **1 iteration** (`vfnmadd231ps` + `vmulps`) | $< 3.4 \times 10^{-8}$ (**< 1 ULP**) |
+| **x86_64 SSE2/AVX2/AVX-512** | `vrsqrtps` / `vrsqrt14ps` (~12-14 bit) | **1 iteration** (`vfnmadd231ps` + `vmulps`) | $< 3.4 \times 10^{-8}$ (**< 1 ULP**) |
 | **AArch64 NEON / SVE2** | `frsqrte` (~8 bit) | **2 iterations** using fused `frsqrts` | $< 1.2 \times 10^{-7}$ (**< 1 ULP**) |
 | **RISC-V RVV 1.0** | `vfrsqrt7.v` (7 bit) | **2 iterations** | $< 2.0 \times 10^{-7}$ (**< 2 ULP**) |
 | **Cortex-M / WASM / Portable** | Lomont magic `0x5F375A86 - (bits >> 1)` | **2 iterations** (default) / **3 iterations** (strict) | $4.63 \times 10^{-6}$ (2 NR) / **< 1 ULP** (3 NR) |

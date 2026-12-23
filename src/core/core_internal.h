@@ -356,4 +356,17 @@ int32_t asmie_sampler_draw_from_probs(asmie_sampler_state_t *st,
                                       const float *probs,
                                       uint32_t vocab_size);
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+/* Fast O(1)-amortized detokenization helper for grammar vocab scans (`tokenizer.c`) */
+int            asmie_tok_is_gpt2_encoded(const asmie_tokenizer_t *tok);
+asmie_status_t asmie_detokenize_with_hint(const asmie_tokenizer_t *tok,
+                                          int32_t token_id,
+                                          int is_gpt2_encoded,
+                                          char *out_buf, size_t out_cap,
+                                          size_t *out_len);
+
+/* Returns 1 if grammar reached a terminal complete state with no non-stop extensions */
+int            asmie_grammar_is_terminal(const asmie_grammar_t *g);
+#endif
+
 #endif /* ASMIE_CORE_INTERNAL_H */

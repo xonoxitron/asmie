@@ -537,6 +537,25 @@ asmie_status_t asmie_model_load_io(asmie_model_t *model_out,
     }
     return (fmt == ASMIE_FMT_AUTO) ? ASMIE_ERR_FORMAT : ASMIE_ERR_UNSUPPORTED;
 #else
+    if (local_opts.verify_sha256 != 0U) {
+        if (fmt_has_non_zero_sha256(local_opts.expected_sha256)) {
+            uint8_t actual_sha[32];
+            asmie_status_t hst = asmie_io_sha256(io, 0U, io->size, actual_sha);
+            if (hst != ASMIE_OK) {
+                return hst;
+            }
+            if (!asmie_ct_memeq(actual_sha, local_opts.expected_sha256, 32U)) {
+                return ASMIE_ERR_CORRUPT;
+            }
+            /* Pinned full-file SHA-256 verified; clear before delegating so we don't re-hash */
+            local_opts.verify_sha256 = 0U;
+            fmt_memset(local_opts.expected_sha256, 0U, 32U);
+        } else if (fmt != ASMIE_FMT_ASMIE) {
+            /* Embedded-only SHA-256 verification requested on a format without embedded digest */
+            return ASMIE_ERR_CORRUPT;
+        }
+    }
+
     switch (fmt) {
         case ASMIE_FMT_ASMIE:
             return asmie_load_native(model_out, io, &local_opts);

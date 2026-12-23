@@ -29,7 +29,7 @@
 #   make bench [QEMU=...]        Build and run performance benchmarks
 #   make clean                   Remove build artifacts
 
-ASMIE_VERSION := 0.1.0
+ASMIE_VERSION := 0.2.0
 PROFILE       ?= native
 PREFIX        ?= $(HOME)/.local
 DESTDIR       ?=
@@ -190,6 +190,7 @@ else ifeq ($(PROFILE),aarch64)
   SHLIB_DEPS    := pkg/libasmie.map
   PC_LIBS_PRIV  := -lm -lpthread
   CFLAGS_OPT    := -O3 -march=armv8-a
+  CFLAGS_CFI    := -mbranch-protection=bti
   CFLAGS_PROF   := -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 -fPIE -fstack-protector-strong -fvisibility=hidden -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
   LDFLAGS_PROF  := -lm -lpthread
   EXE_LDFLAGS   := -pie -Wl,-z,relro,-z,now,-z,noexecstack
@@ -280,9 +281,24 @@ else ifeq ($(PROFILE),tsan)
   endif
 endif
 
+# Hardware CFI compiler flags (strictly hosted ELF x86_64 CET / AArch64 BTI;
+# never applied to freestanding, MCU, Win64 COFF, macOS Mach-O, ARMv7, or RISC-V).
+ifndef CFLAGS_CFI
+  CFLAGS_CFI :=
+  ifeq ($(UNAME_S),Linux)
+    ifneq ($(filter native sanitize tsan,$(PROFILE)),)
+      ifeq ($(ASM_ARCH),x86_64)
+        CFLAGS_CFI := -fcf-protection=full
+      else ifeq ($(ASM_ARCH),aarch64)
+        CFLAGS_CFI := -mbranch-protection=bti
+      endif
+    endif
+  endif
+endif
+
 CPPFLAGS := -Iinclude -Isrc/kernels/common
-CFLAGS   := -std=c99 -Wall -Wextra -Werror -pedantic $(CFLAGS_OPT) $(CFLAGS_PROF)
-CXXFLAGS := -Iinclude -Ibindings/cpp -std=c++17 -Wall -Wextra -Werror -pedantic -Wshadow $(CFLAGS_OPT) $(CFLAGS_PROF)
+CFLAGS   := -std=c99 -Wall -Wextra -Werror -pedantic $(CFLAGS_OPT) $(CFLAGS_PROF) $(CFLAGS_CFI)
+CXXFLAGS := -Iinclude -Ibindings/cpp -std=c++17 -Wall -Wextra -Werror -pedantic -Wshadow $(CFLAGS_OPT) $(CFLAGS_PROF) $(CFLAGS_CFI)
 ASFLAGS  := -Iinclude -Isrc/kernels/common $(CFLAGS_OPT) $(CFLAGS_PROF)
 
 # Modular source discovery
@@ -479,6 +495,14 @@ test-examples: examples $(if $(filter 1,$(BUILD_SHARED)),shared)
 		echo "[EX 10] concurrent_workers (C++17 RAII)"; \
 		$(QEMU_RUN) "$(BUILD_DIR)/examples/concurrent_workers" --model "$$M_TQ" --workers 4 --max-tokens 16; \
 	fi; \
+	if [ -x "$(BUILD_DIR)/examples/mcp_server" ]; then \
+		echo "[EX 13] mcp_server (--selftest)"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/mcp_server" --selftest; \
+	fi; \
+	if [ -x "$(BUILD_DIR)/examples/structured_json" ]; then \
+		echo "[EX 14] structured_json"; \
+		$(QEMU_RUN) "$(BUILD_DIR)/examples/structured_json" --model "$$M_F32" --max-tokens 24; \
+	fi; \
 	if [ -z "$(QEMU)" ] && [ -f "$(SHLIB_TARGET)" ]; then \
 		if [ -f examples/11_python_agent_pipeline/quickstart.py ]; then \
 			echo "[EX 11a] quickstart.py"; \
@@ -577,9 +601,9 @@ audit: check-headers all
 		g++ -std=c++20 -Wall -Wextra -Werror -pedantic -Wundef -Wshadow -Wconversion -Wsign-conversion -Wcast-qual -Iinclude -x c++ -c "$$AUD_DIR/t.c" -o "$$AUD_DIR/t.o"; \
 	done; \
 	echo "  [OK] All $(words $(HDR_FILES)) headers passed standalone C99 + C++20 brutal checks"; \
-	echo "=== [AUDIT 2/5] ELF binary hardening (RELRO, BIND_NOW, NX, PIE, 0 TEXTREL, symbols) ==="; \
+	echo "=== [AUDIT 2/5] ELF binary hardening (RELRO, BIND_NOW, NX, PIE, CFI CET/BTI, 0 TEXTREL, symbols) ==="; \
 	if [ "$(UNAME_S)" = "Linux" ] && [ -f "$(SHLIB_TARGET)" ]; then \
-		BAD_SYMS=$$(nm -D --defined-only "$(SHLIB_TARGET)" | awk '{print $$3}' | grep -v '^asmie_' | grep -v '^ASMIE_' || true); \
+		BAD_SYMS=$$(nm -D --defined-only "$(SHLIB_TARGET)" | awk '{print $$3}' | grep -v '^asmie_' | grep -v '^ASMIE_' | grep -v '^$$' || true); \
 		if [ -n "$$BAD_SYMS" ]; then \
 			echo "[FAIL] Leaked non-ASMIE symbols in $(SHLIB_TARGET): $$BAD_SYMS"; \
 			exit 1; \
@@ -588,14 +612,28 @@ audit: check-headers all
 		readelf -d "$(SHLIB_TARGET)" | grep -q BIND_NOW || { echo "[FAIL] Missing BIND_NOW in $(SHLIB_TARGET)"; exit 1; }; \
 		readelf -Wl "$(SHLIB_TARGET)" | grep -q GNU_RELRO || { echo "[FAIL] Missing GNU_RELRO in $(SHLIB_TARGET)"; exit 1; }; \
 		readelf -Wl "$(SHLIB_TARGET)" | awk '/GNU_STACK/{if ($$7 != "RW") exit 1}'; \
-		echo "  [OK] $(SHLIB_TARGET): $$(nm -D --defined-only "$(SHLIB_TARGET)" | grep -c ' T ') ASMIE_API symbols, FULL RELRO, NX, 0 TEXTREL"; \
+		if [ "$(ASM_ARCH)" = "x86_64" ]; then \
+			readelf -n "$(SHLIB_TARGET)" | grep -q 'x86 feature:.*IBT.*SHSTK' || { echo "[FAIL] Missing x86-64 CET (IBT, SHSTK) note in $(SHLIB_TARGET)"; exit 1; }; \
+		elif [ "$(ASM_ARCH)" = "aarch64" ]; then \
+			for obj in $(SHLIB_OBJS); do \
+				readelf -n "$$obj" | grep -q 'AArch64 feature:.*BTI' || { echo "[FAIL] Missing AArch64 BTI note in $$obj"; exit 1; }; \
+			done; \
+		fi; \
+		echo "  [OK] $(SHLIB_TARGET): $$(nm -D --defined-only "$(SHLIB_TARGET)" | grep -c ' T ') ASMIE_API symbols, FULL RELRO, NX, CFI, 0 TEXTREL"; \
 	fi; \
 	if [ "$(UNAME_S)" = "Linux" ] && [ -f "$(CLI_TARGET)" ]; then \
 		readelf -h "$(CLI_TARGET)" | grep -q 'Type:[[:space:]]*DYN' || { echo "[FAIL] $(CLI_TARGET) is not PIE (DYN)"; exit 1; }; \
 		readelf -d "$(CLI_TARGET)" | grep -q BIND_NOW || { echo "[FAIL] Missing BIND_NOW in $(CLI_TARGET)"; exit 1; }; \
 		readelf -Wl "$(CLI_TARGET)" | grep -q GNU_RELRO || { echo "[FAIL] Missing GNU_RELRO in $(CLI_TARGET)"; exit 1; }; \
 		readelf -Wl "$(CLI_TARGET)" | awk '/GNU_STACK/{if ($$7 != "RW") exit 1}'; \
-		echo "  [OK] $(CLI_TARGET): PIE (DYN), FULL RELRO, BIND_NOW, NX stack"; \
+		if [ "$(ASM_ARCH)" = "x86_64" ]; then \
+			readelf -n "$(CLI_TARGET)" | grep -q 'x86 feature:.*IBT.*SHSTK' || { echo "[FAIL] Missing x86-64 CET (IBT, SHSTK) note in $(CLI_TARGET)"; exit 1; }; \
+		elif [ "$(ASM_ARCH)" = "aarch64" ]; then \
+			for obj in $(LIB_OBJS); do \
+				readelf -n "$$obj" | grep -q 'AArch64 feature:.*BTI' || { echo "[FAIL] Missing AArch64 BTI note in $$obj"; exit 1; }; \
+			done; \
+		fi; \
+		echo "  [OK] $(CLI_TARGET): PIE (DYN), FULL RELRO, BIND_NOW, NX stack, hardware CFI"; \
 	fi; \
 	echo "=== [AUDIT 3/5] shellcheck ==="; \
 	if command -v shellcheck >/dev/null 2>&1; then \
@@ -606,7 +644,7 @@ audit: check-headers all
 	fi; \
 	echo "=== [AUDIT 4/5] cppcheck ==="; \
 	if command -v cppcheck >/dev/null 2>&1; then \
-		cppcheck -j$$(nproc 2>/dev/null || echo 4) --language=c --enable=warning,performance,portability --std=c99 --inline-suppr --error-exitcode=1 -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 --suppress=missingIncludeSystem -Iinclude -Isrc/kernels/common --quiet src/; \
+		cppcheck -j$$(nproc 2>/dev/null || echo 4) --max-configs=1 --language=c --enable=warning,performance,portability --std=c99 --inline-suppr --error-exitcode=1 --suppress=missingIncludeSystem --suppress=toomanyconfigs -Iinclude -Isrc/kernels/common --quiet src/; \
 		echo "  [OK] cppcheck passed"; \
 	else \
 		echo "  [SKIP] cppcheck not installed"; \

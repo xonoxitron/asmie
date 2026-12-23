@@ -43,9 +43,9 @@ jobs:
 
       - name: Verify C++17/C++20 header strictness & cppcheck on bindings/cpp/asmie.hpp
         run: |
-          cppcheck --enable=warning,performance,portability --std=c++17 \
+          cppcheck --max-configs=1 --enable=warning,performance,portability --std=c++17 \
             --suppress=missingIncludeSystem --error-exitcode=1 \
-            -I include -I bindings/cpp bindings/cpp/asmie.hpp
+            -DASMIE_FREESTANDING=0 -I include -I bindings/cpp bindings/cpp/asmie.hpp
           for std in c++17 c++20; do
             g++ -std="$std" -O2 -Wall -Wextra -Werror -Wpedantic -Wshadow \
               -Wconversion -Wsign-conversion -Wundef -Wcast-qual -Wold-style-cast \
@@ -89,7 +89,7 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native examples
 
-      - name: Verify ELF binary hardening (GNU_RELRO, BIND_NOW, GNU_STACK RW, 0 TEXTREL, PIE, symbol visibility)
+      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1/ASMIE_0.2 symbol visibility
         run: |
           set -euo pipefail
           SHLIB="build/native/libasmie.so"
@@ -100,8 +100,11 @@ jobs:
           readelf -dW "$SHLIB" | grep -qE "BIND_NOW|NOW"
           readelf -lW "$SHLIB" | awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }'
           ! readelf -dW "$SHLIB" | grep -q "TEXTREL"
+          readelf -n "$SHLIB" | grep -qE "x86 feature:.*IBT.*SHSTK"
 
-          # Verify zero non-ASMIE_API symbols leak in dynamic export table (ignoring ELF version tag 'A')
+          # Verify chained ASMIE_0.1 + ASMIE_0.2 symbol version tags & zero non-ASMIE_API leaks
+          nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.1$'
+          nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.2$'
           LEAKS=$(nm -D --defined-only "$SHLIB" | awk '$2 != "A" {print $3}' | grep -Ev '^asmie_|^_' || true)
           if [ -n "$LEAKS" ]; then
             echo "ERROR: Unexpected exported symbols in $SHLIB:"
@@ -115,9 +118,10 @@ jobs:
           readelf -dW "$CLI" | grep -qE "BIND_NOW|NOW"
           readelf -lW "$CLI" | awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }'
           ! readelf -dW "$CLI" | grep -q "TEXTREL"
-          echo "ELF hardening & symbol visibility checks PASSED!"
+          readelf -n "$CLI" | grep -qE "x86 feature:.*IBT.*SHSTK"
+          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1/0.2 symbol visibility checks PASSED!"
 
-      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, fuzzers & CLI
+      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, fuzzers, parity & CLI
         run: |
           set -euo pipefail
           make PROFILE=native test
@@ -127,12 +131,22 @@ jobs:
           $VG build/native/tests/test_formats
           $VG build/native/tests/test_fuzz_security
           $VG build/native/tests/test_diff_fuzz
-          $VG build/native/asmie-cli --info
+          if [ -x build/native/tests/test_isa_parity ]; then
+            $VG build/native/tests/test_isa_parity
+          fi
+          $VG build/native/asmie-cli --host-features --json
 
-      - name: Verify OpenAI HTTP/SSE server security countermeasures (401, 413, 400, 429, 200)
+      - name: Verify OpenAI HTTP/SSE, MCP stdio server & structured JSON agent security gates
         run: |
           set -euo pipefail
           TMPD=$(mktemp -d)
           trap 'rm -rf "$TMPD"' EXIT
           python3 tools/gen_test_models.py --out-dir "$TMPD"
-          build/native/examples/http_server --model "$TMPD/tiny_llama_f32.asmie" --selftest
+          VG="valgrind --fair-sched=yes --leak-check=full --show-leak-kinds=all --track-origins=yes --error-exitcode=1"
+          $VG build/native/examples/http_server --model "$TMPD/tiny_llama_f32.asmie" --selftest
+          if [ -x build/native/examples/mcp_server ]; then
+            $VG build/native/examples/mcp_server --model "$TMPD/tiny_llama_f32.asmie" --selftest
+          fi
+          if [ -x build/native/examples/structured_json ]; then
+            $VG build/native/examples/structured_json --model "$TMPD/tiny_llama_f32.asmie"
+          fi

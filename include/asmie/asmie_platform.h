@@ -20,9 +20,9 @@
  * ============================================================================ */
 
 #define ASMIE_VERSION_MAJOR 0
-#define ASMIE_VERSION_MINOR 1
+#define ASMIE_VERSION_MINOR 2
 #define ASMIE_VERSION_PATCH 0
-#define ASMIE_VERSION_STRING "0.1.0"
+#define ASMIE_VERSION_STRING "0.2.0"
 
 #ifdef __cplusplus
 #  define ASMIE_EXTERN_C_BEGIN extern "C" {
@@ -394,6 +394,16 @@ typedef enum asmie_status_e {
 
 ASMIE_API const char *asmie_status_str(asmie_status_t status);
 
+/*
+ * Fail-closed ISA validation against host CPU capabilities:
+ *   - `requested_isa == 0` or `ASMIE_ISA_PORTABLE`: always returns ASMIE_OK.
+ *   - Any subset of `asmie_cpu_detect_isa()`: returns ASMIE_OK (safe downgrade).
+ *   - Any requested feature absent on the host: stores the missing bitmask into
+ *     `*missing_out` (if non-NULL) and returns ASMIE_ERR_UNSUPPORTED.
+ */
+ASMIE_API asmie_status_t asmie_cpu_check_isa(uint64_t requested_isa,
+                                             uint64_t *missing_out);
+
 /* ============================================================================
  * 8. Zero-Dependency IO / Mmap / Flash-XIP Streaming Interface
  * ============================================================================ */
@@ -515,6 +525,64 @@ ASMIE_API uint64_t asmie_time_ns(void);
 
 /* Architecture cycle counter (rdtsc / cntvct_el0 / DWT->CYCCNT / rdcycle). */
 ASMIE_API uint64_t asmie_cycle_count(void);
+
+/* ============================================================================
+ * 11. Cryptographic Digests, Secret Zeroization & Opt-In OS Sandboxing
+ * ============================================================================ */
+
+/*
+ * Compiler-barrier-protected memory zeroization. Guaranteed not to be elided
+ * by dead-store elimination when scrubbing sensitive prompts, KV caches, or keys.
+ */
+ASMIE_API void asmie_secure_zero(void *ptr, size_t n);
+
+/* Constant-time byte comparison for cryptographic digests and MACs. */
+ASMIE_API bool asmie_ct_memeq(const void *a, const void *b, size_t n);
+
+/* Zero-dependency freestanding SHA-256 & HMAC-SHA256 (FIPS 180-4 / RFC 2104). */
+ASMIE_API void           asmie_sha256(const void *data, size_t len,
+                                      uint8_t out_digest[32]);
+ASMIE_API void           asmie_hmac_sha256(const void *key, size_t key_len,
+                                           const void *data, size_t data_len,
+                                           uint8_t out_mac[32]);
+ASMIE_API asmie_status_t asmie_io_sha256(const asmie_io_t *io,
+                                         uint64_t offset, uint64_t len,
+                                         uint8_t out_digest[32]);
+ASMIE_API void           asmie_sha256_hex(const uint8_t digest[32],
+                                          char out_hex[65]);
+
+/* Opt-in OS process sandbox configuration flags */
+#define ASMIE_SANDBOX_ALLOW_STDOUT     (UINT32_C(1) << 0) /* Permit stdout/stderr writes */
+#define ASMIE_SANDBOX_ALLOW_NET_CLIENT (UINT32_C(1) << 1) /* Permit outbound network sockets */
+#define ASMIE_SANDBOX_ALLOW_NET_SERVER (UINT32_C(1) << 2) /* Permit accept/recv/send on bound sockets */
+#define ASMIE_SANDBOX_ALLOW_FS_READ    (UINT32_C(1) << 3) /* Permit read-only access under readonly_path */
+#define ASMIE_SANDBOX_STRICT           (UINT32_C(1) << 4) /* Fail if kernel lacks seccomp/Landlock */
+
+/* Active sandbox enforcement layers bitmask (asmie_sandbox_status_t.active_layers) */
+#define ASMIE_SANDBOX_LAYER_NO_NEW_PRIVS (UINT32_C(1) << 0)
+#define ASMIE_SANDBOX_LAYER_RLIMIT       (UINT32_C(1) << 1)
+#define ASMIE_SANDBOX_LAYER_SECCOMP      (UINT32_C(1) << 2)
+#define ASMIE_SANDBOX_LAYER_LANDLOCK     (UINT32_C(1) << 3)
+
+typedef struct asmie_sandbox_cfg_s {
+    uint32_t    flags;           /* Bitmask of ASMIE_SANDBOX_ALLOW_* / STRICT */
+    uint32_t    rlimit_cpu_secs; /* Optional CPU time cap in seconds (0 = unlimited) */
+    uint64_t    rlimit_as_bytes; /* Optional virtual address space cap (0 = unlimited) */
+    const char *readonly_path;   /* Optional read-only root path for Landlock (or NULL) */
+} asmie_sandbox_cfg_t;
+
+typedef struct asmie_sandbox_status_s {
+    uint32_t active_layers; /* Bitmask of ASMIE_SANDBOX_LAYER_* active */
+    uint32_t reserved;
+} asmie_sandbox_status_t;
+
+/*
+ * Apply irreversible OS process confinement (Linux: PR_SET_NO_NEW_PRIVS +
+ * RLIMIT_* + seccomp-bpf syscall allowlist + Landlock read-only FS).
+ * Returns ASMIE_ERR_UNSUPPORTED on non-Linux or freestanding/MCU targets.
+ */
+ASMIE_API asmie_status_t asmie_sandbox_lock(const asmie_sandbox_cfg_t *cfg,
+                                            asmie_sandbox_status_t *status_out);
 
 ASMIE_EXTERN_C_END
 

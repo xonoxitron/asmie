@@ -1,4 +1,4 @@
-# ASMIE — Universal Cross-Platform ISA & Assembly Microkernel Specification
+# ASMIE: Universal Cross-Platform ISA & Assembly Microkernel Specification
 
 > **Document Owner**: Principal ISA & Assembly Microkernel Designer (`isa-designer`)
 > **Companion Artifacts**:
@@ -30,8 +30,8 @@ Every platform selects the highest supported microkernel tier via `asmie_kernels
 | **x86_64** | 1 | `AVX-512F + BW + VL + VNNI (+FP16)` | 512-bit (`zmm0..31`) | `vfmadd231ps`, `vpdpbusd`, `vpshufb zmm` | Xeon / EPYC / Zen4+ |
 | **x86_64** | 2 | `AVX2 + FMA + F16C` *(Host Native)* | 256-bit (`ymm0..15`) | `vfmadd231ps`, `vpmaddubsw`, `vpshufb`, `vcvtph2ps` | Desktop / Laptop / Cloud |
 | **x86_64** | 3 | `SSE2 (+SSSE3)` *(Baseline)* | 128-bit (`xmm0..15`) | `mulps`, `addps`, `pmaddubsw`, `pshufb` | Any x86_64 since 2003 |
-| **AArch64** | 1 | `SVE2` | VLA 128–2048b (`z0..31`) | `fmla z`, `sdot z`, `tbl z` | Neoverse V2 / Graviton4 / ARMv9 |
-| **AArch64** | 2 | `NEON + DotProd + I8MM + FP16` | 128-bit (`v0..31`) | `smmla`, `sdot`, `fmla v.8h`, `tbl` | Apple M2–M4 / Graviton3 / Cortex-X2+ |
+| **AArch64** | 1 | `SVE2` | VLA 128-2048b (`z0..31`) | `fmla z`, `sdot z`, `tbl z` | Neoverse V2 / Graviton4 / ARMv9 |
+| **AArch64** | 2 | `NEON + DotProd + I8MM + FP16` | 128-bit (`v0..31`) | `smmla`, `sdot`, `fmla v.8h`, `tbl` | Apple M2-M4 / Graviton3 / Cortex-X2+ |
 | **AArch64** | 3 | `NEON + DotProd + FP16` | 128-bit (`v0..31`) | `sdot`, `fmla`, `tbl`, `saddw`/`saddw2` | Apple M1 / Graviton2 / Pi 5 / Phones |
 | **AArch64** | 4 | `NEON` *(ARMv8.0 Baseline)* | 128-bit (`v0..31`) | `fmla v.4s`, `smull`/`smlal2`, `tbl` | Pi 3/4 / Any 64-bit ARM |
 | **ARM MCU** | 1 | `ARMv8.1-M MVE (Helium)` | 128-bit (`q0..7`) | `vmladava.s8`, `vfma.f32`, `dls`/`le`, `vpt` | Cortex-M55 / M85 AI MCUs |
@@ -56,11 +56,11 @@ Every platform selects the highest supported microkernel tier via `asmie_kernels
 
 | ABI / Platform | Int/Ptr Args (1..6) | Float Arg 5 (`eps`) | Callee-Saved GPRs | Callee-Saved SIMD/FP | Stack Align | Obj Format / Symbol / Stack Note |
 | :--- | :--- | :--- | :--- | :--- | :---: | :--- |
-| **x86_64 SysV** (Linux/BSD/macOS) | `rdi, rsi, rdx, rcx, r8, r9` | `xmm0` | `rbx, rbp, r12–r15` | *None* | 16B (call: 8 mod 16) | ELF: `sym`, `%function`, `.note.GNU-stack,"",%progbits`<br>Mach-O: `_sym`, `.private_extern`, `L_` local labels |
-| **x86_64 Win64** (Windows PE-COFF) | `rcx, rdx, r8, r9`, `[rsp+40]`, `[rsp+48]` | `dword [rsp+40]` | `rbx, rbp, rdi, rsi, r12–r15` | **`xmm6–xmm15`** (160B, low 128b) | 16B (+32B shadow) | PE-COFF: `sym`, `.def/.endef`, `.section .rdata,"dr"` |
-| **AArch64 AAPCS64** (Linux & Apple Silicon) | `x0–x5` | `s0` | `x19–x28, x29(fp), x30(lr)` *(**`x18` FORBIDDEN!**)* | `d8–d15` (low 64b of `v8–v15`) | 16B (hardware enforced) | ELF: `adrp`+`:lo12:`, `.p2align 6`, optional `bti c`<br>Mach-O: `_sym`, `adrp`+`@PAGE`/`@PAGEOFF`, `.p2align 6` |
-| **ARM32 AAPCS32** (Cortex-M0+/M4/M7/M55) | `r0–r3`, `[sp+0]`, `[sp+4]` | HardFP: `s0`<br>SoftFP/M0+: `[sp+0]` | `r4–r11, lr` *(M0+ `push` low regs `r4–r7` only!)* | `s16–s31` / `d8–d15` (`q4–q7` MVE) | 8B (public boundary) | ELF: `.syntax unified`, `.thumb`, `.thumb_func` BEFORE label, `%function`, `%progbits` (NEVER `@` — comment char!) |
-| **RISC-V psABI** (RV64GC / RV32IM + RVV) | `a0–a5` | HardFP: `fa0`<br>SoftFP: `a4` | `s0–s11, ra` | `fs0–fs11` *(ALL RVV `v0–v31` volatile!)* | 16B | ELF: `ld`/`sd` (RV64) vs `lw`/`sw` (RV32), `%function` |
+| **x86_64 SysV** (Linux/BSD/macOS) | `rdi, rsi, rdx, rcx, r8, r9` | `xmm0` | `rbx, rbp, r12-r15` | *None* | 16B (call: 8 mod 16) | ELF: `sym`, `%function`, `.note.GNU-stack,"",%progbits`<br>Mach-O: `_sym`, `.private_extern`, `L_` local labels |
+| **x86_64 Win64** (Windows PE-COFF) | `rcx, rdx, r8, r9`, `[rsp+40]`, `[rsp+48]` | `dword [rsp+40]` | `rbx, rbp, rdi, rsi, r12-r15` | **`xmm6-xmm15`** (160B, low 128b) | 16B (+32B shadow) | PE-COFF: `sym`, `.def/.endef`, `.section .rdata,"dr"` |
+| **AArch64 AAPCS64** (Linux & Apple Silicon) | `x0-x5` | `s0` | `x19-x28, x29(fp), x30(lr)` *(**`x18` FORBIDDEN!**)* | `d8-d15` (low 64b of `v8-v15`) | 16B (hardware enforced) | ELF: `adrp`+`:lo12:`, `.p2align 6`, optional `bti c`<br>Mach-O: `_sym`, `adrp`+`@PAGE`/`@PAGEOFF`, `.p2align 6` |
+| **ARM32 AAPCS32** (Cortex-M0+/M4/M7/M55) | `r0-r3`, `[sp+0]`, `[sp+4]` | HardFP: `s0`<br>SoftFP/M0+: `[sp+0]` | `r4-r11, lr` *(M0+ `push` low regs `r4-r7` only!)* | `s16-s31` / `d8-d15` (`q4-q7` MVE) | 8B (public boundary) | ELF: `.syntax unified`, `.thumb`, `.thumb_func` BEFORE label, `%function`, `%progbits` (NEVER `@`: comment char!) |
+| **RISC-V psABI** (RV64GC / RV32IM + RVV) | `a0-a5` | HardFP: `fa0`<br>SoftFP: `a4` | `s0-s11, ra` | `fs0-fs11` *(ALL RVV `v0-v31` volatile!)* | 16B | ELF: `ld`/`sd` (RV64) vs `lw`/`sw` (RV32), `%function` |
 | **WASM SIMD128** (`.wat`) | `i32`/`i64` params (`local.get 0..5`) | `f32` param | N/A (virtual locals) | N/A (virtual `v128` locals) | Linear memory | `(import "env" "memory" (memory 1))` |
 
 ### 2.2 Strict <=6-Argument & Zero-Float-Return ABI Contract
@@ -69,7 +69,7 @@ To guarantee zero-overhead assembly wrappers across SysV, Win64, AAPCS64, AAPCS3
 
 1. **Hard Ceiling of 6 Arguments**: Every function pointer in `asmie_kops_t` takes **at most 6 scalar/pointer parameters**. Any kernel needing >6 parameters (`gemm_tiled_*`, `rope_f32`, `flash_attn_head_f32`) packs extra dimensions/strides into a compact, fixed-layout `const asmie_*_params_t *p` struct passed in a single pointer register.
 2. **Zero `float` Return Values**: Functions such as `vec_dot_*` write their scalar result through `float *out` (`ARG1`) and return `void`. This eliminates the ARM32 soft-float (`r0`) vs hard-float (`s0`) and RV32I vs RV64F return-register split completely.
-3. **Single Float-By-Value Trailing Arguments**: Only `vec_fma_scale_f32` (3 ptr/int + arg 4 `float scale`), `rmsnorm_f32` / `rmsnorm_quant_q8_0` (4 ptr/int + arg 5 `float eps`), and `layernorm_f32` (5 ptr/int + arg 6 `float eps`) accept a trailing scalar `float`. Every architecture has dedicated macros (`ASMIE_X64_PROLOGUE_{3P_1F,4P_1F,5P_1F}` — handling Win64 `xmm3` for slot 4 and `[rsp+40]`/`[rsp+48]` for slots 5–6! — `ASMIE_ARM32_LOAD_F32_ARG{4,5,6}`, and `ASMIE_RV_LOAD_F32_ARG{4,5,6}`; on AArch64 it always arrives in `s0`).
+3. **Single Float-By-Value Trailing Arguments**: Only `vec_fma_scale_f32` (3 ptr/int + arg 4 `float scale`), `rmsnorm_f32` / `rmsnorm_quant_q8_0` (4 ptr/int + arg 5 `float eps`), and `layernorm_f32` (5 ptr/int + arg 6 `float eps`) accept a trailing scalar `float`. Every architecture has dedicated macros (`ASMIE_X64_PROLOGUE_{3P_1F,4P_1F,5P_1F}`, handling Win64 `xmm3` for slot 4 and `[rsp+40]`/`[rsp+48]` for slots 5-6, plus `ASMIE_ARM32_LOAD_F32_ARG{4,5,6}`, and `ASMIE_RV_LOAD_F32_ARG{4,5,6}`; on AArch64 it always arrives in `s0`).
 4. **Canonical x86_64 Internal Register Model**: All x86_64 `.S` files use `.intel_syntax noprefix` and write kernel bodies once against canonical SysV registers (`ARG1=rdi .. ARG6=r9`). On Linux/macOS, `ASMIE_X64_PROLOGUE` emits **zero** register moves and **zero** XMM spills; on Windows (`ASMIE_ABI_WIN64`), it automatically preserves `rdi`, `rsi`, requested GPRs, and `xmm6..xmm(5+n_xmm)` using 16B-aligned `vmovaps` (restored *before* `vzeroupper` to avoid AVX-SSE stalls!), shuffles `rcx,rdx,r8,r9 -> rdi,rsi,rdx,rcx`, and loads stack arguments 5 & 6 from `[rsp_entry + 40]` and `[rsp_entry + 48]`.
 
 ### 2.3 Complete `asmie_kops_t` Assembly Kernel Signature Table
@@ -128,12 +128,12 @@ All constants are defined in [`src/kernels/common/asm_macros.inc`](../src/kernel
 
 ## 3. GEMV Microkernel Blueprints (Memory-Bandwidth-Bound Decode Path)
 
-Autoregressive token decode (`batch = 1`) is strictly memory-bandwidth bound (arithmetic intensity $\le 2\text{ FLOP/B}$ for F32, $\approx 3.5\text{–}7.5\text{ ops/B}$ for Q4/TQ1_58). Every GEMV kernel enforces three invariants:
+Autoregressive token decode (`batch = 1`) is strictly memory-bandwidth bound (arithmetic intensity $\le 2\text{ FLOP/B}$ for F32, $\approx 3.5\text{-}7.5\text{ ops/B}$ for Q4/TQ1_58). Every GEMV kernel enforces three invariants:
 1. **Multi-Row Unrolling ($M_r = 4$ or $16$)**: Load activation vector $x$ (or LUT) **once** from L1d and reuse it across $M_r$ weight rows simultaneously, amortizing activation loads by $M_r\times$ and hiding FMA / `vpmaddubsw` / `sdot` latency across independent accumulator chains.
-2. **Thread-Slice Independence**: Multithreading partitions `m` into contiguous row ranges `[r0, r1)` and passes `(y + r0, w + r0 * row_bytes, x, r1 - r0, k)` — zero locks, zero false sharing when `r0` is a multiple of 16 floats (64B cacheline).
-3. **Software Prefetching**: Issue `prefetcht0` / `prfm pldl1keep` 256–512 bytes ahead on weight streams (`w0..w3`) to keep L1d/L2 fill buffers saturated without polluting L1 with far-future rows.
+2. **Thread-Slice Independence**: Multithreading partitions `m` into contiguous row ranges `[r0, r1)` and passes `(y + r0, w + r0 * row_bytes, x, r1 - r0, k)`, with zero locks and zero false sharing when `r0` is a multiple of 16 floats (64B cacheline).
+3. **Software Prefetching**: Issue `prefetcht0` / `prfm pldl1keep` 256-512 bytes ahead on weight streams (`w0..w3`) to keep L1d/L2 fill buffers saturated without polluting L1 with far-future rows.
 
-### 3.1 `gemv_f32` — 4-Row Unrolled Vectorized GEMV
+### 3.1 `gemv_f32`: 4-Row Unrolled Vectorized GEMV
 
 **Signature**: `void gemv_f32(float *y, const void *w, const void *x, size_t m, size_t k)`
 
@@ -146,7 +146,7 @@ Autoregressive token decode (`batch = 1`) is strictly memory-bandwidth bound (ar
 | `r9` = `k * 4` (row stride bytes) | `r10 = w_row0 + r9`, `r11 = w_row0 + 2*r9`, `rbx = w_row0 + 3*r9` |
 | `rax` = inner byte offset `j` (`0, 64, 128, ...`), `r12` = `k_vec_bytes = (k & ~15) * 4` | Loop counter & bound (`ASMIE_X64_PROLOGUE 5, 3, 10, 1, 0`) |
 | `ymm0..ymm3` | Accumulators `acc0_a..acc3_a` (even 8 floats of rows 0..3) |
-| `ymm4..ymm7` | Accumulators `acc0_b..acc3_b` (odd 8 floats of rows 0..3 — 2 independent FMA chains/row!) |
+| `ymm4..ymm7` | Accumulators `acc0_b..acc3_b` (odd 8 floats of rows 0..3; 2 independent FMA chains/row!) |
 | `ymm8`, `ymm9` | `x[j..j+7]`, `x[j+8..j+15]` (loaded ONCE, reused 4×!) |
 | `ymm10..ymm13` | Scratch loads for `w` rows (or direct memory operand `vfmadd231ps ymm, ymm8, [row + rax]`) |
 
@@ -181,7 +181,7 @@ ASMIE_ALIGN_LOOP
 
 ---
 
-### 3.2 `gemv_f16` — Fused F16→F32 Dequantization + FMA GEMV
+### 3.2 `gemv_f16`: Fused F16→F32 Dequantization + FMA GEMV
 
 **Signature**: `void gemv_f16(float *y, const void *w_f16, const void *x_f32, size_t m, size_t k)`
 
@@ -201,7 +201,7 @@ ASMIE_ALIGN_LOOP
 
 ---
 
-### 3.3 `gemv_q8_0_q8_0` — Integer Dot-Product GEMV (`QK = 32`, 34B/block)
+### 3.3 `gemv_q8_0_q8_0`: Integer Dot-Product GEMV (`QK = 32`, 34B/block)
 
 **Signature**: `void gemv_q8_0_q8_0(float *y, const void *w_q8, const void *x_q8, size_t m, size_t k)` (`k % 32 == 0`, `nb = k >> 5`, `row_bytes = nb * 34`).
 
@@ -290,7 +290,7 @@ Advance `r_x += 34`, `r_w0..3 += 34` (`ASMIE_SIZEOF_BLOCK_Q8_0`).
 
 ---
 
-### 3.4 `gemv_q4_0_q8_0` — Zero-`vpsignb` Affine-Identity 4-Bit GEMV (`QK = 32`, 18B/block)
+### 3.4 `gemv_q4_0_q8_0`: Zero-`vpsignb` Affine-Identity 4-Bit GEMV (`QK = 32`, 18B/block)
 
 **Signature**: `void gemv_q4_0_q8_0(float *y, const void *w_q4, const void *x_q8, size_t m, size_t k)` (`row_bytes = (k >> 5) * 18`).
 
@@ -345,7 +345,7 @@ $$\sum_{i=0}^{31} (q_i - 8)\,x_i = \underbrace{\sum_{i=0}^{31} q_i\,x_i}_{\text{
 
 ---
 
-### 3.5 `gemv_q4_k_q8_0` — Super-Block 256-Element K-Quant GEMV (144B/block)
+### 3.5 `gemv_q4_k_q8_0`: Super-Block 256-Element K-Quant GEMV (144B/block)
 
 **Signature**: `void gemv_q4_k_q8_0(float *y, const void *w_q4k, const void *x_q8, size_t m, size_t k)` (`k % 256 == 0`; 1 `Q4_K` super-block pairs with 8 consecutive `Q8_0` blocks).
 
@@ -376,7 +376,7 @@ Each 144B `Q4_K` block contains 8 sub-blocks $j \in \{0..7\}$ of 32 elements:
 
 ---
 
-### 3.6 `lut_build_tq1_58` & `gemv_tq1_58_lut` — T-MAC / BitNet 1.58-Bit Dual-Path Microkernel
+### 3.6 `lut_build_tq1_58` & `gemv_tq1_58_lut`: T-MAC / BitNet 1.58-Bit Dual-Path Microkernel
 
 This is ASMIE's flagship sub-4-bit breakthrough (see `docs/RESEARCH.md` for full derivation):
 - Ternary weights $w \in \{-1, 0, +1\} \mapsto t = w + 1 \in \{0, 1, 2\}$.
@@ -391,13 +391,13 @@ For each 128-element block ($k / 128$ blocks, each producing one 1056B `asmie_lu
 1. Compute `absmax` over 128 floats (16 AVX2 `vmaxps` ops), `d = absmax / 63.0f`, `inv_d = (absmax > 0) ? (63.0f / absmax) : 0.0f`. Store `d` at `+1024`.
 2. Quantize pairs $(a, b) = (q_{2p}, q_{2p+1}) \in [-63, +63]^2$ and build the 16-byte table for pair $p \in [0..63]$:
    $$\text{lut}[p][0..15] = \big[-a-b,\; -a,\; -a+b,\; -b,\; 0,\; +b,\; +a-b,\; +a,\; +a+b,\; 0,0,0,0,0,0,0\big]$$
-   Vectorized construction in AVX2: compute `a_vec`, `b_vec` (8 pairs at a time), broadcast `(a, b)` into 16B `xmm` using two constant `vpshufb` templates (`c_a = [-1,-1,-1,0,0,0,+1,+1,+1,0..]` and `c_b = [-1,0,+1,-1,0,+1,-1,0,+1,0..]`) + `vpaddb` — **4 instructions per pair** (~16 ns per 128 activations, amortized over all $M \ge 2048$ rows of a weight matrix!).
+   Vectorized construction in AVX2: compute `a_vec`, `b_vec` (8 pairs at a time), broadcast `(a, b)` into 16B `xmm` using two constant `vpshufb` templates (`c_a = [-1,-1,-1,0,0,0,+1,+1,+1,0..]` and `c_b = [-1,0,+1,-1,0,+1,-1,0,+1,0..]`) + `vpaddb`: **4 instructions per pair** (~16 ns per 128 activations, amortized over all $M \ge 2048$ rows of a weight matrix!).
 
-#### 3.6.2 Path A — SIMD Register-LUT Microkernel (`asmie_tile_tq1_58_t`, 16×128 Tile = 544B)
+#### 3.6.2 Path A: SIMD Register-LUT Microkernel (`asmie_tile_tq1_58_t`, 16×128 Tile = 544B)
 
 **Tile Memory Layout (`asmie_tile_tq1_58_t`)**:
 - `+0..+31`: `uint16_t d[16]` (FP16 scales for rows `0..15`).
-- `+32..+543`: `uint8_t qs[16][32]` — for group `g = 0..15` (covering 4 pairs = 8 columns `8g..8g+7`):
+- `+32..+543`: `uint8_t qs[16][32]`: for group `g = 0..15` (covering 4 pairs = 8 columns `8g..8g+7`):
   - Bytes `0..15` (low 128b lane): row `r = 0..15`, `lo-nib = pair 4g`, `hi-nib = pair 4g+2`.
   - Bytes `16..31` (high 128b lane): row `r = 0..15`, `lo-nib = pair 4g+1`, `hi-nib = pair 4g+3`.
 
@@ -407,7 +407,7 @@ For each 128-element block ($k / 128$ blocks, each producing one 1056B `asmie_lu
 | `ymm0`, `ymm1` | FP32 output accumulators for rows `0..7` and rows `8..15` |
 | `ymm2`, `ymm3` | `int16` tile accumulators `acc07` (rows `0..7`, lo=even/hi=odd) and `acc815` (rows `8..15`) |
 | `ymm4` | `mask_0f` (`0x0F` × 32) |
-| `ymm5` | **`ones_u8` (`0x01` × 32)** — **MUST be `src1` (unsigned!) in `vpmaddubsw`!** |
+| `ymm5` | **`ones_u8` (`0x01` × 32)** (**MUST be `src1` (unsigned!) in `vpmaddubsw`!**) |
 | `ymm6..ymm13` | `w`, `lo`, `hi`, `lut01`, `lut23`, `v01`, `v23`, `p0`, `p1` |
 
 **AVX2 Inner Loop (`g = 0..15`: 14 instructions = 128 ternary MACs, ZERO `vextracti128` in loop!)**:
@@ -459,7 +459,7 @@ ASMIE_ALIGN_LOOP
 *Note on operand safety*: Notice `vpmaddubsw ymm11, ymm5, ymm11` places `ymm5` (`0x01` unsigned) in `src1` and signed LUT bytes in `src2`. Reversing operand order would corrupt negative LUT entries!
 
 - **x86_64 AVX-512BW**: Processes **2 tiles (32 rows × 128 cols)** per `zmm` register pair via `vpshufb zmm` + `vpmaddubsw zmm`!
-- **AArch64 NEON (`tbl` + `saddw`/`saddw2` — Zero Unpacks!)**:
+- **AArch64 NEON (`tbl` + `saddw`/`saddw2`, Zero Unpacks!)**:
   ```asm
   ldp     q6, q7,   [x_tile], #32                      // q6: rows 0..15 (4g,4g+2); q7: (4g+1,4g+3)
   ldp     q8, q9,   [x_lut],  #32                      // q8=lut[4g], q9=lut[4g+1]
@@ -483,10 +483,10 @@ ASMIE_ALIGN_LOOP
   ```
 - **RISC-V RVV 1.0**: `vrgather.vv` on `LMUL=1` (16-byte LUT when `VLEN=128`) + `vwadd.wv` widening accumulate!
 
-#### 3.6.3 Path B — Cortex-M0+ / M4 MCU Zero-Multiply LUT & Zero-LUT SWAR Path
+#### 3.6.3 Path B: Cortex-M0+ / M4 MCU Zero-Multiply LUT & Zero-LUT SWAR Path
 On tiny microcontrollers (`<32KB SRAM`, `<24KB Flash`):
 1. **Zero-Multiply Byte-LUT (`asmie_block_tq1_58_t` 34B, works on Cortex-M0+ ARMv6-M!)**:
-   Uses a K-tiled 1056B LUT buffer in SRAM (one 128-element block at a time — fits easily in 32KB SRAM!). Inner loop (`j = 0..31`, 4 ternary MACs/iter, **ZERO hardware multiplies** — huge win on small-multiplier Cortex-M0 where `muls` takes 32 cycles!):
+   Uses a K-tiled 1056B LUT buffer in SRAM (one 128-element block at a time, fitting easily in 32KB SRAM!). Inner loop (`j = 0..31`, 4 ternary MACs/iter, **ZERO hardware multiplies**, a huge win on small-multiplier Cortex-M0 where `muls` takes 32 cycles!):
    ```asm
    ; Pure 16-bit Thumb-1 (ARMv6-M Cortex-M0+):
    ; r0=qs_ptr, r1=lut_lo (lut[0]), r2=lut_hi (lut[32]), r3=acc_i32, r4=loop_cnt(32), r5=0x0F
@@ -516,10 +516,10 @@ On tiny microcontrollers (`<32KB SRAM`, `<24KB Flash`):
 During prompt prefill ($N > 1$ tokens), GEMM becomes compute-bound ($O(MNK)$ FLOPs vs $O(MK + NK)$ bytes). ASMIE follows the **BLIS / GotoBLAS** 5-loop cache-blocking framework:
 - **L3/L2/L1 Blocking Parameters**:
   - Host Intel Coffee Lake (`L1d=32KB`, `L2=256KB`, `L3=9MB`): `MC = 96`, `KC = 256`, `NC = 512` (packed $A_p$ slice $96 \times 256 \times 4\text{B} = 96\text{ KB}$ fits in L2; $B_p$ micropanel $256 \times 16 \times 4\text{B} = 16\text{ KB}$ stays resident in L1d!).
-  - Apple Silicon (`L1d=128KB`, `L2=4–16MB`): `MC = 128`, `KC = 512`, `NC = 1024`.
+  - Apple Silicon (`L1d=128KB`, `L2=4-16MB`): `MC = 128`, `KC = 512`, `NC = 1024`.
   - Cortex-M4/M7 SRAM: `MC = 16`, `KC = 64`, `NC = 16` (4 KB working set).
 
-### 4.1 `gemm_tiled_f32` — Register-Blocked Microkernels
+### 4.1 `gemm_tiled_f32`: Register-Blocked Microkernels
 
 **Signature**: `void gemm_tiled_f32(float *c, const void *a, const void *b, const asmie_gemm_params_t *p)`
 
@@ -564,16 +564,16 @@ During prompt prefill ($N > 1$ tokens), GEMM becomes compute-bound ($O(MNK)$ FLO
   - `v8..v31`: 24 accumulators (`8 rows × 3×4 cols`).
   - `v0, v1`: `ldp q0, q1, [x_ap], #32` (`A[0..3, k]` and `A[4..7, k]`).
   - `v4, v5, v6`: `ld1 {v4.4s, v5.4s, v6.4s}, [x_bp], #48` (`B[k, 0..11]`).
-  - 24 indexed FMAs `fmla v_acc.4s, v4.4s, v0.s[0..3]` — zero extra broadcast registers!
+  - 24 indexed FMAs `fmla v_acc.4s, v4.4s, v0.s[0..3]`, with zero extra broadcast registers!
 - **ARM Cortex-M4F `4 × 4` Microkernel**: `s16..s31` = 16 accumulators, `s0..s3` = `A[0..3, k]`, `s4..s7` = `B[k, 0..3]`, 16 `vfma.f32`.
 - **RISC-V RVV 1.0 VLA `6 × (2*VLEN/32)`**: `v0..v11` = 12 `LMUL=1` accumulators, `v16, v17` = 2 `vle32.v` loads of `B`, 6 `flw` + 12 `vfmacc.vf`.
 
-### 4.2 `gemm_tiled_q4_0_q8_0` — Multi-Token Prefill Quantized GEMM (`4 × 2` / `4 × 4` Tile)
+### 4.2 `gemm_tiled_q4_0_q8_0`: Multi-Token Prefill Quantized GEMM (`4 × 2` / `4 × 4` Tile)
 
 **Signature**: `void gemm_tiled_q4_0_q8_0(float *c, const void *a_q8, const void *b_q4, const asmie_gemm_params_t *p)` (`C[m_tokens, n_out] = A_q8[m, k] * B_q4^T[n, k]`)
 
 - Processes **4 weight rows (`m0..m3`) × 4 prompt tokens (`n0..n3`)** simultaneously per `K` block (`32` elements):
-  - **Key Speedup**: Unpacks each `Q4_0` weight row's 32 nibbles **ONCE** into `ymm_w` and computes `vpmaddubsw` + `vpmaddwd` against all 4 tokens `x_tok0..x_tok3` — **4× fewer weight loads and 4× fewer nibble unpacks** vs calling `gemv_q4_0_q8_0` 4 times!
+  - **Key Speedup**: Unpacks each `Q4_0` weight row's 32 nibbles **ONCE** into `ymm_w` and computes `vpmaddubsw` + `vpmaddwd` against all 4 tokens `x_tok0..x_tok3`: **4× fewer weight loads and 4× fewer nibble unpacks** vs calling `gemv_q4_0_q8_0` 4 times!
   - Register map on AVX2 (`16 YMMs` tight fit, or `4 × 2` with `8 accumulators` in `ymm0..ymm7` for zero spills!):
     - **`4 × 2` AVX2 microkernel (zero register spills)**: `ymm0..ymm7` = 8 FP32 accumulators (4 rows × 2 tokens), `ymm8, ymm9` = `x_tok0, x_tok1` (`int8 × 32`), `ymm10, ymm11` = `xbias0, xbias1`, `ymm12` = `mask_0f`, `ymm13` = `ones_i16`, `ymm14, ymm15` = scratch weight unpack + scale! (Unrolls `2×` over tokens inside L1d-resident weights; AVX-512 uses `4 × 6` = 24 accumulators in `zmm0..zmm23`!).
   - **AArch64 I8MM (`smmla`)**: Packs 2 weight rows × 8 cols and 2 tokens × 8 cols into 128-bit `v` regs; a single `smmla v_acc.4s, v_w.16b, v_x.16b` performs a `2×8 × 8×2` int8 matrix multiply (**32 MACs in 1 instruction**!).
@@ -590,16 +590,16 @@ During prompt prefill ($N > 1$ tokens), GEMM becomes compute-bound ($O(MNK)$ FLO
 
 Both use `ASMIE_X64_PROLOGUE_4P_1F` (x86_64), direct `s0` (AArch64), `ASMIE_ARM32_LOAD_F32_ARG5` (ARM32), or `ASMIE_RV_LOAD_F32_ARG5` (RISC-V).
 
-#### Pass 1 — Sum of Squares + Fast `rsqrtf` (Shared by Both)
+#### Pass 1: Sum of Squares + Fast `rsqrtf` (Shared by Both)
 1. 4-way unrolled sum-of-squares (`ymm0..ymm3`, 32 floats/iter): `vfmadd231ps ymm_i, ymm_x, ymm_x` → horizontal sum `ss`.
 2. Compute `mean_sq = ss / (float)n + eps`.
 3. **Architecture-Specific Full-Precision `inv_rms = rsqrtf(mean_sq)` (< 1 ULP)**:
-   - **x86_64**: `vrsqrtss` (~12-bit) + **1 Newton-Raphson step** (`y = y * (1.5 - 0.5 * x * y * y)` → 23–24 bits, 4 cycles vs 24 cycles for `sqrt+div`!).
+   - **x86_64**: `vrsqrtss` (~12-bit) + **1 Newton-Raphson step** (`y = y * (1.5 - 0.5 * x * y * y)` → 23-24 bits, 4 cycles vs 24 cycles for `sqrt+div`!).
    - **AArch64**: `frsqrte` (~8-bit) + **2 `frsqrts` steps** (`frsqrts s2, s0, s2` computes `(3 - x*y^2)/2` in 1 op! Two steps are **mandatory** on AArch64 to reach full 24-bit FP32 accuracy!).
-   - **Cortex-M4F**: `vsqrt.f32` + `vdiv.f32` (14+14 cycles once per token — negligible vs $O(N)$ pass!).
+   - **Cortex-M4F**: `vsqrt.f32` + `vdiv.f32` (14+14 cycles once per token, negligible vs $O(N)$ pass!).
    - **Cortex-M0+**: Quake `0x5F375A86` + 2 NR iterations (`4.6e-6` rel err; 3 NR < 1 ULP).
 
-#### Pass 2 — Fused `rmsnorm_quant_q8_0` (Eliminates 100% of Intermediate F32 RAM Traffic!)
+#### Pass 2: Fused `rmsnorm_quant_q8_0` (Eliminates 100% of Intermediate F32 RAM Traffic!)
 Processes **32 floats (1 `Q8_0` block) entirely in registers** (`ymm0..ymm3`):
 ```asm
 ; ymm7 = broadcast(inv_rms), ymm8 = sign_mask (0x7FFFFFFF), ymm9 = broadcast(127.0f)
@@ -654,7 +654,7 @@ Processes **32 floats (1 `Q8_0` block) entirely in registers** (`ymm0..ymm3`):
     ;   vpackssdw(ymm0, ymm1) -> lo128:[0..3, 8..11],   hi128:[4..7, 12..15]
     ;   vpackssdw(ymm2, ymm3) -> lo128:[16..19, 24..27],hi128:[20..23, 28..31]
     ;   vpacksswb(p01, p23)   -> qwords: [0..3, 8..11 | 16..19, 24..27 | 4..7, 12..15 | 20..23, 28..31]
-    ; Wait — even cleaner: permute BEFORE or use vpackssdw(0,2)/(1,3) or vpermd!
+    ; Even cleaner: permute BEFORE or use vpackssdw(0,2)/(1,3) or vpermd!
     ; Cleanest 2-op order:
     ;   vpackssdw ymm0, ymm0, ymm1 -> [0..3, 8..11 | 4..7, 12..15]
     ;   vpermq    ymm0, ymm0, 0xD8 -> [0..3, 4..7  | 8..11, 12..15]  (IN ORDER!)
@@ -683,7 +683,7 @@ Constants (identical to `ASMIE_EXPF_*` in `asm_macros.inc` and `docs/RESEARCH.md
 - `LN2_HI = 0x3F317200` (`0.693145752f`, 15 exact bits), `LN2_LO = 0x35BFBE8E` (`1.428606765e-6f`)
 - `c6 = 0x3AB60B61`, `c5 = 0x3C088889`, `c4 = 0x3D2AAAAB`, `c3 = 0x3E2AAAAB`, `c2 = 0x3F000000`, `c1 = c0 = 0x3F800000` (`1.0f`)
 
-**AVX2+FMA 8-Wide `expf(ymm_x)` — 15 Vector Instructions (~0.6 cycles/element!)**:
+**AVX2+FMA 8-Wide `expf(ymm_x)`: 15 Vector Instructions (~0.6 cycles/element!)**:
 ```asm
     vmaxps      ymm_x, ymm_x, ymm_lo                   ; clamp >= -87.33654f (no subnormals)
     vminps      ymm_x, ymm_x, ymm_hi                   ; clamp <= +88.37626f (no +inf)
@@ -711,15 +711,15 @@ Computes $\text{out}[i] = \frac{g_i \cdot u_i}{1 + \exp(-g_i)}$ in-place-safe (`
 
 #### Fused `fused_gate_up_swiglu_*(float *out, const void *w_gate, const void *w_up, const void *x, size_t m, size_t k)`
 - **6 pure pointer/int arguments**, processes 2 rows of `W_gate` + 2 rows of `W_up` simultaneously in a single `x` pass (4 active accumulators: `g0, g1, u0, u1`, loading `x` **once** from L1d instead of twice!).
-- Applies `silu(g0)*u0` and `silu(g1)*u1` immediately in registers and stores directly to `out[r..r+1]` — eliminating **two full `hidden_ffn` float buffers** (saving 44–112 KB of RAM on desktop and 2–4 KB of precious SRAM on MCUs!) and cutting activation L1 traffic by 50%.
+- Applies `silu(g0)*u0` and `silu(g1)*u1` immediately in registers and stores directly to `out[r..r+1]`, eliminating **two full `hidden_ffn` float buffers** (saving 44-112 KB of RAM on desktop and 2-4 KB of precious SRAM on MCUs!) and cutting activation L1 traffic by 50%.
 
 ---
 
-### 5.3 `rope_f32` — Rotary Positional Embedding (NeoX Split-Half & LLaMA Interleaved)
+### 5.3 `rope_f32`: Rotary Positional Embedding (NeoX Split-Half & LLaMA Interleaved)
 
 **Signature**: `void rope_f32(float *x, const asmie_rope_params_t *p)`
 
-Reads `cos_row`, `sin_row`, `n_heads`, `head_dim`, `rot_dim`, `head_stride`, `mode` from `p` (`ASMIE_OFF_ROPE_*`). Because `cos_row[rot_dim/2]` and `sin_row[rot_dim/2]` fit in 128–512 bytes (either precomputed table slice on server or on-the-fly stack buffer on MCU), the assembly kernel executes zero `sinf`/`cosf` calls:
+Reads `cos_row`, `sin_row`, `n_heads`, `head_dim`, `rot_dim`, `head_stride`, `mode` from `p` (`ASMIE_OFF_ROPE_*`). Because `cos_row[rot_dim/2]` and `sin_row[rot_dim/2]` fit in 128-512 bytes (either precomputed table slice on server or on-the-fly stack buffer on MCU), the assembly kernel executes zero `sinf`/`cosf` calls:
 
 1. **LLaMA Interleaved Pairs (`mode == ASMIE_ROPE_MODE_LLAMA == 0`)**: Pairs `(x[2i], x[2i+1])`:
    - **AVX2 (`4 pairs = 8 floats/iter` using `vfmaddsub231ps`!)**:
@@ -761,7 +761,7 @@ Reads `cos_row`, `sin_row`, `n_heads`, `head_dim`, `rot_dim`, `head_stride`, `mo
 
 ---
 
-### 5.4 `softmax_f32` — Safe 3-Pass SIMD Softmax
+### 5.4 `softmax_f32`: Safe 3-Pass SIMD Softmax
 
 **Signature**: `void softmax_f32(float *out, const float *x, size_t n)` (`out == x` supported)
 
@@ -778,9 +778,9 @@ Reads `cos_row`, `sin_row`, `n_heads`, `head_dim`, `rot_dim`, `head_stride`, `mo
 
 ### 6.1 $O(\text{head\_dim})$ Working Memory Online Softmax Algorithm
 
-Unlike naive attention which allocates an $O(\text{seq\_len})$ score array (impossible on 32KB SRAM MCUs and cache-thrashing at 32K–128K context!), ASMIE implements the **Milakov-Gimelshein / FlashAttention-2 single-head online recurrence**:
+Unlike naive attention which allocates an $O(\text{seq\_len})$ score array (impossible on 32KB SRAM MCUs and cache-thrashing at 32K-128K context!), ASMIE implements the **Milakov-Gimelshein / FlashAttention-2 single-head online recurrence**:
 
-- State per head: scalar running max $m = -\infty$, scalar running denominator $l = 0$, and output accumulator vector $O[0 \dots d_v - 1] = 0$ — **strictly $O(d_v)$ bytes** (256B for $d_v=64$, 512B for $d_v=128$)!
+- State per head: scalar running max $m = -\infty$, scalar running denominator $l = 0$, and output accumulator vector $O[0 \dots d_v - 1] = 0$: **strictly $O(d_v)$ bytes** (256B for $d_v=64$, 512B for $d_v=128$)!
 - **Register-Resident Output Accumulator**:
   - For `v_head_dim == 64`: $O[0..63]$ lives **entirely in `ymm0..ymm7`** (AVX2) or **`v16..v31`** (AArch64 NEON) for the entire KV scan!
   - For `v_head_dim == 128`: $O[0..127]$ lives in **`zmm0..zmm7`** (AVX-512) or **`ymm0..ymm7` + 256B L1d stack** (AVX2) or **`v0..v15` (tile 0) + `v16..v31` (tile 1)** (2-pass register-tiled NEON)!
@@ -799,7 +799,7 @@ Unlike naive attention which allocates an $O(\text{seq\_len})$ score array (impo
      $$[\alpha,\; p_0,\; p_1,\; p_2,\; p_3] = \exp\!\big([m - m_{\text{new}},\; s_0 - m_{\text{new}},\; s_1 - m_{\text{new}},\; s_2 - m_{\text{new}},\; s_3 - m_{\text{new}}]\big)$$
   5. Rescale & accumulate **once per 4 tokens** (4× fewer $O$ rescales!):
      $$l \leftarrow \alpha l + (p_0 + p_1 + p_2 + p_3), \qquad O \leftarrow \alpha O + \sum_{j=0}^{3} p_j\, V[t_j]$$
-     *(For INT8 `Q8_KV`, fold `v_scales[t_j]` into $p'_j = p_j \cdot v_{\text{scale}}[t_j]$ BEFORE accumulating $O \mathrel{+}= p'_j \cdot \text{i8\_to\_f32}(V[t_j])$ — zero extra vector multiplies!)*
+     *(For INT8 `Q8_KV`, fold `v_scales[t_j]` into $p'_j = p_j \cdot v_{\text{scale}}[t_j]$ BEFORE accumulating $O \mathrel{+}= p'_j \cdot \text{i8\_to\_f32}(V[t_j])$ with zero extra vector multiplies!)*
   6. Final epilogue: $O \leftarrow O \cdot (1.0 / l)$ and store to `out[0 .. v_head_dim - 1]`.
 
 ---
@@ -811,12 +811,12 @@ Unlike naive attention which allocates an $O(\text{seq\_len})$ score array (impo
 - **`quantize_row_q8_0(void *dst_q8, const float *src, size_t n)`**: Identical to Pass 2 of §5.1 without the `x * inv_rms * w` multiply (using the exact `vpackssdw + vpermq(0xD8)` → `vpacksswb + vpermq(0xD8)` lane-order fix on AVX2; `vcvtnsq` + `sqxtn`/`sqxtn2` on AArch64 NEON; `vcvtr.s32.f32` + `ssat #8` on Cortex-M4F!).
 - **`dequantize_row_{q4_0,q8_0,q4_k,f16}`**: Unpacks 32 elements per iteration (`vpmovsxbd` + `vcvtdq2ps` + `vmulps` on AVX2; `sxtl`/`sxtl2` + `scvtf` + `fmul` on NEON; `vcvtph2ps` for F16).
 
-### 7.2 `spin_barrier_wait` — Cacheline-Padded Sense-Reversing Atomic Barrier
+### 7.2 `spin_barrier_wait`: Cacheline-Padded Sense-Reversing Atomic Barrier
 
 **Signature**: `void spin_barrier_wait(asmie_barrier_t *b, uint32_t n_threads)`
 **Memory Layout (`ASMIE_SIZEOF_BARRIER = 128`)**:
 - `b->count` (`uint32_t`, offset `+0`, Cacheline 0)
-- `b->gen` (`uint32_t`, offset `+64`, Cacheline 1 — isolated to prevent store-forwarding / MESI invalidation ping-pong between arriving threads incrementing `count` and spinning threads polling `gen`!).
+- `b->gen` (`uint32_t`, offset `+64`, Cacheline 1, isolated to prevent store-forwarding / MESI invalidation ping-pong between arriving threads incrementing `count` and spinning threads polling `gen`!).
 
 #### x86_64 Assembly Blueprint (TSO + `lock xadd` + `pause`)
 ```asm
@@ -930,8 +930,8 @@ WebAssembly kernels live in `src/kernels/wasm/*.wat` (compiled via `wat2wasm` or
 | Target CPU | Peak Compute / BW | `gemv_q4_0_q8_0` | `gemv_tq1_58_lut` | `gemm_tiled_f32` (Prefill) | Flash / SRAM Footprint |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **Host Intel i7-8850H** (6C AVX2, ~38 GB/s DDR4) | ~500 GFLOP/s, 38 GB/s | ~65 GB/s eff. (~95% BW) | ~140+ GOPS (~2.125 bpw) | >280 GFLOP/s (6×16 FMA) | ~32 KB code |
-| **Apple M2 / M3** (8P NEON+DotProd+I8MM, 100–150 GB/s) | ~1.5 TFLOP/s, 100+ GB/s | ~95% DRAM BW | ~350+ GOPS (`tbl`+`saddw`) | >85% Peak FP32 (8×12) | ~28 KB code |
-| **STM32H7 Cortex-M7** (480 MHz, DSP `smlad`) | 480–960 MMAC/s | ~200 MMAC/s | ~320 MMAC/s (0-mul LUT) | ~150 MFLOP/s (4×4 VFP) | **<18 KB Flash, <24 KB SRAM** |
+| **Apple M2 / M3** (8P NEON+DotProd+I8MM, 100-150 GB/s) | ~1.5 TFLOP/s, 100+ GB/s | ~95% DRAM BW | ~350+ GOPS (`tbl`+`saddw`) | >85% Peak FP32 (8×12) | ~28 KB code |
+| **STM32H7 Cortex-M7** (480 MHz, DSP `smlad`) | 480-960 MMAC/s | ~200 MMAC/s | ~320 MMAC/s (0-mul LUT) | ~150 MFLOP/s (4×4 VFP) | **<18 KB Flash, <24 KB SRAM** |
 | **RP2040 / STM32G0 Cortex-M0+** (133 MHz, Thumb-1) | ~133 MIPS | ~15 MMAC/s | **~45 MMAC/s** (0-mul LUT!) | N/A (decode focus) | **<14 KB Flash, <16 KB SRAM** |
 | **Cortex-M55** (400 MHz, MVE Helium) | ~1.6 GMAC/s | ~900 MMAC/s (`vmladava`) | ~1.1 GMAC/s | ~400 MFLOP/s | **<20 KB Flash, <28 KB SRAM** |
 
@@ -939,7 +939,7 @@ WebAssembly kernels live in `src/kernels/wasm/*.wat` (compiled via `wat2wasm` or
 
 Every Phase 2 assembly kernel MUST pass:
 1. **Cross-Assembler Cleanliness**: Zero warnings under `gcc`, `aarch64-linux-gnu-gcc`, and `arm-none-eabi-gcc` (`-mcpu=cortex-m0plus`, `-mcpu=cortex-m4`, `-mcpu=cortex-m55`), non-executable `.note.GNU-stack`, `.thumb_func` bit-0 verified via `readelf -s`.
-2. **ABI & Stack-Canary Compliance**: Verified calling-convention harness confirming all callee-saved GPRs (`rbx, rbp, r12–r15`, plus `rdi, rsi, xmm6–xmm15` on Win64; `x19–x28, d8–d15` on AArch64; `r4–r11, s16–s31` on ARM32) are bit-identically preserved and stack alignment (`16B` / `8B`) holds across edge sizes (`n = 0, 1, 7, 15, 31, 32, 33, 128, 256, 4096`).
+2. **ABI & Stack-Canary Compliance**: Verified calling-convention harness confirming all callee-saved GPRs (`rbx, rbp, r12-r15`, plus `rdi, rsi, xmm6-xmm15` on Win64; `x19-x28, d8-d15` on AArch64; `r4-r11, s16-s31` on ARM32) are bit-identically preserved and stack alignment (`16B` / `8B`) holds across edge sizes (`n = 0, 1, 7, 15, 31, 32, 33, 128, 256, 4096`).
 3. **Numerical Parity vs Freestanding C99 Reference**:
    - Integer dot products (`Q8_0`, `Q4_0`, `Q4_K`, `TQ1_58`): **exact bit-for-bit integer sum parity**, final FP32 relative error `< 1e-5`.
    - Transcendentals (`expf`, `rmsnorm`, `swiglu`, `softmax`, `flash_attn_head_f32`): max relative error `< 1e-5` (and `<= 3 ULP` for `expf` across `[-87.3, +88.3]`).

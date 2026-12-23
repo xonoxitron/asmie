@@ -1,5 +1,5 @@
 /*
- * ASMIE - Assembly Inference Engine
+ * ASMIE - Assembly Inference Engine (v0.2.0)
  * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17/C++20 RAII Wrapper
  *
  * Usage:
@@ -16,6 +16,7 @@
 #ifndef ASMIE_HPP
 #define ASMIE_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -32,7 +33,7 @@
 namespace asmie {
 
 /* ============================================================================
- * 1. Error Handling & Global Platform Queries
+ * 1. Error Handling, Platform Introspection, Crypto & Sandbox Helpers
  * ============================================================================ */
 
 class Error : public std::runtime_error {
@@ -64,6 +65,10 @@ inline uint64_t detect_isa() noexcept {
     return asmie_cpu_detect_isa();
 }
 
+inline bool check_isa(uint64_t requested_isa, uint64_t *missing_out = nullptr) noexcept {
+    return asmie_cpu_check_isa(requested_isa, missing_out) == ASMIE_OK;
+}
+
 inline asmie_cpu_info_t cpu_info() noexcept {
     asmie_cpu_info_t info{};
     asmie_cpu_get_info(&info);
@@ -85,11 +90,190 @@ inline std::string_view format_name(asmie_format_t fmt) noexcept {
     return s ? std::string_view(s) : std::string_view("unknown");
 }
 
-/* Forward declaration for ContextParams::speculative_draft_model */
+inline void secure_zero(void *ptr, size_t n) noexcept {
+    asmie_secure_zero(ptr, n);
+}
+
+inline bool ct_memeq(const void *a, const void *b, size_t n) noexcept {
+    return asmie_ct_memeq(a, b, n);
+}
+
+inline std::array<uint8_t, 32> sha256(const void *data, size_t len) noexcept {
+    std::array<uint8_t, 32> digest{};
+    asmie_sha256(data, len, digest.data());
+    return digest;
+}
+
+inline std::array<uint8_t, 32> sha256(std::string_view data) noexcept {
+    return sha256(data.data(), data.size());
+}
+
+inline std::string sha256_to_hex(const std::array<uint8_t, 32> &digest) {
+    char hex[65];
+    asmie_sha256_hex(digest.data(), hex);
+    return std::string(hex, 64U);
+}
+
+inline std::string sha256_hex(const void *data, size_t len) {
+    return sha256_to_hex(sha256(data, len));
+}
+
+inline std::string sha256_hex(std::string_view data) {
+    return sha256_to_hex(sha256(data));
+}
+
+inline std::array<uint8_t, 32> hmac_sha256(const void *key, size_t key_len,
+                                           const void *data, size_t data_len) noexcept {
+    std::array<uint8_t, 32> mac{};
+    asmie_hmac_sha256(key, key_len, data, data_len, mac.data());
+    return mac;
+}
+
+inline std::array<uint8_t, 32> hmac_sha256(std::string_view key,
+                                           std::string_view data) noexcept {
+    return hmac_sha256(key.data(), key.size(), data.data(), data.size());
+}
+
+inline std::array<uint8_t, 32> parse_sha256_hex(std::string_view hex) {
+    if (hex.size() != 64U) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "SHA-256 hex digest must be exactly 64 hex characters");
+    }
+    auto nibble = [](char c) -> uint8_t {
+        if (c >= '0' && c <= '9') { return static_cast<uint8_t>(c - '0'); }
+        if (c >= 'a' && c <= 'f') { return static_cast<uint8_t>(10 + (c - 'a')); }
+        if (c >= 'A' && c <= 'F') { return static_cast<uint8_t>(10 + (c - 'A')); }
+        throw Error(ASMIE_ERR_INVALID_ARG, "Invalid hex character in SHA-256 digest");
+    };
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0U; i < 32U; ++i) {
+        out[i] = static_cast<uint8_t>((nibble(hex[i * 2U]) << 4U) | nibble(hex[i * 2U + 1U]));
+    }
+    return out;
+}
+
+class SandboxConfig {
+public:
+    SandboxConfig() noexcept : raw_{} {}
+
+    SandboxConfig &flags(uint32_t f) noexcept { raw_.flags = f; return *this; }
+    SandboxConfig &allow_stdout(bool on = true) noexcept {
+        if (on) { raw_.flags |= ASMIE_SANDBOX_ALLOW_STDOUT; }
+        else    { raw_.flags &= ~ASMIE_SANDBOX_ALLOW_STDOUT; }
+        return *this;
+    }
+    SandboxConfig &allow_net_client(bool on = true) noexcept {
+        if (on) { raw_.flags |= ASMIE_SANDBOX_ALLOW_NET_CLIENT; }
+        else    { raw_.flags &= ~ASMIE_SANDBOX_ALLOW_NET_CLIENT; }
+        return *this;
+    }
+    SandboxConfig &allow_net_server(bool on = true) noexcept {
+        if (on) { raw_.flags |= ASMIE_SANDBOX_ALLOW_NET_SERVER; }
+        else    { raw_.flags &= ~ASMIE_SANDBOX_ALLOW_NET_SERVER; }
+        return *this;
+    }
+    SandboxConfig &allow_fs_read(const char *readonly_root) noexcept {
+        raw_.flags |= ASMIE_SANDBOX_ALLOW_FS_READ;
+        raw_.readonly_path = readonly_root;
+        return *this;
+    }
+    SandboxConfig &strict(bool on = true) noexcept {
+        if (on) { raw_.flags |= ASMIE_SANDBOX_STRICT; }
+        else    { raw_.flags &= ~ASMIE_SANDBOX_STRICT; }
+        return *this;
+    }
+    SandboxConfig &rlimit_cpu_secs(uint32_t secs) noexcept { raw_.rlimit_cpu_secs = secs; return *this; }
+    SandboxConfig &rlimit_as_bytes(uint64_t bytes) noexcept { raw_.rlimit_as_bytes = bytes; return *this; }
+
+    const asmie_sandbox_cfg_t &raw() const noexcept { return raw_; }
+    asmie_sandbox_cfg_t &raw() noexcept { return raw_; }
+
+private:
+    asmie_sandbox_cfg_t raw_;
+};
+
+inline asmie_sandbox_status_t sandbox_lock(const SandboxConfig &cfg = SandboxConfig().allow_stdout()) {
+    asmie_sandbox_status_t status{};
+    check_status(asmie_sandbox_lock(&cfg.raw(), &status), "asmie_sandbox_lock");
+    return status;
+}
+
+/* Forward declarations */
 class Model;
 
 /* ============================================================================
- * 2. Fluent Parameter Builders Over Frozen C Structs
+ * 2. Zero-Malloc Constrained Decoding Grammar (JSON / ENUM FSM)
+ * ============================================================================ */
+
+class Grammar {
+public:
+    Grammar() noexcept : raw_{} {}
+
+    Grammar(const Grammar &) = delete;
+    Grammar &operator=(const Grammar &) = delete;
+
+    Grammar(Grammar &&other) noexcept
+        : raw_(other.raw_),
+          choice_storage_(std::move(other.choice_storage_)),
+          choice_ptrs_(std::move(other.choice_ptrs_)) {
+        rebind_enum_ptrs();
+        other.raw_ = asmie_grammar_t{};
+    }
+
+    Grammar &operator=(Grammar &&other) noexcept {
+        if (this != &other) {
+            raw_            = other.raw_;
+            choice_storage_ = std::move(other.choice_storage_);
+            choice_ptrs_    = std::move(other.choice_ptrs_);
+            rebind_enum_ptrs();
+            other.raw_      = asmie_grammar_t{};
+        }
+        return *this;
+    }
+
+    static Grammar json() {
+        Grammar g;
+        check_status(asmie_grammar_init_json(&g.raw_), "asmie_grammar_init_json");
+        return g;
+    }
+
+    static Grammar enumeration(std::vector<std::string> choices) {
+        if (choices.empty() || choices.size() > UINT32_MAX) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Grammar::enumeration: invalid choice count");
+        }
+        Grammar g;
+        g.choice_storage_ = std::move(choices);
+        g.choice_ptrs_.reserve(g.choice_storage_.size());
+        for (const auto &s : g.choice_storage_) {
+            g.choice_ptrs_.push_back(s.c_str());
+        }
+        check_status(asmie_grammar_init_enum(&g.raw_,
+                                             g.choice_ptrs_.data(),
+                                             static_cast<uint32_t>(g.choice_ptrs_.size())),
+                     "asmie_grammar_init_enum");
+        return g;
+    }
+
+    void reset() noexcept { asmie_grammar_reset(&raw_); }
+    bool complete() const noexcept { return raw_.complete != 0U; }
+    bool failed() const noexcept { return raw_.failed != 0U; }
+
+    asmie_grammar_t &raw() noexcept { return raw_; }
+    const asmie_grammar_t &raw() const noexcept { return raw_; }
+
+private:
+    void rebind_enum_ptrs() noexcept {
+        if (raw_.mode == ASMIE_GRAMMAR_ENUM && !choice_ptrs_.empty()) {
+            raw_.enum_choices = choice_ptrs_.data();
+        }
+    }
+
+    asmie_grammar_t          raw_;
+    std::vector<std::string> choice_storage_;
+    std::vector<const char*> choice_ptrs_;
+};
+
+/* ============================================================================
+ * 3. Fluent Parameter Builders Over Frozen C Structs
  * ============================================================================ */
 
 class LoadOptions {
@@ -100,6 +284,17 @@ public:
     LoadOptions &use_mmap(bool enabled) noexcept { raw_.use_mmap = enabled ? 1U : 0U; return *this; }
     LoadOptions &stream_layers(bool enabled) noexcept { raw_.stream_layers = enabled ? 1U : 0U; return *this; }
     LoadOptions &verify_crc(bool enabled) noexcept { raw_.verify_crc = enabled ? 1U : 0U; return *this; }
+    LoadOptions &verify_sha256(bool enabled) noexcept { raw_.verify_sha256 = enabled ? 1U : 0U; return *this; }
+    LoadOptions &expected_sha256(const std::array<uint8_t, 32> &digest) noexcept {
+        raw_.verify_sha256 = 1U;
+        for (size_t i = 0U; i < 32U; ++i) {
+            raw_.expected_sha256[i] = digest[i];
+        }
+        return *this;
+    }
+    LoadOptions &expected_sha256_hex(std::string_view hex) {
+        return expected_sha256(parse_sha256_hex(hex));
+    }
     LoadOptions &config_json(const char *path) noexcept { raw_.config_json_path = path; return *this; }
     LoadOptions &tokenizer(const char *path) noexcept { raw_.tokenizer_path = path; return *this; }
 
@@ -122,6 +317,17 @@ public:
     ContextParams &isa_force_mask(uint64_t mask) noexcept { raw_.isa_force_mask = mask; return *this; }
     ContextParams &enable_fused_ops(bool enabled) noexcept { raw_.enable_fused_ops = enabled ? 1U : 0U; return *this; }
     ContextParams &stream_buf_bytes(uint32_t bytes) noexcept { raw_.stream_buf_bytes = bytes; return *this; }
+    ContextParams &flags(uint32_t f) noexcept { raw_.flags = f; return *this; }
+    ContextParams &zeroize_on_free(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_ZEROIZE_ON_FREE; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_ZEROIZE_ON_FREE; }
+        return *this;
+    }
+    ContextParams &profile(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_PROFILE; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_PROFILE; }
+        return *this;
+    }
     ContextParams &speculative_mode(asmie_spec_mode_t mode, uint32_t draft_k = 4U) noexcept {
         raw_.spec.mode    = mode;
         raw_.spec.draft_k = draft_k;
@@ -160,6 +366,12 @@ public:
     GenParams &freq_penalty(float p) noexcept { raw_.sampler.freq_penalty = p; return *this; }
     GenParams &presence_penalty(float p) noexcept { raw_.sampler.presence_penalty = p; return *this; }
     GenParams &seed(uint64_t s) noexcept { raw_.sampler.seed = s; return *this; }
+    GenParams &logit_proc(asmie_logit_proc_cb cb, void *ctx = nullptr) noexcept {
+        raw_.sampler.logit_proc     = cb;
+        raw_.sampler.logit_proc_ctx = ctx;
+        return *this;
+    }
+    inline GenParams &grammar(Grammar &g, const Model &model);
 
     const asmie_gen_params_t &raw() const noexcept { return raw_; }
     asmie_gen_params_t &raw() noexcept { return raw_; }
@@ -169,7 +381,7 @@ private:
 };
 
 /* ============================================================================
- * 3. RAII Model Handle (Move-Only)
+ * 4. RAII Model Handle (Move-Only)
  * ============================================================================ */
 
 class Model {
@@ -249,6 +461,18 @@ public:
     std::string_view format() const {
         ensure_loaded();
         return format_name(static_cast<asmie_format_t>(model_->format_id));
+    }
+
+    std::array<uint8_t, 32> sha256() const {
+        ensure_loaded();
+        std::array<uint8_t, 32> digest{};
+        check_status(asmie_io_sha256(&model_->io, 0U, model_->io.size, digest.data()),
+                     "asmie_io_sha256");
+        return digest;
+    }
+
+    std::string sha256_hex() const {
+        return sha256_to_hex(sha256());
     }
 
     asmie_memory_budget_t estimate_memory(const ContextParams &params = ContextParams()) const {
@@ -337,8 +561,14 @@ inline ContextParams &ContextParams::speculative_draft_model(Model &draft, uint3
     return *this;
 }
 
+inline GenParams &GenParams::grammar(Grammar &g, const Model &model) {
+    raw_.sampler.grammar     = &g.raw();
+    raw_.sampler.grammar_tok = &model.tokenizer();
+    return *this;
+}
+
 /* ============================================================================
- * 4. RAII Execution Context (Move-Only)
+ * 5. RAII Execution Context (Move-Only)
  * ============================================================================ */
 
 class Context {
@@ -399,6 +629,23 @@ public:
     void reset_kv() {
         ensure_valid();
         asmie_ctx_reset_kv(ctx_);
+    }
+
+    void zeroize() {
+        ensure_valid();
+        asmie_ctx_zeroize(ctx_);
+    }
+
+    asmie_op_profile_t op_profile() const {
+        ensure_valid();
+        asmie_op_profile_t prof{};
+        check_status(asmie_ctx_get_profile(ctx_, &prof), "asmie_ctx_get_profile");
+        return prof;
+    }
+
+    void reset_profile() {
+        ensure_valid();
+        asmie_ctx_reset_profile(ctx_);
     }
 
     std::string_view backend_name() const {

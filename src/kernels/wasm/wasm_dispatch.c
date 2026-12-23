@@ -18,6 +18,7 @@
 extern void asmie_vec_dot_f32_wasm(float *out, const float *w, const float *x, size_t n);
 extern void asmie_gemv_f32_wasm(float *y, const float *w, const float *x, size_t m, size_t k);
 extern void asmie_vec_dot_q8_0_q8_0_wasm(float *out, const void *w, const void *x_q8, size_t n);
+extern void asmie_vec_dot_q4_0_q8_0_wasm(float *out, const void *w, const void *x_q8, size_t n);
 extern void asmie_gemv_tq1_58_lut_wasm(float *y, const void *w_tiles, const void *lut,
                                        size_t m, size_t k);
 extern void asmie_rmsnorm_f32_wasm(float *out, const float *x, const float *weight,
@@ -174,6 +175,44 @@ static void asmie_wasm_vec_dot_q8_0_q8_0(float *out, const void *w, const void *
                                          wasm_i16x8_extend_low_i8x16(x1));
         v128_t d3 = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(w1),
                                          wasm_i16x8_extend_high_i8x16(x1));
+        v128_t acc = wasm_i32x4_add(wasm_i32x4_add(d0, d1), wasm_i32x4_add(d2, d3));
+        int32_t isum = wasm_i32x4_extract_lane(acc, 0) + wasm_i32x4_extract_lane(acc, 1)
+                     + wasm_i32x4_extract_lane(acc, 2) + wasm_i32x4_extract_lane(acc, 3);
+        sum += (float)isum * (asmie_f16_to_f32(wb[b].d) * asmie_f16_to_f32(xb[b].d));
+    }
+    *out = sum;
+}
+
+static void asmie_wasm_vec_dot_q4_0_q8_0(float *out, const void *w, const void *x_q8, size_t n) {
+    const asmie_block_q4_0_t *wb = (const asmie_block_q4_0_t *)w;
+    const asmie_block_q8_0_t *xb = (const asmie_block_q8_0_t *)x_q8;
+    const v128_t mask0f = wasm_u8x16_splat(0x0FU);
+    const v128_t bias8  = wasm_i8x16_splat(8);
+    size_t nb = n / ASMIE_QK_Q4_0;
+    float sum = 0.0f;
+    size_t b;
+
+    if (out == NULL) {
+        return;
+    }
+    if (nb == 0U || w == NULL || x_q8 == NULL) {
+        *out = 0.0f;
+        return;
+    }
+    for (b = 0U; b < nb; ++b) {
+        v128_t qb  = wasm_v128_load(wb[b].qs);
+        v128_t wlo = wasm_i8x16_sub(wasm_v128_and(qb, mask0f), bias8);
+        v128_t whi = wasm_i8x16_sub(wasm_u8x16_shr(qb, 4), bias8);
+        v128_t x0  = wasm_v128_load(xb[b].qs);
+        v128_t x1  = wasm_v128_load(xb[b].qs + 16);
+        v128_t d0  = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(wlo),
+                                          wasm_i16x8_extend_low_i8x16(x0));
+        v128_t d1  = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(wlo),
+                                          wasm_i16x8_extend_high_i8x16(x0));
+        v128_t d2  = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(whi),
+                                          wasm_i16x8_extend_low_i8x16(x1));
+        v128_t d3  = wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(whi),
+                                          wasm_i16x8_extend_high_i8x16(x1));
         v128_t acc = wasm_i32x4_add(wasm_i32x4_add(d0, d1), wasm_i32x4_add(d2, d3));
         int32_t isum = wasm_i32x4_extract_lane(acc, 0) + wasm_i32x4_extract_lane(acc, 1)
                      + wasm_i32x4_extract_lane(acc, 2) + wasm_i32x4_extract_lane(acc, 3);
@@ -351,6 +390,7 @@ void asmie_kernels_register_wasm(asmie_kops_t *kops, uint64_t isa_flags) {
     kops->vec_dot_f32       = asmie_vec_dot_f32_wasm;
     kops->gemv_f32          = asmie_gemv_f32_wasm;
     kops->vec_dot_q8_0_q8_0 = asmie_vec_dot_q8_0_q8_0_wasm;
+    kops->vec_dot_q4_0_q8_0 = asmie_vec_dot_q4_0_q8_0_wasm;
     kops->gemv_tq1_58_lut   = asmie_gemv_tq1_58_lut_wasm;
     kops->rmsnorm_f32       = asmie_rmsnorm_f32_wasm;
     kops->swiglu_f32        = asmie_swiglu_f32_wasm;
@@ -358,6 +398,7 @@ void asmie_kernels_register_wasm(asmie_kops_t *kops, uint64_t isa_flags) {
     kops->vec_dot_f32       = asmie_wasm_vec_dot_f32;
     kops->gemv_f32          = asmie_wasm_gemv_f32;
     kops->vec_dot_q8_0_q8_0 = asmie_wasm_vec_dot_q8_0_q8_0;
+    kops->vec_dot_q4_0_q8_0 = asmie_wasm_vec_dot_q4_0_q8_0;
     kops->gemv_tq1_58_lut   = asmie_wasm_gemv_tq1_58_lut;
     kops->rmsnorm_f32       = asmie_wasm_rmsnorm_f32;
     kops->swiglu_f32        = asmie_wasm_swiglu_f32;
