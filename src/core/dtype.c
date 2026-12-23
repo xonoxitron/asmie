@@ -24,7 +24,8 @@ static const asmie_dtype_info_t g_dtype_table[ASMIE_DTYPE_COUNT] = {
     /* ASMIE_DTYPE_I8 */          { "i8",          1U,                   1U,   0U },
     /* ASMIE_DTYPE_I16 */         { "i16",         1U,                   2U,   0U },
     /* ASMIE_DTYPE_I32 */         { "i32",         1U,                   4U,   0U },
-    /* ASMIE_DTYPE_U8 */          { "u8",          1U,                   1U,   0U }
+    /* ASMIE_DTYPE_U8 */          { "u8",          1U,                   1U,   0U },
+    /* ASMIE_DTYPE_MXFP4 */       { "mxfp4",       ASMIE_QK_MXFP4,      17U,   1U }
 };
 
 static const asmie_dtype_info_t g_dtype_unknown = { "unknown", 1U, 0U, 0U };

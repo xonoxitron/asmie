@@ -1,7 +1,7 @@
 {
   "name": "@asmie/sdk",
-  "version": "0.3.0",
-  "description": "Zero-dependency Node.js, Bun, and Deno ESM/TypeScript SDK and WebAssembly SIMD128 (WASM32 + Memory64) kernel bridge for ASMIE.",
+  "version": "0.4.0",
+  "description": "Zero-dependency Node.js, Bun, and Deno ESM/TypeScript SDK, frontier primitives, and WebAssembly SIMD128 (WASM32 + Memory64) kernel bridge for ASMIE.",
   "type": "module",
   "main": "./asmie.mjs",
   "types": "./asmie.d.ts",
@@ -30,6 +30,10 @@
     "webassembly",
     "simd128",
     "memory64",
+    "mxfp4",
+    "turboquant",
+    "deltanet",
+    "lora",
     "gguf",
     "bitnet",
     "edge-ai"

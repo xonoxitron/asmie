@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE (Assembly Inference Engine) v0.3.0 - Zero-Dependency Python 3 ctypes Binding.
+ASMIE (Assembly Inference Engine) v0.4.0 - Zero-Dependency Python 3 ctypes Binding.
 
 Requires ZERO pip packages (100% Python 3 standard library). Loads `libasmie.so`
 (Linux/BSD), `libasmie.dylib` (macOS), or `libasmie.dll` / `asmie.dll` (Windows).
@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "AsmieError",
     "CpuInfo",
@@ -36,11 +36,15 @@ __all__ = [
     "OpProfileEntry",
     "OpProfile",
     "NanoHeader",
+    "SpecStats",
+    "MelConfig",
+    "VisionConfig",
     "AsmieGrammar",
     "AsmieModel",
     "AsmieContext",
     "AsmieNanoModel",
     "AsmieNanoContext",
+    "AsmieLora",
     "load_library",
     "cpu_info",
     "detect_isa",
@@ -59,6 +63,22 @@ __all__ = [
     "nano_build_demo_blob",
     "nano_argmax",
     "nano_sample",
+    "frontier_backend_name",
+    "fwht",
+    "turboquant_packed_bytes",
+    "turboquant_pack_3bit",
+    "turboquant_dot_3bit",
+    "turboquant_unpack_3bit",
+    "quantize_row_mxfp4",
+    "dequantize_row_mxfp4",
+    "vec_dot_mxfp4_f32",
+    "gemv_mxfp4_f32",
+    "deltanet_step",
+    "audio_mel_frames",
+    "audio_mel_spectrogram",
+    "audio_mel_spectrogram_pcm16",
+    "vision_patch_embed",
+    "linear_project",
     "generate",
     # Status codes
     "OK",
@@ -95,6 +115,7 @@ __all__ = [
     "DTYPE_TQ1_0",
     "DTYPE_TQ2_0",
     "DTYPE_I8",
+    "DTYPE_MXFP4",
     "SPEC_NONE",
     "SPEC_NGRAM",
     "SPEC_LAYERSKIP",
@@ -106,6 +127,11 @@ __all__ = [
     "FILE_FLAG_HAS_SHA256",
     "CTX_FLAG_ZEROIZE_ON_FREE",
     "CTX_FLAG_PROFILE",
+    "CTX_FLAG_TURBOQUANT_KV",
+    "KV_TURBOQUANT",
+    "LORA_MAGIC",
+    "LORA_FLAG_HAS_SHA256",
+    "PREFIX_MAGIC",
     "GRAMMAR_NONE",
     "GRAMMAR_JSON",
     "GRAMMAR_ENUM",
@@ -132,7 +158,7 @@ __all__ = [
 ]
 
 # ============================================================================
-# 1. Frozen ABI Constants (Synced with include/asmie/*.h v0.3.0)
+# 1. Frozen ABI Constants (Synced with include/asmie/*.h v0.4.0)
 # ============================================================================
 
 OK = 0
@@ -175,6 +201,34 @@ DTYPE_I8 = 13
 DTYPE_I16 = 14
 DTYPE_I32 = 15
 DTYPE_U8 = 16
+DTYPE_MXFP4 = 17
+QK_MXFP4 = 32
+MXFP4_BLOCK_BYTES = 17
+
+# 2026 Frontier architectures, layer types & KV modes (v0.4.0)
+ARCH_QWEN3_NEXT = 12
+ARCH_LLAMA4 = 13
+ARCH_GEMMA3 = 14
+LAYER_GATED_DELTANET = 5
+KV_TURBOQUANT = 5
+LAYER_FLAG_NOPE = 1 << 0
+LAYER_FLAG_QK_NORM = 1 << 1
+LAYER_FLAG_ATTN_OUT_GATE = 1 << 2
+LAYER_FLAG_SLIDING_WINDOW = 1 << 3
+
+# LoRA (.asml) & Radix Prefix (ASPX) constants (v0.4.0)
+LORA_MAGIC = 0x4C4D5341
+LORA_VERSION = 1
+LORA_FLAG_HAS_SHA256 = 1 << 0
+LORA_TARGET_WQ = 1 << 0
+LORA_TARGET_WK = 1 << 1
+LORA_TARGET_WV = 1 << 2
+LORA_TARGET_WO = 1 << 3
+LORA_TARGET_WGATE = 1 << 4
+LORA_TARGET_WUP = 1 << 5
+LORA_TARGET_WDOWN = 1 << 6
+PREFIX_MAGIC = 0x58505341
+PREFIX_VERSION = 1
 
 # asmie_spec_mode_t
 SPEC_NONE = 0
@@ -191,6 +245,7 @@ GRAMMAR_MAX_DEPTH = 32
 # asmie_ctx_params_t.flags
 CTX_FLAG_ZEROIZE_ON_FREE = 1 << 0
 CTX_FLAG_PROFILE = 1 << 1
+CTX_FLAG_TURBOQUANT_KV = 1 << 2
 
 # asmie_io_flags
 IO_FLAG_READONLY = 1 << 0
@@ -282,6 +337,7 @@ _DTYPE_BY_NAME = {
     "q6_k": DTYPE_Q6_K,
     "tq1_58": DTYPE_TQ1_58,
     "i8": DTYPE_I8,
+    "mxfp4": DTYPE_MXFP4,
 }
 
 _SPEC_BY_NAME = {
@@ -293,7 +349,7 @@ _SPEC_BY_NAME = {
 }
 
 # ============================================================================
-# 2. Exact C Struct Mirrors (ABI-Verified Against include/asmie/*.h v0.3.0)
+# 2. Exact C Struct Mirrors (ABI-Verified Against include/asmie/*.h v0.4.0)
 # ============================================================================
 
 _ASMIE_TOKEN_CB = ctypes.CFUNCTYPE(
@@ -663,6 +719,77 @@ class _CAsmieCtx(ctypes.Structure):
         ("op_profile", _CAsmieOpProfile),
         ("last_embedding", ctypes.POINTER(ctypes.c_float)),
         ("has_embedding", ctypes.c_uint32),
+        ("turboquant_seed", ctypes.c_uint32),
+        ("attached_lora", ctypes.c_void_p),
+        ("deltanet_state", ctypes.POINTER(ctypes.c_float)),
+        ("deltanet_state_floats", ctypes.c_uint32),
+    ]
+
+
+class _CAsmieLoraLayer(ctypes.Structure):
+    _fields_ = [
+        ("wq_a", ctypes.POINTER(ctypes.c_float)),
+        ("wq_b", ctypes.POINTER(ctypes.c_float)),
+        ("wk_a", ctypes.POINTER(ctypes.c_float)),
+        ("wk_b", ctypes.POINTER(ctypes.c_float)),
+        ("wv_a", ctypes.POINTER(ctypes.c_float)),
+        ("wv_b", ctypes.POINTER(ctypes.c_float)),
+        ("wo_a", ctypes.POINTER(ctypes.c_float)),
+        ("wo_b", ctypes.POINTER(ctypes.c_float)),
+        ("w_gate_a", ctypes.POINTER(ctypes.c_float)),
+        ("w_gate_b", ctypes.POINTER(ctypes.c_float)),
+        ("w_up_a", ctypes.POINTER(ctypes.c_float)),
+        ("w_up_b", ctypes.POINTER(ctypes.c_float)),
+        ("w_down_a", ctypes.POINTER(ctypes.c_float)),
+        ("w_down_b", ctypes.POINTER(ctypes.c_float)),
+    ]
+
+
+class _CAsmieLora(ctypes.Structure):
+    _fields_ = [
+        ("n_layers", ctypes.c_uint32),
+        ("rank", ctypes.c_uint32),
+        ("alpha", ctypes.c_float),
+        ("scale", ctypes.c_float),
+        ("hidden_size", ctypes.c_uint32),
+        ("kv_dim", ctypes.c_uint32),
+        ("ffn_dim", ctypes.c_uint32),
+        ("layers", ctypes.POINTER(_CAsmieLoraLayer)),
+        ("blob_alloc", ctypes.c_void_p),
+        ("blob_bytes", ctypes.c_size_t),
+        ("sha256", ctypes.c_uint8 * 32),
+    ]
+
+
+class _CAsmieSpecStats(ctypes.Structure):
+    _fields_ = [
+        ("total_drafted", ctypes.c_uint64),
+        ("total_accepted", ctypes.c_uint64),
+        ("verify_steps", ctypes.c_uint64),
+        ("total_generated", ctypes.c_uint64),
+        ("elapsed_ns", ctypes.c_uint64),
+    ]
+
+
+class _CAsmieMelConfig(ctypes.Structure):
+    _fields_ = [
+        ("sample_rate", ctypes.c_uint32),
+        ("n_fft", ctypes.c_uint32),
+        ("hop_length", ctypes.c_uint32),
+        ("n_mels", ctypes.c_uint32),
+        ("f_min", ctypes.c_float),
+        ("f_max", ctypes.c_float),
+    ]
+
+
+class _CAsmieVisionConfig(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_uint32),
+        ("height", ctypes.c_uint32),
+        ("patch_size", ctypes.c_uint32),
+        ("embed_dim", ctypes.c_uint32),
+        ("mean", ctypes.c_float * 3),
+        ("std", ctypes.c_float * 3),
     ]
 
 
@@ -1039,6 +1166,241 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.asmie_nano_backend_name.argtypes = []
         lib.asmie_nano_backend_name.restype = ctypes.c_char_p
 
+    # ASMIE v0.4.0 Frontier & Multimodal APIs (27 symbols)
+    if hasattr(lib, "asmie_fwht_f32"):
+        lib.asmie_fwht_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint64,
+        ]
+        lib.asmie_fwht_f32.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_turboquant_packed_bytes"):
+        lib.asmie_turboquant_packed_bytes.argtypes = [ctypes.c_uint32]
+        lib.asmie_turboquant_packed_bytes.restype = ctypes.c_uint32
+
+    if hasattr(lib, "asmie_turboquant_pack_3bit"):
+        lib.asmie_turboquant_pack_3bit.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_pack_3bit.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_turboquant_dot_3bit"):
+        lib.asmie_turboquant_dot_3bit.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_dot_3bit.restype = ctypes.c_float
+
+    if hasattr(lib, "asmie_turboquant_unpack_3bit"):
+        lib.asmie_turboquant_unpack_3bit.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_unpack_3bit.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_quantize_row_mxfp4"):
+        lib.asmie_quantize_row_mxfp4.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        lib.asmie_quantize_row_mxfp4.restype = None
+
+    if hasattr(lib, "asmie_dequantize_row_mxfp4"):
+        lib.asmie_dequantize_row_mxfp4.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.asmie_dequantize_row_mxfp4.restype = None
+
+    if hasattr(lib, "asmie_vec_dot_mxfp4_f32"):
+        lib.asmie_vec_dot_mxfp4_f32.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+        ]
+        lib.asmie_vec_dot_mxfp4_f32.restype = ctypes.c_float
+
+    if hasattr(lib, "asmie_gemv_mxfp4_f32"):
+        lib.asmie_gemv_mxfp4_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+        ]
+        lib.asmie_gemv_mxfp4_f32.restype = None
+
+    if hasattr(lib, "asmie_deltanet_step_f32"):
+        lib.asmie_deltanet_step_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_float,
+            ctypes.c_float,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_deltanet_step_f32.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_lora_init"):
+        lib.asmie_lora_init.argtypes = [
+            ctypes.POINTER(_CAsmieLora),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_float,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CAsmieLoraLayer),
+        ]
+        lib.asmie_lora_init.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_lora_export_file"):
+        lib.asmie_lora_export_file.argtypes = [
+            ctypes.POINTER(_CAsmieLora),
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_lora_export_file.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_lora_load_file"):
+        lib.asmie_lora_load_file.argtypes = [
+            ctypes.POINTER(_CAsmieLora),
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_uint8),
+        ]
+        lib.asmie_lora_load_file.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_lora_free"):
+        lib.asmie_lora_free.argtypes = [ctypes.POINTER(_CAsmieLora)]
+        lib.asmie_lora_free.restype = None
+
+    if hasattr(lib, "asmie_ctx_attach_lora"):
+        lib.asmie_ctx_attach_lora.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(_CAsmieLora),
+        ]
+        lib.asmie_ctx_attach_lora.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_ctx_detach_lora"):
+        lib.asmie_ctx_detach_lora.argtypes = [ctypes.POINTER(_CAsmieCtx)]
+        lib.asmie_ctx_detach_lora.restype = None
+
+    if hasattr(lib, "asmie_ctx_prefix_size"):
+        lib.asmie_ctx_prefix_size.argtypes = [ctypes.POINTER(_CAsmieCtx)]
+        lib.asmie_ctx_prefix_size.restype = ctypes.c_size_t
+
+    if hasattr(lib, "asmie_ctx_prefix_save"):
+        lib.asmie_ctx_prefix_save.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.asmie_ctx_prefix_save.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_ctx_prefix_restore"):
+        lib.asmie_ctx_prefix_restore.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_size_t,
+        ]
+        lib.asmie_ctx_prefix_restore.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_generate_speculative_ngram"):
+        lib.asmie_generate_speculative_ngram.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CAsmieSamplerConfig),
+            _ASMIE_TOKEN_CB,
+            ctypes.c_void_p,
+            ctypes.POINTER(_CAsmieSpecStats),
+        ]
+        lib.asmie_generate_speculative_ngram.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_eval_embedding"):
+        lib.asmie_eval_embedding.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.asmie_eval_embedding.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_frontier_backend_name"):
+        lib.asmie_frontier_backend_name.argtypes = []
+        lib.asmie_frontier_backend_name.restype = ctypes.c_char_p
+
+    if hasattr(lib, "asmie_audio_mel_frames"):
+        lib.asmie_audio_mel_frames.argtypes = [
+            ctypes.c_size_t,
+            ctypes.POINTER(_CAsmieMelConfig),
+        ]
+        lib.asmie_audio_mel_frames.restype = ctypes.c_uint32
+
+    if hasattr(lib, "asmie_audio_mel_spectrogram"):
+        lib.asmie_audio_mel_spectrogram.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(_CAsmieMelConfig),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.asmie_audio_mel_spectrogram.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_audio_mel_spectrogram_pcm16"):
+        lib.asmie_audio_mel_spectrogram_pcm16.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_int16),
+            ctypes.c_size_t,
+            ctypes.POINTER(_CAsmieMelConfig),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.asmie_audio_mel_spectrogram_pcm16.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_vision_patch_embed"):
+        lib.asmie_vision_patch_embed.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CAsmieVisionConfig),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.asmie_vision_patch_embed.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_linear_project_f32"):
+        lib.asmie_linear_project_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_linear_project_f32.restype = ctypes.c_int
+
     # Forward & Generation
     lib.asmie_eval_token.argtypes = [
         ctypes.POINTER(_CAsmieCtx),
@@ -1303,6 +1665,55 @@ class NanoHeader:
             reserved=int(raw.reserved),
             data_bytes=int(raw.data_bytes),
             crc32=int(raw.crc32),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class SpecStats:
+    total_drafted: int
+    total_accepted: int
+    verify_steps: int
+    total_generated: int
+    elapsed_ns: int
+
+
+@dataclasses.dataclass(frozen=True)
+class MelConfig:
+    sample_rate: int = 16000
+    n_fft: int = 512
+    hop_length: int = 160
+    n_mels: int = 80
+    f_min: float = 0.0
+    f_max: float = 0.0
+
+    def to_c(self) -> _CAsmieMelConfig:
+        return _CAsmieMelConfig(
+            sample_rate=int(self.sample_rate),
+            n_fft=int(self.n_fft),
+            hop_length=int(self.hop_length),
+            n_mels=int(self.n_mels),
+            f_min=float(self.f_min),
+            f_max=float(self.f_max),
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class VisionConfig:
+    width: int
+    height: int
+    patch_size: int
+    embed_dim: int
+    mean: Tuple[float, float, float] = (0.5, 0.5, 0.5)
+    std: Tuple[float, float, float] = (0.5, 0.5, 0.5)
+
+    def to_c(self) -> _CAsmieVisionConfig:
+        return _CAsmieVisionConfig(
+            width=int(self.width),
+            height=int(self.height),
+            patch_size=int(self.patch_size),
+            embed_dim=int(self.embed_dim),
+            mean=(ctypes.c_float * 3)(*self.mean),
+            std=(ctypes.c_float * 3)(*self.std),
         )
 
 
@@ -1783,6 +2194,7 @@ class AsmieContext:
         stream_buf_bytes: int = 0,
         zeroize_on_free: bool = False,
         profile: bool = False,
+        turboquant_kv: bool = False,
         speculative: Union[int, str] = SPEC_NONE,
         spec_draft_k: int = 4,
         spec_exit_layer: int = 0,
@@ -1809,6 +2221,8 @@ class AsmieContext:
             ctx_flags |= CTX_FLAG_ZEROIZE_ON_FREE
         if profile:
             ctx_flags |= CTX_FLAG_PROFILE
+        if turboquant_kv:
+            ctx_flags |= CTX_FLAG_TURBOQUANT_KV
         params.flags = ctx_flags
         params.spec.mode = _resolve_spec(speculative)
         params.spec.draft_k = int(spec_draft_k)
@@ -2117,6 +2531,118 @@ class AsmieContext:
         _check(self._lib, st, "asmie_generate_tokens")
         return [int(out_arr[i]) for i in range(n_gen.value)]
 
+    def attach_lora(self, lora: "AsmieLora") -> None:
+        self._ensure_open()
+        lora._ensure_open()
+        st = self._lib.asmie_ctx_attach_lora(self._ctx_ptr, ctypes.byref(lora._lora))
+        _check(self._lib, st, "asmie_ctx_attach_lora")
+        self._attached_lora = lora
+
+    def detach_lora(self) -> None:
+        self._ensure_open()
+        self._lib.asmie_ctx_detach_lora(self._ctx_ptr)
+        self._attached_lora = None
+
+    def prefix_size(self) -> int:
+        self._ensure_open()
+        return int(self._lib.asmie_ctx_prefix_size(self._ctx_ptr))
+
+    def prefix_save(self) -> bytes:
+        self._ensure_open()
+        cap = self.prefix_size()
+        if cap == 0:
+            raise AsmieError(ERR_STATE, "asmie_ctx_prefix_size returned 0")
+        buf = (ctypes.c_uint8 * cap)()
+        written = ctypes.c_size_t(0)
+        st = self._lib.asmie_ctx_prefix_save(
+            self._ctx_ptr, buf, cap, ctypes.byref(written)
+        )
+        _check(self._lib, st, "asmie_ctx_prefix_save")
+        return bytes(buf[: written.value])
+
+    def prefix_restore(self, blob: Union[bytes, bytearray, memoryview]) -> None:
+        self._ensure_open()
+        raw = bytes(blob)
+        arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+        st = self._lib.asmie_ctx_prefix_restore(self._ctx_ptr, arr, len(raw))
+        _check(self._lib, st, "asmie_ctx_prefix_restore")
+
+    def eval_embedding(self, emb_vec: Sequence[float], pos: int) -> List[float]:
+        self._ensure_open()
+        dim = len(emb_vec)
+        arr = (ctypes.c_float * dim)(*(float(v) for v in emb_vec))
+        vocab = self._model.vocab_size
+        out = (ctypes.c_float * vocab)()
+        st = self._lib.asmie_eval_embedding(self._ctx_ptr, arr, dim, int(pos), out)
+        _check(self._lib, st, "asmie_eval_embedding")
+        return [float(out[i]) for i in range(vocab)]
+
+    def generate_speculative_ngram(
+        self,
+        prompt_tokens: Sequence[int],
+        *,
+        max_tokens: int = 64,
+        ngram_len: int = 3,
+        draft_k: int = 4,
+        temperature: float = 0.0,
+        seed: int = 42,
+        on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
+    ) -> Tuple[List[int], SpecStats]:
+        self._ensure_open()
+        n_prompt = len(prompt_tokens)
+        in_arr = (
+            (ctypes.c_int32 * n_prompt)(*(int(t) for t in prompt_tokens))
+            if n_prompt > 0
+            else (ctypes.c_int32 * 1)(0)
+        )
+        emitted: List[int] = []
+        cb_error: List[BaseException] = []
+
+        @_ASMIE_TOKEN_CB
+        def _cb(token_id: int, piece_ptr: int, piece_len: int, _uctx: int) -> int:
+            try:
+                emitted.append(int(token_id))
+                if on_token is not None:
+                    raw_b = (
+                        ctypes.string_at(piece_ptr, piece_len)
+                        if piece_ptr and piece_len > 0
+                        else b""
+                    )
+                    if on_token(int(token_id), raw_b.decode("utf-8", errors="replace")) is False:
+                        return 1
+                return 0
+            except BaseException as exc:
+                cb_error.append(exc)
+                return 1
+
+        gp = self._lib.asmie_gen_default_params()
+        gp.sampler.temperature = float(temperature)
+        gp.sampler.seed = int(seed)
+        c_stats = _CAsmieSpecStats()
+        st = self._lib.asmie_generate_speculative_ngram(
+            self._ctx_ptr,
+            in_arr,
+            n_prompt,
+            int(max_tokens),
+            int(ngram_len),
+            int(draft_k),
+            ctypes.byref(gp.sampler),
+            _cb,
+            None,
+            ctypes.byref(c_stats),
+        )
+        if cb_error:
+            raise cb_error[0]
+        _check(self._lib, st, "asmie_generate_speculative_ngram")
+        stats = SpecStats(
+            total_drafted=int(c_stats.total_drafted),
+            total_accepted=int(c_stats.total_accepted),
+            verify_steps=int(c_stats.verify_steps),
+            total_generated=int(c_stats.total_generated),
+            elapsed_ns=int(c_stats.elapsed_ns),
+        )
+        return (emitted, stats)
+
 
 # ============================================================================
 # 6. ASMIE-NANO Pure Fixed-Point Zero-Float Tiny-LLM Wrapper (v0.3.0)
@@ -2316,6 +2842,343 @@ class AsmieNanoContext:
     @property
     def sram_bytes(self) -> int:
         return int(self._ctx.sram_bytes)
+
+
+# ============================================================================
+# 7. ASMIE v0.4.0 Frontier (FWHT, TurboQuant, MXFP4, DeltaNet, LoRA) & Multimodal
+# ============================================================================
+
+
+def frontier_backend_name(lib: Optional[ctypes.CDLL] = None) -> str:
+    """Return active v0.4.0 frontier SIMD acceleration tier label."""
+    c = lib or load_library()
+    raw = c.asmie_frontier_backend_name()
+    return raw.decode("utf-8", errors="replace") if raw else "unknown"
+
+
+def fwht(
+    vec: Sequence[float], *, seed: int = 0, lib: Optional[ctypes.CDLL] = None
+) -> List[float]:
+    """Run in-place orthonormal randomized Fast Walsh-Hadamard Transform on a copy of `vec`."""
+    c = lib or load_library()
+    n = len(vec)
+    arr = (ctypes.c_float * n)(*(float(v) for v in vec))
+    st = c.asmie_fwht_f32(arr, n, int(seed))
+    _check(c, st, "asmie_fwht_f32")
+    return [float(arr[i]) for i in range(n)]
+
+
+def turboquant_packed_bytes(d: int, lib: Optional[ctypes.CDLL] = None) -> int:
+    c = lib or load_library()
+    return int(c.asmie_turboquant_packed_bytes(int(d)))
+
+
+def turboquant_pack_3bit(
+    src_rotated: Sequence[float], lib: Optional[ctypes.CDLL] = None
+) -> bytes:
+    c = lib or load_library()
+    d = len(src_rotated)
+    nbytes = turboquant_packed_bytes(d, c)
+    src = (ctypes.c_float * d)(*(float(v) for v in src_rotated))
+    dst = (ctypes.c_uint8 * nbytes)()
+    st = c.asmie_turboquant_pack_3bit(dst, src, d)
+    _check(c, st, "asmie_turboquant_pack_3bit")
+    return bytes(dst)
+
+
+def turboquant_dot_3bit(
+    q_rotated: Sequence[float],
+    k_packed: Union[bytes, bytearray, memoryview],
+    lib: Optional[ctypes.CDLL] = None,
+) -> float:
+    c = lib or load_library()
+    d = len(q_rotated)
+    q_arr = (ctypes.c_float * d)(*(float(v) for v in q_rotated))
+    raw = bytes(k_packed)
+    k_arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    return float(c.asmie_turboquant_dot_3bit(q_arr, k_arr, d))
+
+
+def turboquant_unpack_3bit(
+    packed: Union[bytes, bytearray, memoryview],
+    d: int,
+    lib: Optional[ctypes.CDLL] = None,
+) -> List[float]:
+    c = lib or load_library()
+    raw = bytes(packed)
+    src = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    dst = (ctypes.c_float * int(d))()
+    st = c.asmie_turboquant_unpack_3bit(dst, src, int(d))
+    _check(c, st, "asmie_turboquant_unpack_3bit")
+    return [float(dst[i]) for i in range(int(d))]
+
+
+def quantize_row_mxfp4(
+    src: Sequence[float], lib: Optional[ctypes.CDLL] = None
+) -> bytes:
+    c = lib or load_library()
+    n = len(src)
+    n_blocks = (n + QK_MXFP4 - 1) // QK_MXFP4
+    in_arr = (ctypes.c_float * n)(*(float(v) for v in src))
+    out_buf = (ctypes.c_uint8 * (n_blocks * MXFP4_BLOCK_BYTES))()
+    c.asmie_quantize_row_mxfp4(out_buf, in_arr, n)
+    return bytes(out_buf)
+
+
+def dequantize_row_mxfp4(
+    src_mxfp4: Union[bytes, bytearray, memoryview],
+    n: int,
+    lib: Optional[ctypes.CDLL] = None,
+) -> List[float]:
+    c = lib or load_library()
+    raw = bytes(src_mxfp4)
+    in_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    out_arr = (ctypes.c_float * int(n))()
+    c.asmie_dequantize_row_mxfp4(out_arr, in_buf, int(n))
+    return [float(out_arr[i]) for i in range(int(n))]
+
+
+def vec_dot_mxfp4_f32(
+    w_mxfp4: Union[bytes, bytearray, memoryview],
+    x: Sequence[float],
+    lib: Optional[ctypes.CDLL] = None,
+) -> float:
+    c = lib or load_library()
+    raw = bytes(w_mxfp4)
+    w_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    k = len(x)
+    x_arr = (ctypes.c_float * k)(*(float(v) for v in x))
+    return float(c.asmie_vec_dot_mxfp4_f32(w_buf, x_arr, k))
+
+
+def gemv_mxfp4_f32(
+    w_mxfp4: Union[bytes, bytearray, memoryview],
+    x: Sequence[float],
+    m: int,
+    lib: Optional[ctypes.CDLL] = None,
+) -> List[float]:
+    c = lib or load_library()
+    raw = bytes(w_mxfp4)
+    w_buf = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    k = len(x)
+    x_arr = (ctypes.c_float * k)(*(float(v) for v in x))
+    y_arr = (ctypes.c_float * int(m))()
+    c.asmie_gemv_mxfp4_f32(y_arr, w_buf, x_arr, int(m), k)
+    return [float(y_arr[i]) for i in range(int(m))]
+
+
+def deltanet_step(
+    state: Sequence[float],
+    q: Sequence[float],
+    k: Sequence[float],
+    v: Sequence[float],
+    *,
+    alpha: float,
+    beta: float,
+    d_k: int,
+    d_v: int,
+    gate: Optional[Sequence[float]] = None,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[List[float], List[float]]:
+    """Run one Gated DeltaNet recurrent step. Returns (out[d_v], updated_state[d_k*d_v])."""
+    c = lib or load_library()
+    s_arr = (ctypes.c_float * (int(d_k) * int(d_v)))(*(float(val) for val in state))
+    q_arr = (ctypes.c_float * int(d_k))(*(float(val) for val in q))
+    k_arr = (ctypes.c_float * int(d_k))(*(float(val) for val in k))
+    v_arr = (ctypes.c_float * int(d_v))(*(float(val) for val in v))
+    g_arr = (
+        (ctypes.c_float * int(d_v))(*(float(val) for val in gate))
+        if gate is not None
+        else None
+    )
+    out_arr = (ctypes.c_float * int(d_v))()
+    st = c.asmie_deltanet_step_f32(
+        out_arr, s_arr, q_arr, k_arr, v_arr, g_arr, float(alpha), float(beta), int(d_k), int(d_v)
+    )
+    _check(c, st, "asmie_deltanet_step_f32")
+    return ([float(out_arr[i]) for i in range(int(d_v))], [float(s_arr[i]) for i in range(int(d_k) * int(d_v))])
+
+
+class AsmieLora:
+    """Zero-malloc runtime hot-swappable LoRA (.asml) adapter handle."""
+
+    def __init__(
+        self,
+        path: Union[str, os.PathLike],
+        *,
+        expected_sha256: Optional[Union[str, bytes, bytearray]] = None,
+        lib_path: Optional[Union[str, os.PathLike]] = None,
+    ) -> None:
+        self._lib = load_library(lib_path)
+        self._lora = _CAsmieLora()
+        self._closed = True
+        exp_ptr = None
+        if expected_sha256 is not None:
+            raw = _parse_sha256_digest(expected_sha256)
+            exp_arr = (ctypes.c_uint8 * 32)(*raw)
+            exp_ptr = exp_arr
+        st = self._lib.asmie_lora_load_file(
+            ctypes.byref(self._lora), os.fsencode(str(path)), exp_ptr
+        )
+        _check(self._lib, st, f"asmie_lora_load_file({path})")
+        self._closed = False
+
+    def __enter__(self) -> "AsmieLora":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not getattr(self, "_closed", True):
+            self._lib.asmie_lora_free(ctypes.byref(self._lora))
+            self._closed = True
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieLora is closed")
+
+    def export_file(
+        self, path: Union[str, os.PathLike], *, flags: int = LORA_FLAG_HAS_SHA256
+    ) -> None:
+        self._ensure_open()
+        st = self._lib.asmie_lora_export_file(
+            ctypes.byref(self._lora), os.fsencode(str(path)), int(flags)
+        )
+        _check(self._lib, st, "asmie_lora_export_file")
+
+    @property
+    def rank(self) -> int:
+        self._ensure_open()
+        return int(self._lora.rank)
+
+    @property
+    def n_layers(self) -> int:
+        self._ensure_open()
+        return int(self._lora.n_layers)
+
+    @property
+    def sha256_hex(self) -> str:
+        self._ensure_open()
+        return bytes(self._lora.sha256).hex()
+
+
+def audio_mel_frames(
+    n_samples: int, cfg: MelConfig, lib: Optional[ctypes.CDLL] = None
+) -> int:
+    c = lib or load_library()
+    c_cfg = cfg.to_c()
+    return int(c.asmie_audio_mel_frames(int(n_samples), ctypes.byref(c_cfg)))
+
+
+def audio_mel_spectrogram(
+    pcm_f32: Sequence[float], cfg: MelConfig, lib: Optional[ctypes.CDLL] = None
+) -> Tuple[List[float], int]:
+    c = lib or load_library()
+    c_cfg = cfg.to_c()
+    n = len(pcm_f32)
+    frames = int(c.asmie_audio_mel_frames(n, ctypes.byref(c_cfg)))
+    if frames == 0:
+        return ([], 0)
+    out_len = frames * cfg.n_mels
+    out_arr = (ctypes.c_float * out_len)()
+    in_arr = (ctypes.c_float * n)(*(float(v) for v in pcm_f32))
+    got_frames = ctypes.c_uint32(0)
+    st = c.asmie_audio_mel_spectrogram(
+        out_arr, out_len, in_arr, n, ctypes.byref(c_cfg), ctypes.byref(got_frames)
+    )
+    _check(c, st, "asmie_audio_mel_spectrogram")
+    return ([float(out_arr[i]) for i in range(int(got_frames.value) * cfg.n_mels)], int(got_frames.value))
+
+
+def audio_mel_spectrogram_pcm16(
+    pcm16: Sequence[int], cfg: MelConfig, lib: Optional[ctypes.CDLL] = None
+) -> Tuple[List[float], int]:
+    c = lib or load_library()
+    c_cfg = cfg.to_c()
+    n = len(pcm16)
+    frames = int(c.asmie_audio_mel_frames(n, ctypes.byref(c_cfg)))
+    if frames == 0:
+        return ([], 0)
+    out_len = frames * cfg.n_mels
+    out_arr = (ctypes.c_float * out_len)()
+    in_arr = (ctypes.c_int16 * n)(*(int(v) for v in pcm16))
+    got_frames = ctypes.c_uint32(0)
+    st = c.asmie_audio_mel_spectrogram_pcm16(
+        out_arr, out_len, in_arr, n, ctypes.byref(c_cfg), ctypes.byref(got_frames)
+    )
+    _check(c, st, "asmie_audio_mel_spectrogram_pcm16")
+    return ([float(out_arr[i]) for i in range(int(got_frames.value) * cfg.n_mels)], int(got_frames.value))
+
+
+def vision_patch_embed(
+    rgb888: Union[bytes, bytearray, memoryview],
+    src_w: int,
+    src_h: int,
+    cfg: VisionConfig,
+    proj_w: Sequence[float],
+    proj_b: Optional[Sequence[float]] = None,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[List[float], int]:
+    c = lib or load_library()
+    c_cfg = cfg.to_c()
+    n_patches = (cfg.width // cfg.patch_size) * (cfg.height // cfg.patch_size)
+    out_len = n_patches * cfg.embed_dim
+    out_arr = (ctypes.c_float * out_len)()
+    raw = bytes(rgb888)
+    rgb_arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    pw_arr = (ctypes.c_float * len(proj_w))(*(float(v) for v in proj_w))
+    pb_arr = (
+        (ctypes.c_float * len(proj_b))(*(float(v) for v in proj_b))
+        if proj_b is not None
+        else None
+    )
+    got_patches = ctypes.c_uint32(0)
+    st = c.asmie_vision_patch_embed(
+        out_arr,
+        out_len,
+        rgb_arr,
+        int(src_w),
+        int(src_h),
+        ctypes.byref(c_cfg),
+        pw_arr,
+        pb_arr,
+        ctypes.byref(got_patches),
+    )
+    _check(c, st, "asmie_vision_patch_embed")
+    return ([float(out_arr[i]) for i in range(int(got_patches.value) * cfg.embed_dim)], int(got_patches.value))
+
+
+def linear_project(
+    inp: Sequence[float],
+    weight: Sequence[float],
+    *,
+    n_tokens: int,
+    in_dim: int,
+    out_dim: int,
+    bias: Optional[Sequence[float]] = None,
+    lib: Optional[ctypes.CDLL] = None,
+) -> List[float]:
+    c = lib or load_library()
+    in_arr = (ctypes.c_float * (int(n_tokens) * int(in_dim)))(*(float(v) for v in inp))
+    w_arr = (ctypes.c_float * (int(out_dim) * int(in_dim)))(*(float(v) for v in weight))
+    b_arr = (
+        (ctypes.c_float * int(out_dim))(*(float(v) for v in bias))
+        if bias is not None
+        else None
+    )
+    out_arr = (ctypes.c_float * (int(n_tokens) * int(out_dim)))()
+    st = c.asmie_linear_project_f32(
+        out_arr, in_arr, w_arr, b_arr, int(n_tokens), int(in_dim), int(out_dim)
+    )
+    _check(c, st, "asmie_linear_project_f32")
+    return [float(out_arr[i]) for i in range(int(n_tokens) * int(out_dim))]
 
 
 def generate(

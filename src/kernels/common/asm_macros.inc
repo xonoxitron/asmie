@@ -1424,6 +1424,12 @@ L_\name:
 #define ASMIE_OFF_TQ2_0_QS              0
 #define ASMIE_OFF_TQ2_0_D              64
 
+/* OCP MX v1.0 MXFP4 microscaling block (32 weights, 17 bytes) */
+#define ASMIE_QK_MXFP4                 32
+#define ASMIE_SIZEOF_BLOCK_MXFP4       17
+#define ASMIE_OFF_MXFP4_E               0
+#define ASMIE_OFF_MXFP4_QS              1
+
 /* --- Enum Constants (synchronized with asmie_types.h & asmie_kernels.h) --- */
 #define ASMIE_DTYPE_VAL_F32            0
 #define ASMIE_DTYPE_VAL_F16            1
@@ -1439,6 +1445,7 @@ L_\name:
 #define ASMIE_DTYPE_VAL_TQ1_0         11
 #define ASMIE_DTYPE_VAL_TQ2_0         12
 #define ASMIE_DTYPE_VAL_I8            13
+#define ASMIE_DTYPE_VAL_MXFP4         17
 
 #define ASMIE_ROPE_MODE_LLAMA          0 /* Interleaved pairs (2i, 2i+1) */
 #define ASMIE_ROPE_MODE_NEOX           1 /* Split-half pairs (i, i + rot_dim/2) */

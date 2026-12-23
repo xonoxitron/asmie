@@ -1,6 +1,6 @@
 {
   "schema": "asmie-catalog-v1",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "tiers": {
     "nano-mcu": {
       "label": "Nano MCU (2 KB SRAM / 3 KB Flash)",
@@ -53,7 +53,7 @@
       "engine_profile": "native"
     },
     "server-moe": {
-      "label": "Server / Multi-Socket MoE (32 GB - 512 GB RAM)",
+      "label": "Server / Multi-Socket MoE (16 GB - 512 GB RAM)",
       "ram_budget_mb": 65536,
       "sram_budget_bytes": 0,
       "flash_budget_bytes": 0,
@@ -83,6 +83,7 @@
       "context_length": 32,
       "upstream_url": "builtin://nano-demo",
       "license": "MIT",
+      "features": ["zero-float", "xip-flash", "tq2-ternary"],
       "recommended_flags": ["--export-nano", "--emit-nano-header"],
       "speed_estimates": {
         "cortex_m0plus_48mhz": 18.0,
@@ -109,6 +110,7 @@
       "context_length": 64,
       "upstream_url": "builtin://mcu-micro-llm",
       "license": "MIT",
+      "features": ["xip-flash", "zero-malloc"],
       "recommended_flags": ["--dtype", "q4_0", "--sha256"],
       "speed_estimates": {
         "cortex_m0plus_48mhz": 4.2,
@@ -117,7 +119,7 @@
         "esp32_c3_rv32": 28.0,
         "x86_avx2_laptop": 54300.0
       },
-      "summary": "Full transformer micro-LLM in 42 KB XIP .asmie blob fitting Cortex-M4F (19.2 KB engine) and nRF9160/BG95/ESP32-C3 modems."
+      "summary": "Full transformer micro-LLM in 42 KB XIP .asmie blob fitting Cortex-M4F (19.3 KB engine) and nRF9160/BG95/ESP32-C3 modems."
     },
     {
       "id": "smollm2-135m-q4",
@@ -136,6 +138,7 @@
       "context_length": 8192,
       "upstream_url": "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct-GGUF/resolve/main/smollm2-135m-instruct-q4_k_m.gguf",
       "license": "Apache-2.0",
+      "features": ["gqa"],
       "recommended_flags": ["--dtype", "q4_0", "--sha256", "--json-mode"],
       "speed_estimates": {
         "pi_zero_2w_a53": 14.5,
@@ -162,6 +165,7 @@
       "context_length": 8192,
       "upstream_url": "https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct-GGUF/resolve/main/smollm2-360m-instruct-q4_k_m.gguf",
       "license": "Apache-2.0",
+      "features": ["gqa"],
       "recommended_flags": ["--sha256", "--sandbox"],
       "speed_estimates": {
         "pi_zero_2w_a53": 6.4,
@@ -172,30 +176,31 @@
       "summary": "Compact 360M instruct model balancing coherent local RAG summaries and 512 MB SBC memory budgets."
     },
     {
-      "id": "qwen2.5-0.5b-instruct-q4",
-      "name": "Qwen2.5 0.5B Instruct (Q4_K)",
-      "family": "qwen2.5",
-      "arch": "qwen2",
-      "params": "0.5B",
+      "id": "qwen3-0.6b-q4k",
+      "name": "Qwen3 0.6B (QK-Norm, Q4_K)",
+      "family": "qwen3",
+      "arch": "qwen3",
+      "params": "0.6B",
       "tier": "embedded-sbc",
-      "use_cases": ["chat", "code", "agent", "rag"],
+      "use_cases": ["chat", "code", "agent", "rag", "reasoning"],
       "format": "gguf",
       "quant": "Q4_K",
-      "ram_mb": 480,
+      "ram_mb": 520,
       "sram_bytes": 0,
       "flash_bytes": 0,
-      "disk_mb": 390,
+      "disk_mb": 420,
       "context_length": 32768,
-      "upstream_url": "https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "upstream_url": "https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf",
       "license": "Apache-2.0",
-      "recommended_flags": ["--sha256", "--json-mode"],
+      "features": ["qk-norm", "turboquant-kv", "thinking-mode"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--json-mode"],
       "speed_estimates": {
-        "pi_zero_2w_a53": 4.8,
-        "pi_5_a76": 26.0,
-        "x86_avx2_laptop": 74.0,
-        "apple_m_arm64": 108.0
+        "pi_zero_2w_a53": 4.4,
+        "pi_5_a76": 24.0,
+        "x86_avx2_laptop": 68.0,
+        "apple_m_arm64": 102.0
       },
-      "summary": "Strong 0.5B multilingual and JSON tool-calling model ideal for constrained SBCs and fast speculative drafting."
+      "summary": "2026 Qwen3 0.6B edge model with per-head QK-Norm, thinking/non-thinking modes, and 32K TurboQuant KV support."
     },
     {
       "id": "bitnet-b1.58-2b-4t-tq158",
@@ -214,6 +219,7 @@
       "context_length": 4096,
       "upstream_url": "https://huggingface.co/microsoft/bitnet-b1.58-2B-4T-gguf/resolve/main/ggml-model-i2_s.gguf",
       "license": "MIT",
+      "features": ["tq158-tmac-lut", "zero-float-mul"],
       "recommended_flags": ["--dtype", "tq1_58", "--sha256"],
       "speed_estimates": {
         "pi_5_a76": 19.5,
@@ -225,9 +231,9 @@
     },
     {
       "id": "gemma-3-1b-it-q4",
-      "name": "Gemma 3 1B Instruct (Q4_K)",
+      "name": "Gemma 3 1B Instruct (QK-Norm, Q4_K)",
       "family": "gemma3",
-      "arch": "gemma2",
+      "arch": "gemma3",
       "params": "1.0B",
       "tier": "laptop-edge",
       "use_cases": ["chat", "rag", "agent"],
@@ -240,13 +246,14 @@
       "context_length": 32768,
       "upstream_url": "https://huggingface.co/google/gemma-3-1b-it",
       "license": "Gemma",
-      "recommended_flags": ["--sha256", "--zeroize"],
+      "features": ["qk-norm", "sliding-window", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--zeroize"],
       "speed_estimates": {
         "pi_5_a76": 15.0,
         "x86_avx2_laptop": 46.0,
         "apple_m_arm64": 68.0
       },
-      "summary": "Long-context 1B edge assistant with sliding-window attention and logit softcapping supported natively by ASMIE FlashAttention."
+      "summary": "Long-context 1B edge assistant with QK-Norm, 5:1 sliding-window attention, and logit softcapping supported natively by ASMIE."
     },
     {
       "id": "llama-3.2-1b-instruct-q4",
@@ -265,7 +272,8 @@
       "context_length": 131072,
       "upstream_url": "https://huggingface.co/meta-llama/Llama-3.2-1B-Instruct",
       "license": "Llama-3.2",
-      "recommended_flags": ["--sha256", "--sandbox"],
+      "features": ["gqa", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--sandbox"],
       "speed_estimates": {
         "pi_5_a76": 13.0,
         "x86_avx2_laptop": 42.0,
@@ -290,7 +298,8 @@
       "context_length": 32768,
       "upstream_url": "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
       "license": "MIT",
-      "recommended_flags": ["--sha256", "--json-mode"],
+      "features": ["gqa", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--json-mode"],
       "speed_estimates": {
         "pi_5_a76": 10.5,
         "x86_avx2_laptop": 36.0,
@@ -315,13 +324,14 @@
       "context_length": 131072,
       "upstream_url": "https://huggingface.co/meta-llama/Llama-3.2-3B-Instruct",
       "license": "Llama-3.2",
-      "recommended_flags": ["--sha256", "--sandbox", "--zeroize"],
+      "features": ["gqa", "turboquant-kv", "lora-ready"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--sandbox", "--zeroize"],
       "speed_estimates": {
         "x86_avx2_laptop": 22.0,
         "x86_avx512_server": 48.0,
         "apple_m_arm64": 34.0
       },
-      "summary": "Balanced 3B workstation default with strong instruction following, structured JSON output, and multi-turn chat quality."
+      "summary": "Balanced 3B workstation default with strong instruction following, structured JSON output, and hot-swap LoRA support."
     },
     {
       "id": "phi-4-mini-3.8b-q4",
@@ -340,13 +350,40 @@
       "context_length": 131072,
       "upstream_url": "https://huggingface.co/microsoft/Phi-4-mini-instruct",
       "license": "MIT",
-      "recommended_flags": ["--sha256", "--json-mode", "--sandbox"],
+      "features": ["gqa", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--json-mode", "--sandbox"],
       "speed_estimates": {
         "x86_avx2_laptop": 18.5,
         "x86_avx512_server": 41.0,
         "apple_m_arm64": 29.0
       },
       "summary": "Dense 3.8B reasoning, function-calling, and coding model with 128K context window and MIT license."
+    },
+    {
+      "id": "gemma-3-4b-q4k",
+      "name": "Gemma 3 4B Instruct (QK-Norm + Vision, Q4_K)",
+      "family": "gemma3",
+      "arch": "gemma3",
+      "params": "4.3B",
+      "tier": "laptop-edge",
+      "use_cases": ["chat", "rag", "agent", "vision"],
+      "format": "gguf",
+      "quant": "Q4_K",
+      "ram_mb": 3400,
+      "sram_bytes": 0,
+      "flash_bytes": 0,
+      "disk_mb": 2750,
+      "context_length": 131072,
+      "upstream_url": "https://huggingface.co/google/gemma-3-4b-it",
+      "license": "Gemma",
+      "features": ["qk-norm", "vision-multimodal", "sliding-window", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--zeroize"],
+      "speed_estimates": {
+        "x86_avx2_laptop": 16.2,
+        "x86_avx512_server": 36.0,
+        "apple_m_arm64": 26.5
+      },
+      "summary": "Multimodal 4B edge model combining QK-Norm, 5:1 local/global sliding-window attention, 128K context, and RGB patch vision embeddings."
     },
     {
       "id": "qwen2.5-coder-7b-instruct-q4",
@@ -365,13 +402,91 @@
       "context_length": 32768,
       "upstream_url": "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
       "license": "Apache-2.0",
-      "recommended_flags": ["--sha256", "--sandbox", "--profile"],
+      "features": ["gqa", "turboquant-kv", "ngram-speculative"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--sandbox", "--profile"],
       "speed_estimates": {
         "x86_avx2_laptop": 10.5,
         "x86_avx512_server": 26.0,
         "apple_m_arm64": 18.0
       },
       "summary": "High-accuracy 7B local coding and MCP agent workhorse for 16 GB+ workstations and developer servers."
+    },
+    {
+      "id": "gpt-oss-20b-mxfp4",
+      "name": "gpt-oss 20B MoE (Native OCP MXFP4)",
+      "family": "gpt-oss",
+      "arch": "gpt_oss",
+      "params": "21B (3.6B active)",
+      "tier": "server-moe",
+      "use_cases": ["reasoning", "code", "agent", "chat"],
+      "format": "gguf",
+      "quant": "MXFP4",
+      "ram_mb": 13200,
+      "sram_bytes": 0,
+      "flash_bytes": 0,
+      "disk_mb": 11800,
+      "context_length": 131072,
+      "upstream_url": "https://huggingface.co/openai/gpt-oss-20b",
+      "license": "Apache-2.0",
+      "features": ["ocp-mxfp4", "moe", "turboquant-kv"],
+      "recommended_flags": ["--dtype", "mxfp4", "--kv-type", "turboquant", "--sha256"],
+      "speed_estimates": {
+        "x86_avx2_laptop": 24.0,
+        "x86_avx512_server": 58.0,
+        "apple_m_arm64": 38.0
+      },
+      "summary": "Open-weight 21B/3.6B-active MoE quantized natively in OCP MXFP4 (17B/32-elem E8M0+E2M1 blocks) fitting 16 GB laptops and servers."
+    },
+    {
+      "id": "qwen3-next-80b-a3b-q4k",
+      "name": "Qwen3-Next 80B-A3B (3:1 Gated DeltaNet + MoE, Q4_K)",
+      "family": "qwen3-next",
+      "arch": "qwen3_next",
+      "params": "80B (3B active)",
+      "tier": "server-moe",
+      "use_cases": ["reasoning", "code", "agent", "chat", "rag"],
+      "format": "gguf",
+      "quant": "Q4_K",
+      "ram_mb": 48000,
+      "sram_bytes": 0,
+      "flash_bytes": 0,
+      "disk_mb": 44500,
+      "context_length": 262144,
+      "upstream_url": "https://huggingface.co/Qwen/Qwen3-Next-80B-A3B-Instruct",
+      "license": "Apache-2.0",
+      "features": ["gated-deltanet", "qk-norm", "attn-out-gate", "moe", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--profile"],
+      "speed_estimates": {
+        "x86_avx2_laptop": 18.0,
+        "x86_avx512_server": 46.0,
+        "graviton4_sve2": 42.0
+      },
+      "summary": "Hybrid 3:1 Gated DeltaNet linear-attention + sparse 3B-active MoE architecture with O(1) recurrent state and 256K context."
+    },
+    {
+      "id": "llama-4-scout-17b-16e-q4k",
+      "name": "Llama 4 Scout 17B-16E (iRoPE + MoE + Vision, Q4_K)",
+      "family": "llama4",
+      "arch": "llama4",
+      "params": "109B (17B active, 16E)",
+      "tier": "server-moe",
+      "use_cases": ["chat", "code", "agent", "rag", "vision"],
+      "format": "gguf",
+      "quant": "Q4_K",
+      "ram_mb": 64000,
+      "sram_bytes": 0,
+      "flash_bytes": 0,
+      "disk_mb": 59000,
+      "context_length": 1048576,
+      "upstream_url": "https://huggingface.co/meta-llama/Llama-4-Scout-17B-16E-Instruct",
+      "license": "Llama-4",
+      "features": ["irope-nope", "qk-norm", "moe", "vision-multimodal", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--stream", "--sha256"],
+      "speed_estimates": {
+        "x86_avx512_server": 12.5,
+        "graviton4_sve2": 13.8
+      },
+      "summary": "Frontier 16-expert MoE combining interleaved NoPE (iRoPE) ultra-long context, QK-Norm, native vision embeddings, and TurboQuant KV."
     },
     {
       "id": "llama-3.3-70b-instruct-q4",
@@ -390,7 +505,8 @@
       "context_length": 131072,
       "upstream_url": "https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct",
       "license": "Llama-3.3",
-      "recommended_flags": ["--sha256", "--zeroize", "--sandbox"],
+      "features": ["gqa", "turboquant-kv"],
+      "recommended_flags": ["--kv-type", "turboquant", "--sha256", "--zeroize", "--sandbox"],
       "speed_estimates": {
         "x86_avx512_server": 4.8,
         "graviton4_sve2": 5.2
@@ -414,7 +530,8 @@
       "context_length": 131072,
       "upstream_url": "https://huggingface.co/deepseek-ai/DeepSeek-V3",
       "license": "MIT",
-      "recommended_flags": ["--stream", "--sha256", "--profile"],
+      "features": ["mla", "moe", "turboquant-kv"],
+      "recommended_flags": ["--stream", "--kv-type", "turboquant", "--sha256", "--profile"],
       "speed_estimates": {
         "x86_avx512_server": 6.5,
         "graviton4_sve2": 7.1

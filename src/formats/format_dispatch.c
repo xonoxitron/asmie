@@ -77,10 +77,10 @@ static void fmt_dtype_block_params(asmie_dtype_t dtype,
                                    uint32_t *block_shift_out,
                                    uint32_t *block_bytes_out) {
     static const uint8_t shifts[ASMIE_DTYPE_COUNT] = {
-        0U, 0U, 0U, 5U, 5U, 5U, 8U, 8U, 8U, 7U, 7U, 8U, 8U, 0U, 0U, 0U, 0U
+        0U, 0U, 0U, 5U, 5U, 5U, 8U, 8U, 8U, 7U, 7U, 8U, 8U, 0U, 0U, 0U, 0U, 5U
     };
     static const uint16_t bytes[ASMIE_DTYPE_COUNT] = {
-        4U, 2U, 2U, 34U, 18U, 20U, 144U, 210U, 292U, 34U, 34U, 54U, 66U, 1U, 2U, 4U, 1U
+        4U, 2U, 2U, 34U, 18U, 20U, 144U, 210U, 292U, 34U, 34U, 54U, 66U, 1U, 2U, 4U, 1U, 17U
     };
     if ((unsigned)dtype < (unsigned)ASMIE_DTYPE_COUNT) {
         *block_shift_out = (uint32_t)shifts[dtype];
@@ -688,14 +688,31 @@ asmie_arch_type_t fmt_arch_from_name(const char *name) {
         fmt_strcasecmp(name, "tinyllama") == 0) {
         return ASMIE_ARCH_LLAMA;
     }
+    if (fmt_strcasecmp(name, "qwen3") == 0 ||
+        fmt_strcasecmp(name, "qwen3moe") == 0 ||
+        fmt_strcasecmp(name, "qwen3_moe") == 0 ||
+        fmt_strcasecmp(name, "qwen3next") == 0 ||
+        fmt_strcasecmp(name, "qwen3_next") == 0 ||
+        fmt_strcasecmp(name, "qwen3-next") == 0) {
+        return ASMIE_ARCH_QWEN3_NEXT;
+    }
+    if (fmt_strcasecmp(name, "llama4") == 0 ||
+        fmt_strcasecmp(name, "llama-4") == 0 ||
+        fmt_strcasecmp(name, "llama4_scout") == 0 ||
+        fmt_strcasecmp(name, "llama4_maverick") == 0) {
+        return ASMIE_ARCH_LLAMA4;
+    }
+    if (fmt_strcasecmp(name, "gemma3") == 0 ||
+        fmt_strcasecmp(name, "gemma-3") == 0) {
+        return ASMIE_ARCH_GEMMA3;
+    }
     if (fmt_strcasecmp(name, "qwen2") == 0 ||
         fmt_strcasecmp(name, "qwen") == 0 ||
         fmt_strcasecmp(name, "qwen2_moe") == 0) {
         return ASMIE_ARCH_QWEN2;
     }
     if (fmt_strcasecmp(name, "gemma") == 0 ||
-        fmt_strcasecmp(name, "gemma2") == 0 ||
-        fmt_strcasecmp(name, "gemma3") == 0) {
+        fmt_strcasecmp(name, "gemma2") == 0) {
         return ASMIE_ARCH_GEMMA;
     }
     if (fmt_strcasecmp(name, "phi2") == 0 ||
@@ -715,7 +732,10 @@ asmie_arch_type_t fmt_arch_from_name(const char *name) {
         fmt_strcasecmp(name, "deepseek_v3") == 0) {
         return ASMIE_ARCH_DEEPSEEK_MLA;
     }
-    if (fmt_strcasecmp(name, "mixtral") == 0) {
+    if (fmt_strcasecmp(name, "mixtral") == 0 ||
+        fmt_strcasecmp(name, "gpt_oss") == 0 ||
+        fmt_strcasecmp(name, "gpt-oss") == 0 ||
+        fmt_strcasecmp(name, "gptoss") == 0) {
         return ASMIE_ARCH_MIXTRAL_MOE;
     }
     if (fmt_strcasecmp(name, "mamba") == 0 ||
@@ -738,7 +758,18 @@ void fmt_apply_arch_defaults(asmie_model_config_t *cfg, asmie_arch_type_t arch) 
             cfg->rope_mode = ASMIE_ROPE_NEOX;
             cfg->flags |= ASMIE_MODEL_FLAG_HAS_QKV_BIAS;
             break;
+        case ASMIE_ARCH_QWEN3_NEXT:
+            cfg->norm_type = ASMIE_NORM_RMS;
+            cfg->act_type = ASMIE_ACT_SWIGLU;
+            cfg->rope_mode = ASMIE_ROPE_NEOX;
+            break;
+        case ASMIE_ARCH_LLAMA4:
+            cfg->norm_type = ASMIE_NORM_RMS;
+            cfg->act_type = ASMIE_ACT_SWIGLU;
+            cfg->rope_mode = ASMIE_ROPE_LLAMA;
+            break;
         case ASMIE_ARCH_GEMMA:
+        case ASMIE_ARCH_GEMMA3:
             cfg->norm_type = ASMIE_NORM_RMS_GEMMA;
             cfg->act_type = ASMIE_ACT_GEGLU;
             cfg->rope_mode = ASMIE_ROPE_NEOX;
@@ -1386,6 +1417,8 @@ void fmt_finalize_model_config(asmie_model_t *model) {
                 c->weight_dtype = L0->w_gate.dtype;
             } else if (asmie_tensor_is_valid(&L0->ssm_in_proj)) {
                 c->weight_dtype = L0->ssm_in_proj.dtype;
+            } else if (asmie_tensor_is_valid(&L0->dn_a_proj)) {
+                c->weight_dtype = L0->dn_a_proj.dtype;
             }
         }
         if (c->n_heads > 0U && c->head_dim == 0U && c->hidden_size > 0U) {
@@ -1428,7 +1461,7 @@ void fmt_finalize_model_config(asmie_model_t *model) {
         c->flags |= ASMIE_MODEL_FLAG_HAS_POS_EMB;
     }
 
-    /* Classify each layer type */
+    /* Classify each layer type & frontier flags */
     for (l = 0U; l < c->n_layers && model->layers != NULL; ++l) {
         asmie_layer_weights_t *L = &model->layers[l];
         if (asmie_tensor_is_valid(&L->bq) || asmie_tensor_is_valid(&L->bqkv)) {
@@ -1437,7 +1470,24 @@ void fmt_finalize_model_config(asmie_model_t *model) {
         if (asmie_tensor_is_valid(&L->b_up) || asmie_tensor_is_valid(&L->b_down)) {
             c->flags |= ASMIE_MODEL_FLAG_HAS_FFN_BIAS;
         }
-        if (asmie_tensor_is_valid(&L->ssm_in_proj)) {
+        if (asmie_tensor_is_valid(&L->q_norm_w) || asmie_tensor_is_valid(&L->k_norm_w)) {
+            L->layer_flags |= ASMIE_LAYER_FLAG_QK_NORM;
+        }
+        if (asmie_tensor_is_valid(&L->wo_gate)) {
+            L->layer_flags |= ASMIE_LAYER_FLAG_ATTN_OUT_GATE;
+        }
+        if (c->arch == ASMIE_ARCH_GEMMA3 && c->sliding_window > 0U &&
+            L->layer_sliding_window == 0U && ((l + 1U) % 6U) != 0U) {
+            L->layer_flags |= ASMIE_LAYER_FLAG_SLIDING_WINDOW;
+            L->layer_sliding_window = c->sliding_window;
+        }
+        if (c->arch == ASMIE_ARCH_LLAMA4 && ((l + 1U) % 4U) == 0U) {
+            L->layer_flags |= ASMIE_LAYER_FLAG_NOPE;
+        }
+        if (asmie_tensor_is_valid(&L->dn_a_proj) || asmie_tensor_is_valid(&L->dn_b_proj) ||
+            asmie_tensor_is_valid(&L->dn_g_proj) || asmie_tensor_is_valid(&L->dn_norm_w)) {
+            L->type = ASMIE_LAYER_GATED_DELTANET;
+        } else if (asmie_tensor_is_valid(&L->ssm_in_proj)) {
             L->type = (c->arch == ASMIE_ARCH_RWKV) ? ASMIE_LAYER_RWKV_SSM : ASMIE_LAYER_MAMBA_SSM;
         } else if (asmie_tensor_is_valid(&L->wkv_a)) {
             L->type = ASMIE_LAYER_MLA_MOE;

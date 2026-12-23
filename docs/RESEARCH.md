@@ -116,6 +116,20 @@ Every arXiv identifier, author list, and quantitative result below has been veri
 | **SwiGLU:** *GLU Variants Improve Transformer* | [`2002.05202`](https://arxiv.org/abs/2002.05202) | N. Shazeer (2020) | Gated FFN $\text{FFN}_{\text{SwiGLU}}(x) = (\text{SiLU}(x W_{\text{gate}}) \odot (x W_{\text{up}})) W_{\text{down}}$; standard in LLaMA, Mistral, Qwen, DeepSeek, Gemma (GeGLU). |
 | **RoFormer (RoPE):** *Enhanced Transformer with Rotary Position Embedding* | [`2104.09864`](https://arxiv.org/abs/2104.09864) | J. Su, Y. Lu, S. Pan, B. Wen, Y. Liu (2021) | Encodes relative position via orthogonal 2D complex rotations $R_{\Theta, m}^d$ on $(q, k)$ pairs; zero extra parameters, compatible with linear/sliding/sink-ring KV caches. |
 
+### 2.6 Pillar F: 2025-2026 Frontier Inference, Sub-4-Bit KV, Linear Attention & Edge Multimodal (`v0.4.0`)
+
+| Paper | Reference / arXiv ID | Authors (Year) | Core Technique & Quantitative Takeaways |
+|---|---|---|---|
+| **TurboQuant:** *Online Vector Quantization with Near-Optimal Distortion Rate* | [`2504.19874`](https://arxiv.org/abs/2504.19874) *(ICLR 2026)* | A. Zandieh, M. Daliri, M. Hadian, V. Mirrokni (2025/2026) | Data-oblivious randomized orthogonal pre-rotation (FWHT) makes KV coordinates isotropic unit-Gaussian; optimal 3-bit Lloyd-Max scalar quantization achieves **>10× KV compression vs FP32** (3.0-3.5 bpw) with near-lossless inner-product accuracy and zero calibration data. |
+| **PolarQuant:** *Quantizing KV Caches with Polar Transformation* | [`2502.02617`](https://arxiv.org/abs/2502.02617) *(AISTATS 2026)* | I. Han, P. Kacham, A. Karbasi, V. Mirrokni, A. Zandieh (2025/2026) | Decouples radial norm $\|x\|_2$ from preconditioned angular coordinates after random Hadamard rotation, eliminating per-group quantization metadata overhead on long-context KV caches. |
+| **Gated DeltaNet:** *Improving Mamba2 with Delta Rule* | [`2412.06464`](https://arxiv.org/abs/2412.06464) *(ICLR 2025)* | S. Yang, J. Kautz, A. Hatamizadeh (2024/2025) | Combines exponential memory decay $\alpha_t \in (0, 1)$ with rank-1 Householder/delta error correction $S_t = \alpha_t S_{t-1} + \beta_t k_t (v_t - S_{t-1}^T k_t)^T$ and SiLU output gating; powers **Qwen3-Next** 3:1 hybrid linear + full attention with strictly $O(d_k d_v)$ state memory. |
+| **OCP MXFP4 (Microscaling Formats v1.0):** *Microscaling Data Formats for Deep Learning* | [`2310.10537`](https://arxiv.org/abs/2310.10537) *(OCP MX Spec)* | B. Darvish Rouhani et al. (2023/2025) | Standardizes 32-element block floating-point (`E8M0` 8-bit power-of-two shared exponent + 32 `E2M1` 4-bit FP4 nibbles = **17 B / 32 weights = 4.25 bpw**), adopted natively by **gpt-oss-20b/120B** and GGUF `GGML_TYPE_MXFP4` (`39`). |
+| **Gemma 3 Technical Report:** *QK-Norm & 5:1 Interleaved Sliding-Window Attention* | [`2503.19786`](https://arxiv.org/abs/2503.19786) | Gemma Team, Google DeepMind (2025) | Replaces softcapping with per-head **QK-Norm** (RMSNorm on Q and K before RoPE) and 5:1 local-to-global interleaved sliding-window attention with distinct per-layer RoPE bases (`10k` local / `1M` global) plus SigLIP vision input. |
+| **Llama 4 iRoPE / NoPE & MoE** | Meta AI (2025) | Llama Team (2025) | Interleaves rotary attention layers with **NoPE (No Positional Embedding)** global layers (`ASMIE_LAYER_FLAG_NOPE`) alongside sparse MoE routing (`Llama-4-Scout-17B-16E`) to extrapolate context length without RoPE phase distortion. |
+| **RadixAttention (SGLang):** *Efficient Execution of Structured Language Model Programs* | [`2312.07104`](https://arxiv.org/abs/2312.07104) | L. Zheng, L. Yin, Z. Xie et al. (2023/2024) | Reuses materialized KV + recurrent prefix states across multi-turn system prompts and shared agent prefixes, eliminating redundant prompt prefill (100% bit-exact replay). |
+| **LoRA / Punica:** *Low-Rank Adaptation & Multi-Tenant Hot-Swapping* | [`2106.09685`](https://arxiv.org/abs/2106.09685) / [`2310.18547`](https://arxiv.org/abs/2310.18547) | E. Hu et al. (2021); L. Chen et al. (2023) | Freezes shared base weights $W$ and serves multiple domain adapters dynamically via $\Delta y = \frac{\alpha}{r} B (A x)$ with zero base-weight duplication and zero detached overhead. |
+| **Whisper Log-Mel & SigLIP Edge Multimodal** | [`2212.04356`](https://arxiv.org/abs/2212.04356) / [`2303.15343`](https://arxiv.org/abs/2303.15343) | A. Radford et al. (2022); X. Zhai et al. (2023) | Standardizes 16 kHz Hann-windowed FFT 80-bin Log-Mel spectrograms (audio) and bilinear RGB888 patch embeddings + 2D sinusoidal positions + linear projectors (vision) feeding directly into LLM hidden space via `asmie_eval_embedding()`. |
+
 ---
 
 ## 3. ASMIE Novel Synthesis Architecture (Algorithms & Mathematics)
@@ -415,6 +429,26 @@ ASMIE integrates a **zero-extra-weight, zero-extra-KV** hybrid speculative decod
      $$x_k \sim \operatorname{norm}\!\left(\max\!\left(0,\; p_k(x) - q_k(x)\right)\right)$$
    - If all $\gamma$ tokens are accepted, sample the bonus $(\gamma+1)$-th token directly from $p_{\gamma+1}$.
    - **Guarantee:** Every accepted output sequence is drawn from the **exact** target model probability distribution $p$, achieving **1.6×-3.0×** real-world speedup with **zero quality loss** and **zero extra model weights**.
+
+---
+
+### 3.7 Synthesis #7 (`v0.4.0`): 2026 Frontier Layers, TurboQuant 3-Bit KV, OCP MXFP4, Hot-Swap LoRA, Radix Prefix & Edge Multimodal
+
+ASMIE `v0.4.0` extends the zero-dependency freestanding C99/assembly core (`include/asmie/asmie_frontier.h`, `include/asmie/asmie_multimodal.h`, `src/kernels/{x86_64,aarch64}/*_frontier.S`) with six frontier capabilities at **exact `0 B` Flash and SRAM regression on bare-metal Cortex-M MCUs**:
+
+1. **TurboQuant / PolarQuant 3-Bit FWHT KV Compression (`asmie_fwht_f32`, `asmie_turboquant_*_3bit`):**
+   - Applies an in-place orthonormal randomized Fast Walsh-Hadamard Transform (deterministic Rademacher sign flips keyed by `seed` + AVX2/NEON butterfly stages + $1/\sqrt{d}$ scaling). Because $H_d$ is orthonormal, $\langle H_d q, H_d k \rangle = \langle q, k \rangle$ identically, while spreading channel outliers into an isotropic Gaussian distribution.
+   - Packs each rotated vector into exactly $2 + \lceil 3d / 8 \rceil$ bytes: one IEEE binary16 radial norm $\|x\|_2$ followed by LSB-first 3-bit Lloyd-Max codes indexing symmetric unit-Gaussian centroids $\{-2.1520, -1.3440, -0.7560, -0.2451, +0.2451, +0.7560, +1.3440, +2.1520\}$ scaled by $\|x\|_2 / \sqrt{d}$. For $d = 128$, each KV vector shrinks from **512 B (FP32) to 50 B (>10.2× compression!)**.
+2. **OCP `MXFP4` Microscaling Quantization (`ASMIE_DTYPE_MXFP4`, 17 B / 32 weights):**
+   - Stores one 8-bit `E8M0` shared exponent ($s = 2^{e - 127}$) + 16 bytes of GGUF-exact split-half `E2M1` FP4 nibbles ($\{\pm 0, \pm 0.5, \pm 1, \pm 1.5, \pm 2, \pm 3, \pm 4, \pm 6\}$). Hand-written AVX2 (`vpshufb`) and AArch64 NEON (`tbl`) microkernels decode all 32 nibbles in registers via a 16-entry FP4 LUT with zero scalar branches.
+3. **2026 Hybrid Frontier Layers (Gated DeltaNet, QK-Norm, Attention Output Gate, iRoPE/NoPE, Interleaved SWA):**
+   - `asmie_deltanet_step_f32` executes the exact delta-rule recurrence in AVX2/NEON/C99 with zero heap allocations: $S \leftarrow \alpha S$, $\hat{v} = S^T k$, $S \leftarrow S + \beta k (v - \hat{v})^T$, $y = S^T q$, $\text{out} = y \odot \text{SiLU}(\text{gate})$, enabling Qwen3-Next 3:1 hybrid models in $O(d_k d_v)$ state RAM.
+   - Per-layer `layer_flags`, `q_norm_w`/`k_norm_w`, `wo_gate`, `layer_sliding_window`, and `layer_rope_freq_base` support Gemma-3 and Llama-4 Scout natively inside `forward.c`.
+4. **Zero-Malloc Hot-Swappable LoRA (`.asml`) & Radix Prefix State (`ASPX`):**
+   - Attaching `asmie_lora_t` applies $\Delta y = (\alpha / r) B(A x)$ on active projections with **0% runtime overhead when detached** and atomic symlink-safe SHA-256 `.asml` persistence.
+   - `asmie_ctx_prefix_save()` / `asmie_ctx_prefix_restore()` serialize active KV + SSM/DeltaNet recurrent state with CRC32 validation (`ASPX`), skipping redundant system-prompt prefill with `0.0e+00` bit-exact logit replay.
+5. **Zero-Dep Audio & Vision Multimodal Edge Frontend (`asmie_multimodal.h`):**
+   - Pure freestanding C99 radix-2 Cooley-Tukey FFT + Hann window + triangular Mel filterbank (F32 & PCM16) and bilinear RGB888 patch embedder + 2D sinusoidal positional encoding + LayerNorm + cross-modal linear projector feeding straight into `asmie_eval_embedding()` with zero `libm`/FFTW/OpenCV dependencies.
 
 ---
 

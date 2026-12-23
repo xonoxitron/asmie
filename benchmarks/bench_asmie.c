@@ -3,12 +3,16 @@
  * benchmarks/bench_asmie.c - Hardware Microkernel & End-to-End LLM Benchmarks
  *
  * Benchmarks `portable-c99` vs host SIMD/ASM tiers (1T & Multi-Thread):
- *   1. GEMV microkernels: F32, Q8_0, Q4_0, Q4_K, Q6_K, TQ1_58 T-MAC LUT (GFLOP/s & GB/s)
+ *   0. Live Physical Hardware Roofline Calibration (Out-of-L3 STREAM Triad & Peak FMA)
+ *   1. GEMV microkernels: F32, Q8_0, Q4_0, Q4_K, Q6_K, TQ1_58 T-MAC LUT (GFLOP/s, GB/s, % DRAM)
  *   2. Fused Gate+Up SwiGLU vs Unfused 2xGEMV+SwiGLU (F32, Q4_0, TQ1_58)
- *   3. Tiled Prefill GEMM (F32, Q8_0, Q4_0)
+ *   3. Tiled Prefill GEMM (F32, Q8_0, Q4_0; GFLOP/s & % Peak FMA)
  *   4. Fused rmsnorm_quant_q8_0 vs unfused rmsnorm_f32 + quantize_row_q8_0
  *   5. Online-tiled FlashAttention (F32 vs I8 KV cache, hd=128, kv_len=2048)
- *   6. End-to-End Synthetic LLM Decode & Prefill Throughput (tok/s)
+ *   6. 2026 Frontier Suite: FWHT (AVX2 vs Portable), OCP MXFP4 GEMV (% DRAM),
+ *      TurboQuant 3-bit KV (10.24x compression & cosine), Gated DeltaNet O(1),
+ *      Radix Prefix Snapshot TTFT, and N-Gram Lossless Speculative Decoding
+ *   7. End-to-End Synthetic LLM Throughput (Micro, 15M, 110M, 1B, 3B, 7B)
  *
  * Statistical Benchmark & Regression Gate CLI:
  *   --json                  Emit machine-readable asmie-bench-v1 JSON to stdout
@@ -26,6 +30,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#  include <immintrin.h>
+#  define BENCH_HAVE_X86_IMM 1
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#  include <arm_neon.h>
+#  define BENCH_HAVE_A64_NEON 1
+#endif
 
 #include "asmie/asmie.h"
 
@@ -73,6 +85,13 @@ typedef struct bench_stats_s {
     double ci95_high;
 } bench_stats_t;
 
+typedef struct bench_roofline_s {
+    double dram_1t_gbps;
+    double dram_mt_gbps;
+    double fma_1t_gflops;
+    double fma_mt_gflops;
+} bench_roofline_t;
+
 typedef struct bench_record_s {
     char          name[64];
     char          category[32];
@@ -81,18 +100,21 @@ typedef struct bench_record_s {
     char          unit[16];
     double        aux_value;
     char          aux_unit[16];
+    double        roofline_pct;
+    char          roofline_kind[16];
     bench_stats_t stats;
 } bench_record_t;
 
 typedef struct bench_cfg_s {
-    int            json_mode;
-    int            quick_mode;
-    uint32_t       n_runs;
-    const char    *baseline_path;
-    double         max_reg_pct;
-    bench_record_t *recs;
-    size_t         n_recs;
-    size_t         cap_recs;
+    int              json_mode;
+    int              quick_mode;
+    uint32_t         n_runs;
+    const char      *baseline_path;
+    double           max_reg_pct;
+    bench_roofline_t roof;
+    bench_record_t  *recs;
+    size_t           n_recs;
+    size_t           cap_recs;
 } bench_cfg_t;
 
 static int cmp_double_asc(const void *a, const void *b) {
@@ -156,10 +178,11 @@ static void compute_bench_stats(double cold_val, const double *warm, size_t n_wa
     out->ci95_high = sorted_quantile(boot_meds, BENCH_BOOT_RESAMPLES, 0.975);
 }
 
-static void record_metric(bench_cfg_t *cfg, const char *name, const char *category,
-                          const char *isa, uint32_t threads, const char *unit,
-                          double aux_value, const char *aux_unit,
-                          const bench_stats_t *st) {
+static void record_metric_roof(bench_cfg_t *cfg, const char *name, const char *category,
+                               const char *isa, uint32_t threads, const char *unit,
+                               double aux_value, const char *aux_unit,
+                               double roofline_pct, const char *roofline_kind,
+                               const bench_stats_t *st) {
     if (cfg->n_recs == cfg->cap_recs) {
         size_t nc = (cfg->cap_recs == 0U) ? 64U : (cfg->cap_recs * 2U);
         bench_record_t *nr = (bench_record_t *)realloc(cfg->recs, nc * sizeof(bench_record_t));
@@ -175,11 +198,21 @@ static void record_metric(bench_cfg_t *cfg, const char *name, const char *catego
     snprintf(r->name, sizeof(r->name), "%s", name);
     snprintf(r->category, sizeof(r->category), "%s", category);
     snprintf(r->isa, sizeof(r->isa), "%s", isa);
-    r->threads   = threads;
+    r->threads      = threads;
     snprintf(r->unit, sizeof(r->unit), "%s", unit);
-    r->aux_value = aux_value;
+    r->aux_value    = aux_value;
     snprintf(r->aux_unit, sizeof(r->aux_unit), "%s", aux_unit ? aux_unit : "");
-    r->stats     = *st;
+    r->roofline_pct = roofline_pct;
+    snprintf(r->roofline_kind, sizeof(r->roofline_kind), "%s", roofline_kind ? roofline_kind : "");
+    r->stats        = *st;
+}
+
+static void record_metric(bench_cfg_t *cfg, const char *name, const char *category,
+                          const char *isa, uint32_t threads, const char *unit,
+                          double aux_value, const char *aux_unit,
+                          const bench_stats_t *st) {
+    record_metric_roof(cfg, name, category, isa, threads, unit,
+                       aux_value, aux_unit, 0.0, NULL, st);
 }
 
 /* ============================================================================
@@ -221,6 +254,12 @@ static void emit_json_report(const bench_cfg_t *cfg, const asmie_cpu_info_t *cpu
     printf("    \"l3_kb\": %u,\n", cpu->l3_bytes / 1024U);
     printf("    \"cacheline_b\": %u\n", cpu->cacheline_bytes);
     printf("  },\n");
+    printf("  \"roofline\": {\n");
+    printf("    \"stream_triad_1t_gbps\": %.4f,\n", cfg->roof.dram_1t_gbps);
+    printf("    \"stream_triad_mt_gbps\": %.4f,\n", cfg->roof.dram_mt_gbps);
+    printf("    \"peak_fma_1t_gflops\": %.4f,\n", cfg->roof.fma_1t_gflops);
+    printf("    \"peak_fma_mt_gflops\": %.4f\n", cfg->roof.fma_mt_gflops);
+    printf("  },\n");
     printf("  \"benchmarks\": [\n");
     for (size_t i = 0U; i < cfg->n_recs; i++) {
         const bench_record_t *r = &cfg->recs[i];
@@ -239,6 +278,10 @@ static void emit_json_report(const bench_cfg_t *cfg, const asmie_cpu_info_t *cpu
         if (r->aux_unit[0] != '\0') {
             printf(", \"aux_value\": %.4f, \"aux_unit\": ", r->aux_value);
             print_json_escaped(r->aux_unit);
+        }
+        if (r->roofline_pct > 0.0 && r->roofline_kind[0] != '\0') {
+            printf(", \"roofline_pct\": %.2f, \"roofline_kind\": ", r->roofline_pct);
+            print_json_escaped(r->roofline_kind);
         }
         printf("}%s\n", (i + 1U < cfg->n_recs) ? "," : "");
     }
@@ -479,7 +522,7 @@ static void mt_gemv_worker(uint32_t tid, uint32_t nt, size_t start, size_t end, 
     const uint8_t *w_ptr = j->w + start * j->row_bytes;
     float         *y_ptr = j->y + start;
     switch (j->kind) {
-        case GK_F32:      j->kops->gemv_f32(y_ptr, (const float *)w_ptr, (const float *)j->x, m_slice, j->k); break;
+        case GK_F32:      j->kops->gemv_f32(y_ptr, (const float *)(const void *)w_ptr, (const float *)j->x, m_slice, j->k); break;
         case GK_Q8_0:     j->kops->gemv_q8_0_q8_0(y_ptr, w_ptr, j->x, m_slice, j->k); break;
         case GK_Q4_0:     j->kops->gemv_q4_0_q8_0(y_ptr, w_ptr, j->x, m_slice, j->k); break;
         case GK_Q4_K:     j->kops->gemv_q4_k_q8_0(y_ptr, w_ptr, j->x, m_slice, j->k); break;
@@ -609,6 +652,267 @@ static void bench_gemv_kind(const asmie_kops_t *kops, asmie_threadpool_t *tp,
 }
 
 /* ============================================================================
+ * 0. Live Physical Hardware Roofline Calibration (STREAM Triad + Peak FMA)
+ * ============================================================================ */
+
+typedef struct stream_job_s {
+    double       *a;
+    const double *b;
+    const double *c;
+    double        scalar;
+} stream_job_t;
+
+static void stream_triad_worker(uint32_t tid, uint32_t nt, size_t start, size_t end, void *u) {
+    (void)tid; (void)nt;
+    stream_job_t *j = (stream_job_t *)u;
+    double *a       = j->a;
+    const double *b = j->b;
+    const double *c = j->c;
+    const double s  = j->scalar;
+    for (size_t i = start; i < end; i++) {
+        a[i] = b[i] + s * c[i];
+    }
+}
+
+#if defined(BENCH_HAVE_X86_IMM) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma")))
+static float fma_roof_avx2(uint64_t iters) {
+    __m256 a0 = _mm256_set1_ps(1.0001f), a1 = _mm256_set1_ps(1.0002f);
+    __m256 a2 = _mm256_set1_ps(1.0003f), a3 = _mm256_set1_ps(1.0004f);
+    __m256 a4 = _mm256_set1_ps(1.0005f), a5 = _mm256_set1_ps(1.0006f);
+    __m256 a6 = _mm256_set1_ps(1.0007f), a7 = _mm256_set1_ps(1.0008f);
+    __m256 a8 = _mm256_set1_ps(1.0009f), a9 = _mm256_set1_ps(1.0010f);
+    __m256 b  = _mm256_set1_ps(0.999999f);
+    __m256 c  = _mm256_set1_ps(0.000001f);
+    for (uint64_t i = 0U; i < iters; i++) {
+        a0 = _mm256_fmadd_ps(a0, b, c); a1 = _mm256_fmadd_ps(a1, b, c);
+        a2 = _mm256_fmadd_ps(a2, b, c); a3 = _mm256_fmadd_ps(a3, b, c);
+        a4 = _mm256_fmadd_ps(a4, b, c); a5 = _mm256_fmadd_ps(a5, b, c);
+        a6 = _mm256_fmadd_ps(a6, b, c); a7 = _mm256_fmadd_ps(a7, b, c);
+        a8 = _mm256_fmadd_ps(a8, b, c); a9 = _mm256_fmadd_ps(a9, b, c);
+    }
+    __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)),
+                             _mm256_add_ps(_mm256_add_ps(a4, a5),
+                                           _mm256_add_ps(_mm256_add_ps(a6, a7), _mm256_add_ps(a8, a9))));
+    float tmp[8];
+    _mm256_storeu_ps(tmp, s);
+    return tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+}
+#elif defined(BENCH_HAVE_X86_IMM) && defined(_MSC_VER) && defined(__AVX2__)
+static float fma_roof_avx2(uint64_t iters) {
+    __m256 a0 = _mm256_set1_ps(1.0001f), a1 = _mm256_set1_ps(1.0002f);
+    __m256 a2 = _mm256_set1_ps(1.0003f), a3 = _mm256_set1_ps(1.0004f);
+    __m256 a4 = _mm256_set1_ps(1.0005f), a5 = _mm256_set1_ps(1.0006f);
+    __m256 a6 = _mm256_set1_ps(1.0007f), a7 = _mm256_set1_ps(1.0008f);
+    __m256 a8 = _mm256_set1_ps(1.0009f), a9 = _mm256_set1_ps(1.0010f);
+    __m256 b  = _mm256_set1_ps(0.999999f);
+    __m256 c  = _mm256_set1_ps(0.000001f);
+    for (uint64_t i = 0U; i < iters; i++) {
+        a0 = _mm256_fmadd_ps(a0, b, c); a1 = _mm256_fmadd_ps(a1, b, c);
+        a2 = _mm256_fmadd_ps(a2, b, c); a3 = _mm256_fmadd_ps(a3, b, c);
+        a4 = _mm256_fmadd_ps(a4, b, c); a5 = _mm256_fmadd_ps(a5, b, c);
+        a6 = _mm256_fmadd_ps(a6, b, c); a7 = _mm256_fmadd_ps(a7, b, c);
+        a8 = _mm256_fmadd_ps(a8, b, c); a9 = _mm256_fmadd_ps(a9, b, c);
+    }
+    __m256 s = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)),
+                             _mm256_add_ps(_mm256_add_ps(a4, a5),
+                                           _mm256_add_ps(_mm256_add_ps(a6, a7), _mm256_add_ps(a8, a9))));
+    float tmp[8];
+    _mm256_storeu_ps(tmp, s);
+    return tmp[0] + tmp[1] + tmp[2] + tmp[3] + tmp[4] + tmp[5] + tmp[6] + tmp[7];
+}
+#endif
+
+#if defined(BENCH_HAVE_A64_NEON)
+static float fma_roof_neon(uint64_t iters) {
+    float32x4_t a0 = vdupq_n_f32(1.0001f), a1 = vdupq_n_f32(1.0002f);
+    float32x4_t a2 = vdupq_n_f32(1.0003f), a3 = vdupq_n_f32(1.0004f);
+    float32x4_t a4 = vdupq_n_f32(1.0005f), a5 = vdupq_n_f32(1.0006f);
+    float32x4_t a6 = vdupq_n_f32(1.0007f), a7 = vdupq_n_f32(1.0008f);
+    float32x4_t a8 = vdupq_n_f32(1.0009f), a9 = vdupq_n_f32(1.0010f);
+    float32x4_t b  = vdupq_n_f32(0.999999f);
+    float32x4_t c  = vdupq_n_f32(0.000001f);
+    for (uint64_t i = 0U; i < iters; i++) {
+        a0 = vfmaq_f32(c, a0, b); a1 = vfmaq_f32(c, a1, b);
+        a2 = vfmaq_f32(c, a2, b); a3 = vfmaq_f32(c, a3, b);
+        a4 = vfmaq_f32(c, a4, b); a5 = vfmaq_f32(c, a5, b);
+        a6 = vfmaq_f32(c, a6, b); a7 = vfmaq_f32(c, a7, b);
+        a8 = vfmaq_f32(c, a8, b); a9 = vfmaq_f32(c, a9, b);
+    }
+    float32x4_t s = vaddq_f32(vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3)),
+                              vaddq_f32(vaddq_f32(a4, a5), vaddq_f32(vaddq_f32(a6, a7), vaddq_f32(a8, a9))));
+    return vgetq_lane_f32(s, 0) + vgetq_lane_f32(s, 1) + vgetq_lane_f32(s, 2) + vgetq_lane_f32(s, 3);
+}
+#endif
+
+static float fma_roof_scalar(uint64_t iters) {
+    float a0 = 1.0001f, a1 = 1.0002f, a2 = 1.0003f, a3 = 1.0004f;
+    float a4 = 1.0005f, a5 = 1.0006f, a6 = 1.0007f, a7 = 1.0008f;
+    const float b = 0.999999f, c = 0.000001f;
+    for (uint64_t i = 0U; i < iters; i++) {
+        a0 = a0 * b + c; a1 = a1 * b + c; a2 = a2 * b + c; a3 = a3 * b + c;
+        a4 = a4 * b + c; a5 = a5 * b + c; a6 = a6 * b + c; a7 = a7 * b + c;
+    }
+    return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+}
+
+typedef struct fma_job_s {
+    uint64_t iters;
+    int      mode; /* 2=avx2, 1=neon, 0=scalar */
+    float    sinks[64];
+} fma_job_t;
+
+static void fma_roof_worker(uint32_t tid, uint32_t nt, size_t start, size_t end, void *u) {
+    (void)nt;
+    fma_job_t *j = (fma_job_t *)u;
+    float acc = 0.0f;
+    for (size_t s = start; s < end; s++) {
+#if defined(BENCH_HAVE_X86_IMM) && (defined(__GNUC__) || defined(__clang__) || (defined(_MSC_VER) && defined(__AVX2__)))
+        if (j->mode == 2) {
+            acc += fma_roof_avx2(j->iters);
+            continue;
+        }
+#endif
+#if defined(BENCH_HAVE_A64_NEON)
+        if (j->mode == 1) {
+            acc += fma_roof_neon(j->iters);
+            continue;
+        }
+#endif
+        acc += fma_roof_scalar(j->iters);
+    }
+    if (tid < 64U) j->sinks[tid] = acc;
+}
+
+static void run_roofline_calibration(bench_cfg_t *cfg, const asmie_cpu_info_t *cpu,
+                                     uint32_t mt_threads) {
+    uint32_t runs = (cfg->n_runs > BENCH_MAX_RUNS) ? BENCH_MAX_RUNS :
+                    ((cfg->n_runs < 1U) ? 1U : cfg->n_runs);
+
+    if (!cfg->json_mode) {
+        printf("\n=== 0. Live Physical Hardware Roofline Calibration (runs=%u) ===\n", runs);
+        printf("%-28s | %-15s | %5s | %12s | %19s\n",
+               "Roofline Probe", "Method", "Thrds", "Measured", "95% CI");
+        printf("-----------------------------+-----------------+-------+--------------+--------------------\n");
+    }
+
+    asmie_threadpool_t *tp = (mt_threads > 1U) ? asmie_threadpool_create(mt_threads) : NULL;
+
+    /* 0a. Out-of-L3 STREAM Triad (3 arrays x 24 MiB = 72 MiB > L3; 36 MiB in --quick) */
+    {
+        const size_t N = cfg->quick_mode ? 1500000U : 3000000U;
+        double *a = (double *)alloc_aligned(64, N * sizeof(double));
+        double *b = (double *)alloc_aligned(64, N * sizeof(double));
+        double *c = (double *)alloc_aligned(64, N * sizeof(double));
+        for (size_t i = 0U; i < N; i++) {
+            a[i] = 1.0; b[i] = 2.0; c[i] = 3.0;
+        }
+        const double bytes1 = 3.0 * (double)N * (double)sizeof(double);
+        stream_job_t sj;
+        sj.a = a; sj.b = b; sj.c = c; sj.scalar = 1.5;
+
+        for (int use_mt = 0; use_mt <= ((tp != NULL) ? 1 : 0); use_mt++) {
+            uint32_t th = use_mt ? mt_threads : 1U;
+            asmie_threadpool_t *cur_tp = use_mt ? tp : NULL;
+
+            uint64_t tc = asmie_time_ns();
+            asmie_parallel_for(cur_tp, N, 4096U, stream_triad_worker, &sj);
+            double cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+
+            const int iters = cfg->quick_mode ? 3 : 6;
+            double warm_bw[BENCH_MAX_RUNS];
+            for (uint32_t r = 0U; r < runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                for (int it = 0; it < iters; it++) {
+                    asmie_parallel_for(cur_tp, N, 4096U, stream_triad_worker, &sj);
+                }
+                double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                warm_bw[r] = (bytes1 * (double)iters / sec) * 1e-9;
+            }
+            bench_stats_t st;
+            compute_bench_stats(cold_bw, warm_bw, runs, &st);
+            if (!use_mt) cfg->roof.dram_1t_gbps = st.median;
+            else         cfg->roof.dram_mt_gbps = st.median;
+
+            record_metric(cfg, "stream_triad_dram", "roofline", "physical-hw", th,
+                          "GB/s", (double)(3U * N * sizeof(double)) / (1024.0 * 1024.0), "MiB", &st);
+            if (!cfg->json_mode) {
+                char slabel[40];
+                snprintf(slabel, sizeof(slabel), "STREAM Triad DRAM (%u MiB)",
+                         (unsigned)((3U * N * sizeof(double)) / (1024U * 1024U)));
+                printf("%-28s | %-15s | %4uT | %7.2f GB/s | [%7.2f, %7.2f]\n",
+                       slabel, "out-of-L3", th,
+                       st.median, st.ci95_low, st.ci95_high);
+            }
+        }
+        if (tp == NULL) cfg->roof.dram_mt_gbps = cfg->roof.dram_1t_gbps;
+        asmie_test_aligned_free(a);
+        asmie_test_aligned_free(b);
+        asmie_test_aligned_free(c);
+    }
+
+    /* 0b. Register-Only Peak FMA FP32 Compute Ceiling (1T & MT) */
+    {
+        int mode = 0;
+        const char *mlab = "scalar-fma";
+        double flops_per_iter = 16.0;
+#if defined(BENCH_HAVE_X86_IMM) && (defined(__GNUC__) || defined(__clang__) || (defined(_MSC_VER) && defined(__AVX2__)))
+        const uint64_t need = ASMIE_ISA_X86_AVX2 | ASMIE_ISA_X86_FMA;
+        if ((cpu->isa_flags & need) == need) {
+            mode = 2;
+            mlab = "avx2-fma-10acc";
+            flops_per_iter = 160.0;
+        }
+#elif defined(BENCH_HAVE_A64_NEON)
+        (void)cpu;
+        mode = 1;
+        mlab = "neon-fma-10acc";
+        flops_per_iter = 80.0;
+#else
+        (void)cpu;
+#endif
+        const uint64_t iters = cfg->quick_mode ? UINT64_C(2000000) : UINT64_C(6000000);
+        fma_job_t fj;
+        memset(&fj, 0, sizeof(fj));
+        fj.iters = iters;
+        fj.mode  = mode;
+
+        for (int use_mt = 0; use_mt <= ((tp != NULL) ? 1 : 0); use_mt++) {
+            uint32_t th = use_mt ? mt_threads : 1U;
+            asmie_threadpool_t *cur_tp = use_mt ? tp : NULL;
+            double total_flops = flops_per_iter * (double)iters * (double)th;
+
+            uint64_t tc = asmie_time_ns();
+            asmie_parallel_for(cur_tp, (size_t)th, 1U, fma_roof_worker, &fj);
+            double cold_gf = (total_flops / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+
+            double warm_gf[BENCH_MAX_RUNS];
+            for (uint32_t r = 0U; r < runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                asmie_parallel_for(cur_tp, (size_t)th, 1U, fma_roof_worker, &fj);
+                double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                warm_gf[r] = (total_flops / sec) * 1e-9;
+            }
+            bench_stats_t st;
+            compute_bench_stats(cold_gf, warm_gf, runs, &st);
+            if (!use_mt) cfg->roof.fma_1t_gflops = st.median;
+            else         cfg->roof.fma_mt_gflops = st.median;
+
+            record_metric(cfg, "peak_fma_fp32", "roofline", mlab, th,
+                          "GFLOP/s", 0.0, NULL, &st);
+            if (!cfg->json_mode) {
+                printf("%-28s | %-15s | %4uT | %6.1f GF/s  | [%7.1f, %7.1f]\n",
+                       "Peak FMA FP32 Ceiling", mlab, th,
+                       st.median, st.ci95_low, st.ci95_high);
+            }
+        }
+        if (tp == NULL) cfg->roof.fma_mt_gflops = cfg->roof.fma_1t_gflops;
+    }
+
+    if (tp != NULL) asmie_threadpool_destroy(tp);
+}
+
+/* ============================================================================
  * 1. Microkernel Benchmarks
  * ============================================================================ */
 
@@ -620,9 +924,9 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
     if (!cfg->json_mode) {
         printf("\n=== 1. Microkernel GEMV Benchmarks (M=%zu x K=%zu, runs=%u) ===\n",
                M, K, cfg->n_runs);
-        printf("%-22s | %-15s | %6s | %10s | %10s | %19s\n",
-               "Kernel", "ISA Tier", "Thrds", "GFLOP/s", "Eff GB/s", "95% CI (GFLOP/s)");
-        printf("-----------------------+-----------------+--------+------------+------------+--------------------\n");
+        printf("%-22s | %-15s | %5s | %9s | %9s | %7s | %18s\n",
+               "Kernel", "ISA Tier", "Thrds", "GFLOP/s", "Eff GB/s", "% DRAM", "95% CI (GF/s)");
+        printf("-----------------------+-----------------+-------+-----------+-----------+---------+-------------------\n");
     }
 
     float *x_f32 = (float *)alloc_aligned(64, K * sizeof(float));
@@ -712,11 +1016,12 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
                             y, cases[ci].w, cases[ci].x, M, K,
                             cases[ci].rb, cases[ci].wb, cfg->n_runs, cfg->quick_mode,
                             &st, &gbps);
-            record_metric(cfg, cases[ci].name, "gemv", tiers[ti].label, 1U,
-                          "GFLOP/s", gbps, "GB/s", &st);
+            double rpct = (cfg->roof.dram_1t_gbps > 0.0) ? (100.0 * gbps / cfg->roof.dram_1t_gbps) : 0.0;
+            record_metric_roof(cfg, cases[ci].name, "gemv", tiers[ti].label, 1U,
+                               "GFLOP/s", gbps, "GB/s", rpct, "dram", &st);
             if (!cfg->json_mode) {
-                printf("%-22s | %-15s | %5uT | %10.2f | %10.2f | [%7.2f, %7.2f]\n",
-                       cases[ci].name, tiers[ti].label, 1U, st.median, gbps,
+                printf("%-22s | %-15s | %4uT | %9.2f | %9.2f | %6.1f%% | [%7.2f, %7.2f]\n",
+                       cases[ci].name, tiers[ti].label, 1U, st.median, gbps, rpct,
                        st.ci95_low, st.ci95_high);
             }
         }
@@ -727,11 +1032,12 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
                             y, cases[ci].w, cases[ci].x, M, K,
                             cases[ci].rb, cases[ci].wb, cfg->n_runs, cfg->quick_mode,
                             &st, &gbps);
-            record_metric(cfg, cases[ci].name, "gemv", tiers[n_tiers - 1U].label, mt_threads,
-                          "GFLOP/s", gbps, "GB/s", &st);
+            double rpct = (cfg->roof.dram_mt_gbps > 0.0) ? (100.0 * gbps / cfg->roof.dram_mt_gbps) : 0.0;
+            record_metric_roof(cfg, cases[ci].name, "gemv", tiers[n_tiers - 1U].label, mt_threads,
+                               "GFLOP/s", gbps, "GB/s", rpct, "dram", &st);
             if (!cfg->json_mode) {
-                printf("%-22s | %-15s | %5uT | %10.2f | %10.2f | [%7.2f, %7.2f]\n",
-                       cases[ci].name, tiers[n_tiers - 1U].label, mt_threads, st.median, gbps,
+                printf("%-22s | %-15s | %4uT | %9.2f | %9.2f | %6.1f%% | [%7.2f, %7.2f]\n",
+                       cases[ci].name, tiers[n_tiers - 1U].label, mt_threads, st.median, gbps, rpct,
                        st.ci95_low, st.ci95_high);
             }
         }
@@ -891,8 +1197,9 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
         /* 2. Prefill Tiled GEMM (M=64, N=1024, K=1024: F32, Q8_0, Q4_0; 1T & MT) */
         if (!cfg->json_mode) {
             printf("\n=== 2. Prefill Tiled GEMM Benchmark (M=64, N=1024, K=1024) ===\n");
-            printf("%-24s | %-15s | %6s | %10s | %10s\n", "Kernel", "ISA Tier", "Thrds", "GFLOP/s", "ms/call");
-            printf("-------------------------+-----------------+--------+------------+-----------\n");
+            printf("%-24s | %-15s | %5s | %10s | %9s | %7s\n",
+                   "Kernel", "ISA Tier", "Thrds", "GFLOP/s", "ms/call", "% FMA");
+            printf("-------------------------+-----------------+-------+------------+-----------+--------\n");
         }
         {
             const uint32_t GM = 64U, GN = 1024U, GK = 1024U;
@@ -969,11 +1276,12 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
                     bench_stats_t st;
                     compute_bench_stats(cold_gf, warm_gf, runs, &st);
                     double ms = (gflops1 / (st.median * 1e9)) * 1e3;
-                    record_metric(cfg, gcases[ci].name, "gemm", tiers[ti].label, 1U,
-                                  "GFLOP/s", ms, "ms", &st);
+                    double fpct = (cfg->roof.fma_1t_gflops > 0.0) ? (100.0 * st.median / cfg->roof.fma_1t_gflops) : 0.0;
+                    record_metric_roof(cfg, gcases[ci].name, "gemm", tiers[ti].label, 1U,
+                                       "GFLOP/s", ms, "ms", fpct, "compute", &st);
                     if (!cfg->json_mode) {
-                        printf("%-24s | %-15s | %5uT | %10.2f | %10.3f\n",
-                               gcases[ci].name, tiers[ti].label, 1U, st.median, ms);
+                        printf("%-24s | %-15s | %4uT | %10.2f | %9.3f | %6.1f%%\n",
+                               gcases[ci].name, tiers[ti].label, 1U, st.median, ms, fpct);
                     }
                 }
                 if (tp != NULL) {
@@ -994,11 +1302,12 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
                     bench_stats_t st;
                     compute_bench_stats(cold_gf, warm_gf, runs, &st);
                     double ms = (gflops1 / (st.median * 1e9)) * 1e3;
-                    record_metric(cfg, gcases[ci].name, "gemm", tiers[n_tiers - 1U].label, mt_threads,
-                                  "GFLOP/s", ms, "ms", &st);
+                    double fpct = (cfg->roof.fma_mt_gflops > 0.0) ? (100.0 * st.median / cfg->roof.fma_mt_gflops) : 0.0;
+                    record_metric_roof(cfg, gcases[ci].name, "gemm", tiers[n_tiers - 1U].label, mt_threads,
+                                       "GFLOP/s", ms, "ms", fpct, "compute", &st);
                     if (!cfg->json_mode) {
-                        printf("%-24s | %-15s | %5uT | %10.2f | %10.3f\n",
-                               gcases[ci].name, tiers[n_tiers - 1U].label, mt_threads, st.median, ms);
+                        printf("%-24s | %-15s | %4uT | %10.2f | %9.3f | %6.1f%%\n",
+                               gcases[ci].name, tiers[n_tiers - 1U].label, mt_threads, st.median, ms, fpct);
                     }
                 }
             }
@@ -1148,7 +1457,7 @@ static void run_microkernel_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers
 }
 
 /* ============================================================================
- * 2. Synthetic Full-LLM End-to-End Decode & Prefill Benchmarks
+ * 1c. Synthetic Model Builder (Shared by Frontier & E2E LLM Benchmarks)
  * ============================================================================ */
 
 typedef struct bench_model_s {
@@ -1223,6 +1532,16 @@ static asmie_tensor_t bm_make_2d(bench_model_t *bm, asmie_dtype_t dt, uint32_t M
             memset(p[i].qs, 0x69, 128U);
         }
         t.nb[0] = sizeof(asmie_block_q4_k_t); t.nb[1] = rb; t.data = p; t.io_bytes = bytes;
+    } else if (dt == ASMIE_DTYPE_MXFP4) {
+        size_t rb = asmie_dtype_row_bytes(ASMIE_DTYPE_MXFP4, K);
+        size_t bytes = (size_t)M * rb;
+        uint8_t *p = (uint8_t *)bm_alloc(bm, bytes);
+        float *row_tmp = (float *)alloc_aligned(64, (size_t)K * sizeof(float));
+        for (uint32_t i = 0; i < K; i++) row_tmp[i] = ((i & 3U) == 0U) ? -0.02f : 0.015f;
+        asmie_quantize_row_mxfp4(p, row_tmp, K);
+        for (uint32_t r = 1U; r < M; r++) memcpy(p + (size_t)r * rb, p, rb);
+        asmie_test_aligned_free(row_tmp);
+        t.nb[0] = sizeof(asmie_block_mxfp4_t); t.nb[1] = rb; t.data = p; t.io_bytes = bytes;
     } else if (dt == ASMIE_DTYPE_TQ1_58_TILE) {
         size_t nb = K / 128U;
         size_t n_rg = (M + 15U) / 16U;
@@ -1242,15 +1561,12 @@ static asmie_tensor_t bm_make_2d(bench_model_t *bm, asmie_dtype_t dt, uint32_t M
     return t;
 }
 
-static void bench_one_llm(bench_cfg_t *cfg, const char *model_label, const char *metric_id,
-                          asmie_dtype_t wdt, uint32_t n_layers, uint32_t full_layers,
-                          uint32_t H, uint32_t FFN, uint32_t nh, uint32_t nkvh,
-                          uint32_t vocab, uint32_t max_seq,
-                          uint64_t isa_mask, const char *isa_label,
-                          uint32_t n_threads, uint32_t n_decode_toks) {
-    bench_model_t bm;
-    memset(&bm, 0, sizeof(bm));
-    asmie_model_config_t *c = &bm.model.cfg;
+static void bm_build_synth_llama(bench_model_t *bm, asmie_dtype_t wdt,
+                                 uint32_t n_layers, uint32_t H, uint32_t FFN,
+                                 uint32_t nh, uint32_t nkvh, uint32_t vocab,
+                                 uint32_t max_seq) {
+    memset(bm, 0, sizeof(*bm));
+    asmie_model_config_t *c = &bm->model.cfg;
     c->arch              = (wdt == ASMIE_DTYPE_TQ1_58_TILE) ? ASMIE_ARCH_BITNET : ASMIE_ARCH_LLAMA;
     c->norm_type         = ASMIE_NORM_RMS;
     c->act_type          = ASMIE_ACT_SWIGLU;
@@ -1270,24 +1586,660 @@ static void bench_one_llm(bench_cfg_t *cfg, const char *model_label, const char 
     c->rope_freq_scale   = 1.0f;
     c->norm_eps          = 1e-5f;
 
-    bm.model.tok_emb    = bm_make_2d(&bm, ASMIE_DTYPE_F32, vocab, H);
-    bm.model.out_norm_w = bm_make_1d(&bm, H);
-    bm.model.lm_head    = bm_make_2d(&bm, wdt, vocab, H);
-    bm.model.layers     = (asmie_layer_weights_t *)bm_alloc(&bm, n_layers * sizeof(asmie_layer_weights_t));
+    bm->model.tok_emb    = bm_make_2d(bm, ASMIE_DTYPE_F32, vocab, H);
+    bm->model.out_norm_w = bm_make_1d(bm, H);
+    bm->model.lm_head    = bm_make_2d(bm, wdt, vocab, H);
+    bm->model.layers     = (asmie_layer_weights_t *)bm_alloc(bm, n_layers * sizeof(asmie_layer_weights_t));
 
     for (uint32_t l = 0; l < n_layers; l++) {
-        asmie_layer_weights_t *lw = &bm.model.layers[l];
+        asmie_layer_weights_t *lw = &bm->model.layers[l];
         lw->type        = ASMIE_LAYER_DENSE_ATTN;
-        lw->attn_norm_w = bm_make_1d(&bm, H);
-        lw->ffn_norm_w  = bm_make_1d(&bm, H);
-        lw->wq          = bm_make_2d(&bm, wdt, nh * c->head_dim, H);
-        lw->wk          = bm_make_2d(&bm, wdt, nkvh * c->head_dim, H);
-        lw->wv          = bm_make_2d(&bm, wdt, nkvh * c->head_dim, H);
-        lw->wo          = bm_make_2d(&bm, wdt, H, nh * c->head_dim);
-        lw->w_gate      = bm_make_2d(&bm, wdt, FFN, H);
-        lw->w_up        = bm_make_2d(&bm, wdt, FFN, H);
-        lw->w_down      = bm_make_2d(&bm, wdt, H, FFN);
+        lw->attn_norm_w = bm_make_1d(bm, H);
+        lw->ffn_norm_w  = bm_make_1d(bm, H);
+        lw->wq          = bm_make_2d(bm, wdt, nh * c->head_dim, H);
+        lw->wk          = bm_make_2d(bm, wdt, nkvh * c->head_dim, H);
+        lw->wv          = bm_make_2d(bm, wdt, nkvh * c->head_dim, H);
+        lw->wo          = bm_make_2d(bm, wdt, H, nh * c->head_dim);
+        lw->w_gate      = bm_make_2d(bm, wdt, FFN, H);
+        lw->w_up        = bm_make_2d(bm, wdt, FFN, H);
+        lw->w_down      = bm_make_2d(bm, wdt, H, FFN);
     }
+    bm->model.tokenizer.eos_id = -1;
+}
+
+/* ============================================================================
+ * 1d. 2026 Frontier Suite (FWHT, MXFP4, TurboQuant, DeltaNet, Prefix, N-Gram)
+ * ============================================================================ */
+
+static void bench_portable_fwht_f32(float *x, uint32_t n, uint64_t seed) {
+    if (seed != 0U) {
+        for (uint32_t i = 0U; i < n; i++) {
+            uint64_t z = seed + (uint64_t)i * UINT64_C(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+            if (((z ^ (z >> 31)) & 1U) != 0U) x[i] = -x[i];
+        }
+    }
+    for (uint32_t len = 1U; len < n; len <<= 1U) {
+        for (uint32_t i = 0U; i < n; i += (len << 1U)) {
+            for (uint32_t j = 0U; j < len; j++) {
+                float a = x[i + j], b = x[i + j + len];
+                x[i + j] = a + b;
+                x[i + j + len] = a - b;
+            }
+        }
+    }
+    float inv = 1.0f / sqrtf((float)n);
+    if (seed != 0U) {
+        for (uint32_t i = 0U; i < n; i++) {
+            uint64_t z = seed + (uint64_t)i * UINT64_C(0x9E3779B97F4A7C15);
+            z = (z ^ (z >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);
+            z = (z ^ (z >> 27)) * UINT64_C(0x94D049BB133111EB);
+            x[i] *= (((z ^ (z >> 31)) & 1U) != 0U) ? -inv : inv;
+        }
+    } else {
+        for (uint32_t i = 0U; i < n; i++) x[i] *= inv;
+    }
+}
+
+static void bench_portable_deltanet_f32(float *out, float *state,
+                                        const float *q, const float *k,
+                                        const float *v, const float *gate,
+                                        float alpha, float beta,
+                                        uint32_t dk, uint32_t dv) {
+    for (uint32_t j = 0U; j < dv; j++) {
+        float pred = 0.0f;
+        for (uint32_t i = 0U; i < dk; i++) {
+            float s = state[(size_t)i * dv + j] * alpha;
+            state[(size_t)i * dv + j] = s;
+            pred += s * k[i];
+        }
+        float delta = beta * (v[j] - pred);
+        float acc = 0.0f;
+        for (uint32_t i = 0U; i < dk; i++) {
+            float s = state[(size_t)i * dv + j] + k[i] * delta;
+            state[(size_t)i * dv + j] = s;
+            acc += s * q[i];
+        }
+        if (gate != NULL) {
+            float g = gate[j];
+            out[j] = acc * (g / (1.0f + expf(-g)));
+        } else {
+            out[j] = acc;
+        }
+    }
+}
+
+typedef struct mt_mxfp4_job_s {
+    float         *y;
+    const uint8_t *w;
+    const float   *x;
+    size_t         k;
+    size_t         row_bytes;
+} mt_mxfp4_job_t;
+
+static void mt_mxfp4_worker(uint32_t tid, uint32_t nt, size_t start, size_t end, void *u) {
+    (void)tid; (void)nt;
+    mt_mxfp4_job_t *j = (mt_mxfp4_job_t *)u;
+    size_t m_slice = end - start;
+    if (m_slice == 0U) return;
+    asmie_gemv_mxfp4_f32(j->y + start, j->w + start * j->row_bytes, j->x, m_slice, j->k);
+}
+
+typedef struct bench_spec_sink_s {
+    int32_t  tokens[64];
+    uint32_t count;
+} bench_spec_sink_t;
+
+static int bench_spec_cb(int32_t tok_id, const char *piece, size_t piece_len, void *u) {
+    (void)piece; (void)piece_len;
+    bench_spec_sink_t *s = (bench_spec_sink_t *)u;
+    if (s->count < 64U) s->tokens[s->count++] = tok_id;
+    return 0;
+}
+
+static void run_frontier_benchmarks(bench_cfg_t *cfg, const isa_tier_t *best_tier,
+                                    uint32_t mt_threads) {
+    const char *fisa = asmie_frontier_backend_name();
+    uint32_t runs = (cfg->n_runs > BENCH_MAX_RUNS) ? BENCH_MAX_RUNS :
+                    ((cfg->n_runs < 1U) ? 1U : cfg->n_runs);
+
+    if (!cfg->json_mode) {
+        printf("\n=== 4b. 2026 Frontier Suite (Backend: %s, runs=%u) ===\n",
+               fisa, runs);
+        printf("%-26s | %-21s | %5s | %10s | %15s\n",
+               "Frontier Kernel", "Backend", "Thrds", "Primary", "Detail / Roof");
+        printf("---------------------------+-----------------------+-------+------------+-----------------\n");
+    }
+
+    /* 1. Orthonormal FWHT (d=64, 128, 256: AVX2 vs Portable, ns & GB/s) */
+    {
+        static const uint32_t fwht_ds[3] = {64U, 128U, 256U};
+        for (size_t di = 0; di < 3U; di++) {
+            uint32_t d = fwht_ds[di];
+            if (cfg->quick_mode && d != 128U) continue;
+            double log2_d = (d == 64U) ? 6.0 : ((d == 128U) ? 7.0 : 8.0);
+            double flops1 = (double)d * log2_d;
+            double bytes1 = 2.0 * (double)d * (double)sizeof(float);
+            float *vec = (float *)alloc_aligned(64, (size_t)d * sizeof(float));
+            for (uint32_t i = 0; i < d; i++) vec[i] = rng_f32(-1.0f, 1.0f);
+
+            const int iters = (d <= 128U) ? 20000 : 10000;
+            double warm_p[BENCH_MAX_RUNS], warm_a[BENCH_MAX_RUNS];
+            bench_stats_t sp, sa;
+
+            if (!cfg->quick_mode) {
+                uint64_t tc = asmie_time_ns();
+                bench_portable_fwht_f32(vec, d, 0U);
+                double cold_p = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                for (uint32_t r = 0U; r < runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    for (int it = 0; it < iters; it++) {
+                        bench_portable_fwht_f32(vec, d, 0U);
+                    }
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    warm_p[r] = (flops1 * (double)iters / sec) * 1e-9;
+                }
+                compute_bench_stats(cold_p, warm_p, runs, &sp);
+                double ns_p = (flops1 / (sp.median * 1e9)) * 1e9;
+                double bw_p = (bytes1 / (ns_p * 1e-9)) * 1e-9;
+                char mname[64];
+                snprintf(mname, sizeof(mname), "fwht_f32_d%u", d);
+                record_metric(cfg, mname, "frontier", "portable-c99", 1U, "GFLOP/s", ns_p, "ns", &sp);
+                if (!cfg->json_mode) {
+                    printf("%-26s | %-21s | %4uT | %7.2f GF | %5.0f ns %5.1fGB/s\n",
+                           mname, "portable-c99", 1U, sp.median, ns_p, bw_p);
+                }
+            }
+
+            {
+                uint64_t tc = asmie_time_ns();
+                (void)asmie_fwht_f32(vec, d, 0U);
+                double cold_a = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                for (uint32_t r = 0U; r < runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    for (int it = 0; it < iters; it++) {
+                        (void)asmie_fwht_f32(vec, d, 0U);
+                    }
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    warm_a[r] = (flops1 * (double)iters / sec) * 1e-9;
+                }
+                compute_bench_stats(cold_a, warm_a, runs, &sa);
+                double ns_a = (flops1 / (sa.median * 1e9)) * 1e9;
+                double bw_a = (bytes1 / (ns_a * 1e-9)) * 1e-9;
+                char mname[64];
+                snprintf(mname, sizeof(mname), "fwht_f32_d%u", d);
+                record_metric(cfg, mname, "frontier", fisa, 1U, "GFLOP/s", ns_a, "ns", &sa);
+                if (!cfg->json_mode) {
+                    printf("%-26s | %-21s | %4uT | %7.2f GF | %5.0f ns %5.1fGB/s\n",
+                           mname, fisa, 1U, sa.median, ns_a, bw_a);
+                }
+            }
+            asmie_test_aligned_free(vec);
+        }
+    }
+
+    /* 2. OCP MXFP4 GEMV (4096x4096 / 1024x1024 quick, 1T & MT, % DRAM Roofline) */
+    {
+        const size_t M = cfg->quick_mode ? 1024U : 4096U;
+        const size_t K = cfg->quick_mode ? 1024U : 4096U;
+        size_t rb = asmie_dtype_row_bytes(ASMIE_DTYPE_MXFP4, K);
+        uint8_t *w_mx = (uint8_t *)alloc_aligned(64, M * rb);
+        float   *x_f  = (float *)alloc_aligned(64, K * sizeof(float));
+        float   *y_f  = (float *)alloc_aligned(64, M * sizeof(float));
+        float   *tmp  = (float *)alloc_aligned(64, K * sizeof(float));
+        for (size_t i = 0; i < K; i++) {
+            x_f[i] = rng_f32(-1.0f, 1.0f);
+            tmp[i] = rng_f32(-0.5f, 0.5f);
+        }
+        asmie_quantize_row_mxfp4(w_mx, tmp, K);
+        for (size_t r = 1U; r < M; r++) {
+            memcpy(w_mx + r * rb, w_mx, rb);
+        }
+        asmie_test_aligned_free(tmp);
+
+        const double flops1 = 2.0 * (double)M * (double)K;
+        const double bytes1 = (double)(M * rb + M * sizeof(float));
+        asmie_threadpool_t *tp = (mt_threads > 1U) ? asmie_threadpool_create(mt_threads) : NULL;
+
+        for (int use_mt = 0; use_mt <= ((tp != NULL) ? 1 : 0); use_mt++) {
+            uint32_t th = use_mt ? mt_threads : 1U;
+            asmie_threadpool_t *cur_tp = use_mt ? tp : NULL;
+            mt_mxfp4_job_t job;
+            job.y = y_f; job.w = w_mx; job.x = x_f; job.k = K; job.row_bytes = rb;
+
+            uint64_t tc = asmie_time_ns();
+            asmie_parallel_for(cur_tp, M, 16U, mt_mxfp4_worker, &job);
+            uint64_t dt_cold = asmie_time_ns() - tc;
+            if (dt_cold == 0U) dt_cold = 1000U;
+            double cold_gf = (flops1 / ((double)dt_cold * 1e-9)) * 1e-9;
+
+            asmie_parallel_for(cur_tp, M, 16U, mt_mxfp4_worker, &job);
+            uint64_t t1 = asmie_time_ns();
+            asmie_parallel_for(cur_tp, M, 16U, mt_mxfp4_worker, &job);
+            uint64_t dt1 = asmie_time_ns() - t1;
+            if (dt1 == 0U) dt1 = 1000U;
+            uint64_t target_ns = cfg->quick_mode ? UINT64_C(6000000) : UINT64_C(20000000);
+            uint64_t iters = target_ns / dt1;
+            if (iters < 2U) iters = 2U;
+            if (iters > 120U) iters = 120U;
+
+            double warm_gf[BENCH_MAX_RUNS];
+            double warm_bw[BENCH_MAX_RUNS];
+            memset(warm_gf, 0, sizeof(warm_gf));
+            memset(warm_bw, 0, sizeof(warm_bw));
+            for (uint32_t r = 0U; r < runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                for (uint64_t it = 0U; it < iters; it++) {
+                    asmie_parallel_for(cur_tp, M, 16U, mt_mxfp4_worker, &job);
+                }
+                double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                warm_gf[r] = (flops1 * (double)iters / sec) * 1e-9;
+                warm_bw[r] = (bytes1 * (double)iters / sec) * 1e-9;
+            }
+            bench_stats_t st;
+            compute_bench_stats(cold_gf, warm_gf, runs, &st);
+            qsort(warm_bw, runs, sizeof(double), cmp_double_asc);
+            double gbps = sorted_quantile(warm_bw, runs, 0.50);
+            double denom = use_mt ? cfg->roof.dram_mt_gbps : cfg->roof.dram_1t_gbps;
+            double rpct = (denom > 0.0) ? (100.0 * gbps / denom) : 0.0;
+            record_metric_roof(cfg, "gemv_mxfp4_f32", "frontier", fisa, th,
+                               "GFLOP/s", gbps, "GB/s", rpct, "dram", &st);
+            if (!cfg->json_mode) {
+                printf("%-26s | %-21s | %4uT | %7.2f GF | %5.1fGB/s %5.1f%%\n",
+                       "gemv_mxfp4_f32", fisa, th, st.median, gbps, rpct);
+            }
+        }
+        if (tp != NULL) asmie_threadpool_destroy(tp);
+        asmie_test_aligned_free(w_mx);
+        asmie_test_aligned_free(x_f);
+        asmie_test_aligned_free(y_f);
+    }
+
+    /* 3. ICLR 2026 TurboQuant 3-Bit KV-Cache (hd=128, kv=2048 & 8192: 10.24x RAM, cosine, us vs F32/I8) */
+    {
+        static const uint32_t kvlens[2] = {2048U, 8192U};
+        size_t n_kv = cfg->quick_mode ? 1U : 2U;
+        const uint32_t HD = 128U;
+        uint32_t pb = asmie_turboquant_packed_bytes(HD);
+        double ram_ratio = (double)(HD * sizeof(float)) / (double)pb;
+
+        for (size_t ki = 0; ki < n_kv; ki++) {
+            uint32_t KVLEN = kvlens[ki];
+            float   *q    = (float *)alloc_aligned(64, (size_t)HD * sizeof(float));
+            float   *qr   = (float *)alloc_aligned(64, (size_t)HD * sizeof(float));
+            float   *kf   = (float *)alloc_aligned(64, (size_t)KVLEN * HD * sizeof(float));
+            float   *vf   = (float *)alloc_aligned(64, (size_t)KVLEN * HD * sizeof(float));
+            int8_t  *ki8  = (int8_t *)alloc_aligned(64, (size_t)KVLEN * HD);
+            int8_t  *vi8  = (int8_t *)alloc_aligned(64, (size_t)KVLEN * HD);
+            float   *ks   = (float *)alloc_aligned(64, (size_t)KVLEN * sizeof(float));
+            float   *vs   = (float *)alloc_aligned(64, (size_t)KVLEN * sizeof(float));
+            uint8_t *kp   = (uint8_t *)alloc_aligned(64, (size_t)KVLEN * pb);
+            float   *out_f = (float *)alloc_aligned(64, (size_t)HD * sizeof(float));
+            float   *scr   = (float *)alloc_aligned(64, (size_t)(HD + 64U) * sizeof(float));
+            float   *krot  = (float *)alloc_aligned(64, (size_t)HD * sizeof(float));
+
+            for (uint32_t i = 0; i < HD; i++) q[i] = rng_f32(-0.8f, 0.8f);
+            memcpy(qr, q, (size_t)HD * sizeof(float));
+            (void)asmie_fwht_f32(qr, HD, UINT64_C(0x9E3779B97F4A7C15));
+
+            for (uint32_t t = 0; t < KVLEN; t++) {
+                float *kt = kf + (size_t)t * HD;
+                float *vt = vf + (size_t)t * HD;
+                float amax_k = 1e-6f, amax_v = 1e-6f;
+                for (uint32_t i = 0; i < HD; i++) {
+                    float mult = (i == 0U || i == 19U) ? 6.0f : 1.0f;
+                    kt[i] = rng_f32(-0.5f, 0.5f) * mult;
+                    vt[i] = rng_f32(-0.5f, 0.5f);
+                    if (fabsf(kt[i]) > amax_k) amax_k = fabsf(kt[i]);
+                    if (fabsf(vt[i]) > amax_v) amax_v = fabsf(vt[i]);
+                }
+                ks[t] = amax_k / 127.0f;
+                vs[t] = amax_v / 127.0f;
+                for (uint32_t i = 0; i < HD; i++) {
+                    ki8[(size_t)t * HD + i] = (int8_t)(kt[i] / ks[t]);
+                    vi8[(size_t)t * HD + i] = (int8_t)(vt[i] / vs[t]);
+                }
+                memcpy(krot, kt, (size_t)HD * sizeof(float));
+                (void)asmie_fwht_f32(krot, HD, UINT64_C(0x9E3779B97F4A7C15));
+                (void)asmie_turboquant_pack_3bit(kp + (size_t)t * pb, krot, HD);
+            }
+
+            /* Measure score cosine fidelity vs exact FP32 <q, k_t> over 256 positions */
+            double s_dot = 0.0, s_na = 0.0, s_nb = 0.0;
+            uint32_t n_chk = (KVLEN < 256U) ? KVLEN : 256U;
+            for (uint32_t t = 0; t < n_chk; t++) {
+                double exact = 0.0;
+                const float *kt = kf + (size_t)t * HD;
+                for (uint32_t i = 0; i < HD; i++) exact += (double)q[i] * (double)kt[i];
+                double approx = (double)asmie_turboquant_dot_3bit(qr, kp + (size_t)t * pb, HD);
+                s_dot += exact * approx;
+                s_na  += exact * exact;
+                s_nb  += approx * approx;
+            }
+            double cos_fid = (s_na > 0.0 && s_nb > 0.0) ? (s_dot / sqrt(s_na * s_nb)) : 0.0;
+
+            const double flops1 = 2.0 * (double)KVLEN * (double)HD;
+            const int iters = (KVLEN <= 2048U) ? (cfg->quick_mode ? 30 : 80) : 25;
+            volatile float sink = 0.0f;
+            uint64_t tc = asmie_time_ns();
+            float acc0 = 0.0f;
+            for (uint32_t t = 0; t < KVLEN; t++) {
+                acc0 += asmie_turboquant_dot_3bit(qr, kp + (size_t)t * pb, HD);
+            }
+            sink = acc0;
+            double cold_gf = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+
+            double warm_gf[BENCH_MAX_RUNS];
+            for (uint32_t r = 0U; r < runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                float acc = 0.0f;
+                for (int it = 0; it < iters; it++) {
+                    for (uint32_t t = 0; t < KVLEN; t++) {
+                        acc += asmie_turboquant_dot_3bit(qr, kp + (size_t)t * pb, HD);
+                    }
+                }
+                sink = acc;
+                double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                warm_gf[r] = (flops1 * (double)iters / sec) * 1e-9;
+            }
+            (void)sink;
+            bench_stats_t st;
+            compute_bench_stats(cold_gf, warm_gf, runs, &st);
+            double us_tq = (flops1 / (st.median * 1e9)) * 1e6;
+
+            /* Also time F32 & I8 full flash_attn at same KVLEN in full mode for direct latency comparison */
+            double us_f32 = 0.0, us_i8 = 0.0;
+            if (!cfg->quick_mode && best_tier != NULL) {
+                for (int is_i8 = 0; is_i8 <= 1; is_i8++) {
+                    asmie_attn_params_t ap;
+                    memset(&ap, 0, sizeof(ap));
+                    ap.k_cache         = is_i8 ? (const void *)ki8 : (const void *)kf;
+                    ap.v_cache         = is_i8 ? (const void *)vi8 : (const void *)vf;
+                    ap.k_scales        = is_i8 ? ks : NULL;
+                    ap.v_scales        = is_i8 ? vs : NULL;
+                    ap.scratch         = scr;
+                    ap.kv_len          = KVLEN;
+                    ap.head_dim        = HD;
+                    ap.v_head_dim      = HD;
+                    ap.kv_stride_bytes = is_i8 ? HD : (HD * (uint32_t)sizeof(float));
+                    ap.kv_dtype        = is_i8 ? ASMIE_DTYPE_I8 : ASMIE_DTYPE_F32;
+                    ap.scale           = 1.0f / sqrtf((float)HD);
+                    best_tier->kops.flash_attn_head_f32(out_f, q, &ap);
+                    uint64_t t0 = asmie_time_ns();
+                    for (int it = 0; it < iters; it++) {
+                        best_tier->kops.flash_attn_head_f32(out_f, q, &ap);
+                    }
+                    double us = ((double)(asmie_time_ns() - t0 + 1U) / (double)iters) * 1e-3;
+                    if (is_i8) us_i8 = us;
+                    else       us_f32 = us;
+                }
+            }
+
+            char mname[64];
+            if (KVLEN == 2048U) snprintf(mname, sizeof(mname), "turboquant_dot_3bit");
+            else                snprintf(mname, sizeof(mname), "turboquant_dot_3bit_kv%u", KVLEN);
+            record_metric(cfg, mname, "frontier", fisa, 1U, "GFLOP/s", us_tq, "us", &st);
+            if (!cfg->json_mode) {
+                printf("%-26s | %-21s | %4uT | %7.2f GF | %6.1fus %.2fx\n",
+                       mname, fisa, 1U, st.median, us_tq, ram_ratio);
+                if (!cfg->quick_mode) {
+                    printf("    [TurboQuant kv=%u: %.2fx RAM (%uB vs %zuB), score_cos=%.4f, "
+                           "tq_dot=%.1fus vs attn(F32=%.1fus, I8=%.1fus)]\n",
+                           KVLEN, ram_ratio, pb, (size_t)(HD * sizeof(float)), cos_fid,
+                           us_tq, us_f32, us_i8);
+                }
+            }
+            asmie_test_aligned_free(q);    asmie_test_aligned_free(qr);
+            asmie_test_aligned_free(kf);   asmie_test_aligned_free(vf);
+            asmie_test_aligned_free(ki8);  asmie_test_aligned_free(vi8);
+            asmie_test_aligned_free(ks);   asmie_test_aligned_free(vs);
+            asmie_test_aligned_free(kp);   asmie_test_aligned_free(out_f);
+            asmie_test_aligned_free(scr);  asmie_test_aligned_free(krot);
+        }
+    }
+
+    /* 4. Qwen3-Next Gated DeltaNet (64x64 + 128x128: AVX2 vs Portable, O(1) RAM) */
+    {
+        static const uint32_t dn_ds[2] = {64U, 128U};
+        size_t n_dn = cfg->quick_mode ? 1U : 2U;
+        for (size_t di = 0; di < n_dn; di++) {
+            uint32_t D = dn_ds[di];
+            float *state = (float *)alloc_aligned(64, (size_t)D * D * sizeof(float));
+            float *q     = (float *)alloc_aligned(64, (size_t)D * sizeof(float));
+            float *k     = (float *)alloc_aligned(64, (size_t)D * sizeof(float));
+            float *v     = (float *)alloc_aligned(64, (size_t)D * sizeof(float));
+            float *gate  = (float *)alloc_aligned(64, (size_t)D * sizeof(float));
+            float *out   = (float *)alloc_aligned(64, (size_t)D * sizeof(float));
+            for (uint32_t i = 0; i < D; i++) {
+                q[i] = rng_f32(-0.1f, 0.1f); k[i] = rng_f32(-0.1f, 0.1f);
+                v[i] = rng_f32(-0.5f, 0.5f); gate[i] = rng_f32(-1.0f, 1.0f);
+            }
+            const double flops1 = 7.0 * (double)D * (double)D;
+            const int iters = (D == 64U) ? (cfg->quick_mode ? 1000 : 4000) : 1500;
+            char mname[64];
+            if (D == 128U) snprintf(mname, sizeof(mname), "deltanet_step_f32");
+            else           snprintf(mname, sizeof(mname), "deltanet_step_f32_d%u", D);
+
+            if (!cfg->quick_mode) {
+                memset(state, 0, (size_t)D * D * sizeof(float));
+                uint64_t tc = asmie_time_ns();
+                bench_portable_deltanet_f32(out, state, q, k, v, gate, 0.95f, 0.25f, D, D);
+                double cold_p = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                double warm_p[BENCH_MAX_RUNS];
+                for (uint32_t r = 0U; r < runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    for (int it = 0; it < iters; it++) {
+                        bench_portable_deltanet_f32(out, state, q, k, v, gate, 0.95f, 0.25f, D, D);
+                    }
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    warm_p[r] = (flops1 * (double)iters / sec) * 1e-9;
+                }
+                bench_stats_t sp;
+                compute_bench_stats(cold_p, warm_p, runs, &sp);
+                double us_p = (flops1 / (sp.median * 1e9)) * 1e6;
+                record_metric(cfg, mname, "frontier", "portable-c99", 1U, "GFLOP/s", us_p, "us", &sp);
+                if (!cfg->json_mode) {
+                    printf("%-26s | %-21s | %4uT | %7.2f GF | %6.2fus O(1)%uKB\n",
+                           mname, "portable-c99", 1U, sp.median, us_p, (D * D * 4U) / 1024U);
+                }
+            }
+
+            {
+                memset(state, 0, (size_t)D * D * sizeof(float));
+                uint64_t tc = asmie_time_ns();
+                (void)asmie_deltanet_step_f32(out, state, q, k, v, gate, 0.95f, 0.25f, D, D);
+                double cold_a = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                double warm_a[BENCH_MAX_RUNS];
+                for (uint32_t r = 0U; r < runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    for (int it = 0; it < iters; it++) {
+                        (void)asmie_deltanet_step_f32(out, state, q, k, v, gate, 0.95f, 0.25f, D, D);
+                    }
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    warm_a[r] = (flops1 * (double)iters / sec) * 1e-9;
+                }
+                bench_stats_t sa;
+                compute_bench_stats(cold_a, warm_a, runs, &sa);
+                double us_a = (flops1 / (sa.median * 1e9)) * 1e6;
+                record_metric(cfg, mname, "frontier", fisa, 1U, "GFLOP/s", us_a, "us", &sa);
+                if (!cfg->json_mode) {
+                    printf("%-26s | %-21s | %4uT | %7.2f GF | %6.2fus O(1)%uKB\n",
+                           mname, fisa, 1U, sa.median, us_a, (D * D * 4U) / 1024U);
+                }
+            }
+            asmie_test_aligned_free(state); asmie_test_aligned_free(q);
+            asmie_test_aligned_free(k);     asmie_test_aligned_free(v);
+            asmie_test_aligned_free(gate);  asmie_test_aligned_free(out);
+        }
+    }
+
+    /* 5. Radix Prefix KV Snapshot Reuse (128-tok shared prefix TTFT speedup + 0.0e+00 parity) */
+    {
+        const uint32_t PRE_LEN = cfg->quick_mode ? 64U : 128U;
+        const uint32_t SUF_LEN = 16U;
+        bench_model_t bm;
+        bm_build_synth_llama(&bm, ASMIE_DTYPE_Q4_0, 4U, 128U, 256U, 4U, 2U, 256U, PRE_LEN + SUF_LEN + 16U);
+
+        asmie_ctx_params_t cp = asmie_ctx_default_params();
+        cp.max_seq_len      = PRE_LEN + SUF_LEN + 16U;
+        cp.max_batch_tokens = 16U;
+        cp.n_threads        = 1U;
+        cp.kv_dtype         = ASMIE_DTYPE_I8;
+        asmie_ctx_t *ctx = NULL;
+        if (asmie_ctx_create(&ctx, &bm.model, &cp) == ASMIE_OK) {
+            int32_t all_toks[144];
+            for (uint32_t i = 0; i < PRE_LEN + SUF_LEN; i++) all_toks[i] = (int32_t)((i * 7U + 3U) % 256U);
+            float *lg = NULL;
+            float ref_lg[256];
+
+            /* Build snapshot once at PRE_LEN */
+            for (uint32_t p = 0; p < PRE_LEN; p += 16U) {
+                (void)asmie_eval_batch(ctx, all_toks + p, 16U, p, &lg);
+            }
+            size_t snap_sz = asmie_ctx_prefix_size(ctx);
+            uint8_t *snap  = (uint8_t *)alloc_aligned(64, snap_sz);
+            size_t wr = 0U;
+            (void)asmie_ctx_prefix_save(ctx, snap, snap_sz, &wr);
+            (void)asmie_eval_batch(ctx, all_toks + PRE_LEN, SUF_LEN, PRE_LEN, &lg);
+            memcpy(ref_lg, lg, sizeof(ref_lg));
+
+            double warm_sp[BENCH_MAX_RUNS];
+            double cold_ms_sum = 0.0, hit_ms_sum = 0.0;
+            float max_drift = 0.0f;
+            for (uint32_t r = 0U; r < runs; r++) {
+                /* Cold TTFT: evaluate full prefix + suffix */
+                asmie_ctx_reset_kv(ctx);
+                uint64_t t0 = asmie_time_ns();
+                for (uint32_t p = 0; p < PRE_LEN + SUF_LEN; p += 16U) {
+                    (void)asmie_eval_batch(ctx, all_toks + p, 16U, p, &lg);
+                }
+                uint64_t dt_cold = asmie_time_ns() - t0 + 1U;
+
+                /* Cached TTFT: restore ASPX snapshot + evaluate suffix only */
+                asmie_ctx_reset_kv(ctx);
+                uint64_t t1 = asmie_time_ns();
+                (void)asmie_ctx_prefix_restore(ctx, snap, wr);
+                (void)asmie_eval_batch(ctx, all_toks + PRE_LEN, SUF_LEN, PRE_LEN, &lg);
+                uint64_t dt_hit = asmie_time_ns() - t1 + 1U;
+
+                for (uint32_t v = 0; v < 256U; v++) {
+                    float d = fabsf(lg[v] - ref_lg[v]);
+                    if (d > max_drift) max_drift = d;
+                }
+                warm_sp[r] = (double)dt_cold / (double)dt_hit;
+                cold_ms_sum += (double)dt_cold * 1e-6;
+                hit_ms_sum  += (double)dt_hit * 1e-6;
+            }
+            bench_stats_t st;
+            compute_bench_stats(warm_sp[0], warm_sp, runs, &st);
+            record_metric(cfg, "radix_prefix_ttft_speedup", "frontier", fisa, 1U,
+                          "x", hit_ms_sum / (double)runs, "ms", &st);
+            if (!cfg->json_mode) {
+                char plabel[40];
+                snprintf(plabel, sizeof(plabel), "radix_prefix_ttft (%u+%u)", PRE_LEN, SUF_LEN);
+                printf("%-26s | %-21s | %4uT | %7.2fx   | %.2fms->%.2fms\n",
+                       plabel, fisa, 1U, st.median,
+                       cold_ms_sum / (double)runs, hit_ms_sum / (double)runs);
+                printf("    [Radix ASPX %zu B: bit-exact drift=%.1e]\n", wr, (double)max_drift);
+            }
+            asmie_test_aligned_free(snap);
+            asmie_ctx_destroy(ctx);
+        }
+        bm_free(&bm);
+    }
+
+    /* 6. Training-Free N-Gram Speculative Decoding (speedup, acceptance & bit-exact parity) */
+    {
+        const uint32_t SL   = cfg->quick_mode ? 4U : 6U;
+        const uint32_t SH   = cfg->quick_mode ? 128U : 256U;
+        const uint32_t SFFN = cfg->quick_mode ? 256U : 768U;
+        const uint32_t SNH  = cfg->quick_mode ? 4U : 8U;
+        const uint32_t SGEN = cfg->quick_mode ? 24U : 32U;
+        bench_model_t bm;
+        bm_build_synth_llama(&bm, ASMIE_DTYPE_Q4_0, SL, SH, SFFN, SNH, 2U, 64U, 128U);
+        asmie_ctx_params_t cp = asmie_ctx_default_params();
+        cp.max_seq_len = 128U; cp.max_batch_tokens = 16U; cp.n_threads = 1U;
+        cp.kv_dtype = ASMIE_DTYPE_I8;
+        asmie_ctx_t *ctx = NULL;
+        if (asmie_ctx_create(&ctx, &bm.model, &cp) == ASMIE_OK) {
+            asmie_gen_params_t gp = asmie_gen_default_params();
+            gp.max_new_tokens = SGEN; gp.stop_token_id = -1; gp.sampler.temperature = 0.0f;
+            int32_t seed_p[8] = {1, 2, 3, 4, 1, 2, 3, 4};
+            int32_t base_out[64];
+            uint32_t n_base = 0U;
+            (void)asmie_generate_tokens(ctx, seed_p, 8U, &gp, base_out, &n_base);
+
+            /* Construct realistic copy/edit prompt containing repeating prior span */
+            int32_t prompt[32];
+            for (uint32_t i = 0; i < 8U; i++) prompt[i] = seed_p[i];
+            for (uint32_t i = 0; i < 16U; i++) prompt[8U + i] = base_out[i % n_base];
+            for (uint32_t i = 0; i < 8U; i++) prompt[24U + i] = seed_p[i];
+
+            asmie_ctx_reset_kv(ctx);
+            int32_t ref_toks[64];
+            uint32_t n_ref = 0U;
+            (void)asmie_generate_tokens(ctx, prompt, 32U, &gp, ref_toks, &n_ref);
+
+            double warm_sp[BENCH_MAX_RUNS];
+            double base_tps = 0.0, spec_tps = 0.0;
+            uint64_t drafted = 0U, accepted = 0U;
+            int exact_ok = 1;
+            for (uint32_t r = 0U; r < runs; r++) {
+                asmie_ctx_reset_kv(ctx);
+                uint64_t t0 = asmie_time_ns();
+                (void)asmie_generate_tokens(ctx, prompt, 32U, &gp, base_out, &n_base);
+                uint64_t dt_base = asmie_time_ns() - t0 + 1U;
+
+                asmie_ctx_reset_kv(ctx);
+                bench_spec_sink_t sink;
+                memset(&sink, 0, sizeof(sink));
+                asmie_spec_stats_t sstat;
+                memset(&sstat, 0, sizeof(sstat));
+                uint64_t t1 = asmie_time_ns();
+                (void)asmie_generate_speculative_ngram(ctx, prompt, 32U, SGEN, 2U, 5U,
+                                                       &gp.sampler, bench_spec_cb, &sink, &sstat);
+                uint64_t dt_spec = asmie_time_ns() - t1 + 1U;
+
+                if (sink.count != n_ref || memcmp(sink.tokens, ref_toks, (size_t)n_ref * sizeof(int32_t)) != 0) {
+                    exact_ok = 0;
+                }
+                drafted = sstat.total_drafted;
+                accepted = sstat.total_accepted;
+                warm_sp[r] = (double)dt_base / (double)dt_spec;
+                base_tps = (double)n_base / ((double)dt_base * 1e-9);
+                spec_tps = (double)sink.count / ((double)dt_spec * 1e-9);
+            }
+            bench_stats_t st;
+            compute_bench_stats(warm_sp[0], warm_sp, runs, &st);
+            double acc_pct = (drafted > 0U) ? (100.0 * (double)accepted / (double)drafted) : 0.0;
+            record_metric(cfg, "spec_ngram_speedup", "frontier", fisa, 1U,
+                          "x", acc_pct, "pct", &st);
+            if (!cfg->json_mode) {
+                printf("%-26s | %-21s | %4uT | %7.2fx   | acc=%.0f%% %s\n",
+                       "spec_ngram_lossless", fisa, 1U, st.median, acc_pct,
+                       exact_ok ? "EXACT" : "DIFF");
+                printf("    [N-gram spec: base=%.0f t/s -> spec=%.0f t/s, drafted=%llu accepted=%llu]\n",
+                       base_tps, spec_tps, (unsigned long long)drafted, (unsigned long long)accepted);
+            }
+            asmie_ctx_destroy(ctx);
+        }
+        bm_free(&bm);
+    }
+}
+
+/* ============================================================================
+ * 2. Synthetic Full-LLM End-to-End Decode & Prefill Benchmarks
+ * ============================================================================ */
+
+static void bench_one_llm(bench_cfg_t *cfg, const char *model_label, const char *metric_id,
+                          asmie_dtype_t wdt, uint32_t n_layers, uint32_t full_layers,
+                          uint32_t H, uint32_t FFN, uint32_t nh, uint32_t nkvh,
+                          uint32_t vocab, uint32_t max_seq,
+                          uint64_t isa_mask, const char *isa_label,
+                          uint32_t n_threads, uint32_t n_decode_toks) {
+    bench_model_t bm;
+    bm_build_synth_llama(&bm, wdt, n_layers, H, FFN, nh, nkvh, vocab, max_seq);
 
     asmie_ctx_params_t cp = asmie_ctx_default_params();
     cp.max_seq_len      = max_seq;
@@ -1426,12 +2378,35 @@ static void run_e2e_llm_benchmarks(bench_cfg_t *cfg, const isa_tier_t *tiers,
     }
 
     /* Tier 4: 1B-class layer bench (H=2048, FFN=5632, 22L -> timed on 2L scaled to 22L) */
-    for (size_t di = 1; di < sizeof(wdts_k) / sizeof(wdts_k[0]); di++) {
-        bench_one_llm(cfg, "LLM-1B (22L*)", "llm_1b", wdts_k[di], 2U, 22U, 2048U, 5632U, 16U, 4U, 2048U, 256U,
+    static const asmie_dtype_t wdts_big[] = {
+        ASMIE_DTYPE_Q4_0, ASMIE_DTYPE_Q4_K, ASMIE_DTYPE_MXFP4, ASMIE_DTYPE_TQ1_58_TILE
+    };
+    for (size_t di = 0; di < sizeof(wdts_big) / sizeof(wdts_big[0]); di++) {
+        bench_one_llm(cfg, "LLM-1B (22L*)", "llm_1b", wdts_big[di], 2U, 22U, 2048U, 5632U, 16U, 4U, 2048U, 256U,
                       best->override_mask, best->label, 1U, 6U);
         if (mt_threads > 1U) {
-            bench_one_llm(cfg, "LLM-1B (22L*)", "llm_1b", wdts_k[di], 2U, 22U, 2048U, 5632U, 16U, 4U, 2048U, 256U,
+            bench_one_llm(cfg, "LLM-1B (22L*)", "llm_1b", wdts_big[di], 2U, 22U, 2048U, 5632U, 16U, 4U, 2048U, 256U,
                           best->override_mask, best->label, mt_threads, 6U);
+        }
+    }
+
+    /* Tier 5: 3B-class layer bench (H=3072, FFN=8192, 28L -> timed on 1L scaled to 28L) */
+    for (size_t di = 0; di < sizeof(wdts_big) / sizeof(wdts_big[0]); di++) {
+        bench_one_llm(cfg, "LLM-3B (28L*)", "llm_3b", wdts_big[di], 1U, 28U, 3072U, 8192U, 24U, 8U, 2048U, 256U,
+                      best->override_mask, best->label, 1U, 4U);
+        if (mt_threads > 1U) {
+            bench_one_llm(cfg, "LLM-3B (28L*)", "llm_3b", wdts_big[di], 1U, 28U, 3072U, 8192U, 24U, 8U, 2048U, 256U,
+                          best->override_mask, best->label, mt_threads, 4U);
+        }
+    }
+
+    /* Tier 6: 7B-class layer bench (H=4096, FFN=11008, 32L -> timed on 1L scaled to 32L) */
+    for (size_t di = 0; di < sizeof(wdts_big) / sizeof(wdts_big[0]); di++) {
+        bench_one_llm(cfg, "LLM-7B (32L*)", "llm_7b", wdts_big[di], 1U, 32U, 4096U, 11008U, 32U, 8U, 2048U, 256U,
+                      best->override_mask, best->label, 1U, 4U);
+        if (mt_threads > 1U) {
+            bench_one_llm(cfg, "LLM-7B (32L*)", "llm_7b", wdts_big[di], 1U, 32U, 4096U, 11008U, 32U, 8U, 2048U, 256U,
+                          best->override_mask, best->label, mt_threads, 4U);
         }
     }
     if (!cfg->json_mode) {
@@ -1507,7 +2482,9 @@ int main(int argc, char **argv) {
     memset(tiers, 0, sizeof(tiers));
     size_t n_tiers = init_isa_tiers(tiers, &cpu);
 
+    run_roofline_calibration(&cfg, &cpu, mt_threads);
     run_microkernel_benchmarks(&cfg, tiers, n_tiers, mt_threads);
+    run_frontier_benchmarks(&cfg, &tiers[n_tiers - 1U], mt_threads);
     run_e2e_llm_benchmarks(&cfg, tiers, n_tiers, mt_threads);
 
     if (cfg.json_mode) {

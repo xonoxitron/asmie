@@ -1,14 +1,20 @@
 /**
- * ASMIE - Assembly Inference Engine (v0.3.0)
- * bindings/node/asmie.mjs - Zero-Dependency Node.js / Bun / Deno ESM SDK & WASM SIMD128 Bridge
+ * ASMIE - Assembly Inference Engine (v0.4.0)
+ * bindings/node/asmie.mjs - Zero-Dependency Node.js / Bun / Deno ESM SDK,
+ * Frontier Primitives & WASM SIMD128 Bridge
  *
  * Strictly zero external npm dependencies (100% standard Node/Web built-ins):
  *   1. Typed async CLI bridge over `asmie-cli --json` (hostFeatures, info, verifyModel,
- *      exportAsmie, generate, stream async iterator, embed, nanoBench).
+ *      exportAsmie, generate, stream async iterator, embed, nanoBench, LoRA,
+ *      TurboQuant KV, prefix save/restore, N-gram speculative decoding).
  *   2. Direct WebAssembly SIMD128 microkernel bridge loading ASMIE's real
  *      `src/kernels/wasm/wasm_simd128.wat` (WASM32) and
  *      `src/kernels/wasm/wasm64_simd128.wat` (WASM64 Memory64) via an embedded
  *      pure-JS spec-exact WAT-to-WASM assembler.
+ *   3. Pure-JS zero-dep v0.4.0 frontier & multimodal primitives matching
+ *      `include/asmie/asmie_frontier.h` & `include/asmie/asmie_multimodal.h`
+ *      (FWHT, TurboQuant 3-bit KV, OCP MXFP4, Gated DeltaNet, Whisper Mel
+ *      spectrogram, SigLIP vision patch embedding, cross-modal projector).
  */
 
 import { Buffer } from "node:buffer";
@@ -19,7 +25,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -162,6 +168,23 @@ function buildCommonCliArgs(options, args) {
   if (options.kvDtype) {
     args.push("--kv-dtype", String(options.kvDtype));
   }
+  if (options.kvType) {
+    args.push("--kv-type", String(options.kvType));
+  } else if (options.turboquantKv) {
+    args.push("--kv-type", "turboquant");
+  }
+  if (options.lora) {
+    args.push("--lora", String(options.lora));
+  }
+  if (options.loraSha256) {
+    args.push("--lora-sha256", String(options.loraSha256));
+  }
+  if (options.prefixSave) {
+    args.push("--prefix-save", String(options.prefixSave));
+  }
+  if (options.prefixLoad) {
+    args.push("--prefix-load", String(options.prefixLoad));
+  }
   if (options.sinkLen !== undefined && options.sinkLen !== null) {
     args.push("--sink-len", String(options.sinkLen));
   }
@@ -209,6 +232,9 @@ function buildGenerateCliArgs(options, jsonModeFlag) {
   }
   if (options.speculative) {
     args.push("--speculative", String(options.speculative));
+  }
+  if (options.specNgram) {
+    args.push("--spec-ngram");
   }
   if (options.draftModel) {
     args.push("--draft-model", String(options.draftModel));
@@ -565,6 +591,44 @@ export class AsmieClient {
     }
     return this._execJson(args, options);
   }
+
+  async prefixSave(options) {
+    if (!options || !options.model || !options.prefixSave) {
+      throw new AsmieError("prefixSave() requires options.model and options.prefixSave", {
+        code: "INVALID_ARG",
+      });
+    }
+    return this.generate({ maxTokens: 0, temperature: 0, ...options });
+  }
+
+  async prefixRestore(options) {
+    if (!options || !options.model || !options.prefixLoad) {
+      throw new AsmieError("prefixRestore() requires options.model and options.prefixLoad", {
+        code: "INVALID_ARG",
+      });
+    }
+    return this.generate(options);
+  }
+
+  async specNgram(options) {
+    if (!options || !options.model) {
+      throw new AsmieError("specNgram() requires options.model", { code: "INVALID_ARG" });
+    }
+    return this.generate({ ...options, specNgram: true });
+  }
+
+  async lora(options) {
+    if (!options || !options.model || !options.lora) {
+      throw new AsmieError("lora() requires options.model and options.lora", {
+        code: "INVALID_ARG",
+      });
+    }
+    return this.generate(options);
+  }
+
+  async evalEmbedding(options) {
+    return this.embed(options);
+  }
 }
 
 const defaultClient = new AsmieClient();
@@ -597,8 +661,28 @@ export function embed(options) {
   return defaultClient.embed(options);
 }
 
+export function evalEmbedding(options) {
+  return defaultClient.evalEmbedding(options);
+}
+
 export function nanoBench(options) {
   return defaultClient.nanoBench(options);
+}
+
+export function prefixSave(options) {
+  return defaultClient.prefixSave(options);
+}
+
+export function prefixRestore(options) {
+  return defaultClient.prefixRestore(options);
+}
+
+export function specNgram(options) {
+  return defaultClient.specNgram(options);
+}
+
+export function lora(options) {
+  return defaultClient.lora(options);
 }
 
 /* ============================================================================
@@ -1608,4 +1692,628 @@ export function loadWasmKernels(options = {}) {
   }
 
   return new WasmKernels(instance, memory, use64, wasmBytes, watPath);
+}
+
+/* ============================================================================
+ * 5. v0.4.0 Frontier & Multimodal Primitives (Zero-Dep JS / WASM Bridge)
+ * ============================================================================ */
+
+const TURBOQUANT_CENTROIDS_3BIT = new Float32Array([
+  -2.1520, -1.3440, -0.7560, -0.2451,
+   0.2451,  0.7560,  1.3440,  2.1520,
+]);
+
+const FP4_E2M1_TABLE = new Float32Array([
+   0.0,  0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0,
+  -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+]);
+
+export function frontierBackendName() {
+  if (supportsWasm64()) {
+    return "js-wasm64-simd128-frontier";
+  }
+  if (supportsWasmSimd128()) {
+    return "js-wasm32-simd128-frontier";
+  }
+  return "js-scalar-frontier";
+}
+
+function splitmix64Next(stateObj) {
+  stateObj.s = (stateObj.s + 0x9e3779b97f4a7c15n) & 0xffffffffffffffffn;
+  let z = stateObj.s;
+  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & 0xffffffffffffffffn;
+  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & 0xffffffffffffffffn;
+  return z ^ (z >> 31n);
+}
+
+function rademacherSigns(n, seed) {
+  const signs = new Int8Array(n);
+  if (seed === 0n) {
+    signs.fill(1);
+    return signs;
+  }
+  const st = { s: seed & 0xffffffffffffffffn };
+  let bits = 0n;
+  for (let i = 0; i < n; i++) {
+    if ((i & 63) === 0) {
+      bits = splitmix64Next(st);
+    }
+    signs[i] = ((bits >> BigInt(i & 63)) & 1n) === 1n ? -1 : 1;
+  }
+  return signs;
+}
+
+/**
+ * Orthonormal randomized Fast Walsh-Hadamard Transform (power-of-2 length).
+ * Applies symmetric D * (H / sqrt(n)) * D so fwhtF32(fwhtF32(x, seed), seed) == x.
+ * Modifies `x` in-place and returns `x`.
+ */
+export function fwhtF32(x, seed = 0n) {
+  const n = x.length;
+  if (n === 0 || (n & (n - 1)) !== 0) {
+    throw new AsmieError(`fwhtF32 requires power-of-2 length > 0, got ${n}`, {
+      code: "INVALID_ARG",
+    });
+  }
+  const seedBig = typeof seed === "bigint" ? seed : BigInt(seed >>> 0);
+  const signs = rademacherSigns(n, seedBig);
+
+  if (seedBig !== 0n) {
+    for (let i = 0; i < n; i++) {
+      x[i] *= signs[i];
+    }
+  }
+  for (let len = 1; len < n; len <<= 1) {
+    const step = len << 1;
+    for (let i = 0; i < n; i += step) {
+      for (let j = 0; j < len; j++) {
+        const a = x[i + j];
+        const b = x[i + j + len];
+        x[i + j] = a + b;
+        x[i + j + len] = a - b;
+      }
+    }
+  }
+  const invSqrt = 1.0 / Math.sqrt(n);
+  if (seedBig !== 0n) {
+    for (let i = 0; i < n; i++) {
+      x[i] *= invSqrt * signs[i];
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      x[i] *= invSqrt;
+    }
+  }
+  return x;
+}
+
+export function turboquantPackedBytes(d) {
+  if (!Number.isInteger(d) || d <= 0) {
+    return 0;
+  }
+  return 2 + Math.floor((d * 3 + 7) / 8);
+}
+
+export function turboquantPack3Bit(srcRotated) {
+  const d = srcRotated.length;
+  if (d === 0) {
+    throw new AsmieError("turboquantPack3Bit requires non-empty input", { code: "INVALID_ARG" });
+  }
+  const out = new Uint8Array(turboquantPackedBytes(d));
+  let normSq = 0;
+  for (let i = 0; i < d; i++) {
+    normSq += srcRotated[i] * srcRotated[i];
+  }
+  const norm = Math.sqrt(normSq);
+  const dv = new DataView(out.buffer);
+  dv.setUint16(0, f32ToF16(norm), true);
+  if (norm === 0) {
+    return out;
+  }
+  const invScale = Math.sqrt(d) / norm;
+  for (let i = 0; i < d; i++) {
+    const v = srcRotated[i] * invScale;
+    let bestCode = 0;
+    let bestErr = Math.abs(v - TURBOQUANT_CENTROIDS_3BIT[0]);
+    for (let c = 1; c < 8; c++) {
+      const err = Math.abs(v - TURBOQUANT_CENTROIDS_3BIT[c]);
+      if (err < bestErr) {
+        bestErr = err;
+        bestCode = c;
+      }
+    }
+    const bitPos = i * 3;
+    const byteIdx = 2 + (bitPos >>> 3);
+    const bitOff = bitPos & 7;
+    out[byteIdx] |= (bestCode << bitOff) & 0xff;
+    if (bitOff > 5) {
+      out[byteIdx + 1] |= bestCode >>> (8 - bitOff);
+    }
+  }
+  return out;
+}
+
+export function turboquantUnpack3Bit(srcPacked, d) {
+  const need = turboquantPackedBytes(d);
+  if (need === 0 || srcPacked.byteLength < need) {
+    throw new AsmieError(`turboquantUnpack3Bit buffer too small for d=${d}`, {
+      code: "INVALID_ARG",
+    });
+  }
+  const out = new Float32Array(d);
+  const dv = new DataView(srcPacked.buffer, srcPacked.byteOffset, srcPacked.byteLength);
+  const norm = f16ToF32(dv.getUint16(0, true));
+  if (norm === 0) {
+    return out;
+  }
+  const scale = norm / Math.sqrt(d);
+  for (let i = 0; i < d; i++) {
+    const bitPos = i * 3;
+    const byteIdx = 2 + (bitPos >>> 3);
+    const bitOff = bitPos & 7;
+    let code = (srcPacked[byteIdx] >>> bitOff) & 0x07;
+    if (bitOff > 5) {
+      code |= (srcPacked[byteIdx + 1] << (8 - bitOff)) & 0x07;
+    }
+    out[i] = TURBOQUANT_CENTROIDS_3BIT[code] * scale;
+  }
+  return out;
+}
+
+export function turboquantDot3Bit(qRotated, kPacked, d = qRotated.length) {
+  const need = turboquantPackedBytes(d);
+  if (need === 0 || qRotated.length < d || kPacked.byteLength < need) {
+    throw new AsmieError(`turboquantDot3Bit invalid args for d=${d}`, { code: "INVALID_ARG" });
+  }
+  const dv = new DataView(kPacked.buffer, kPacked.byteOffset, kPacked.byteLength);
+  const norm = f16ToF32(dv.getUint16(0, true));
+  if (norm === 0) {
+    return 0;
+  }
+  let acc = 0;
+  for (let i = 0; i < d; i++) {
+    const bitPos = i * 3;
+    const byteIdx = 2 + (bitPos >>> 3);
+    const bitOff = bitPos & 7;
+    let code = (kPacked[byteIdx] >>> bitOff) & 0x07;
+    if (bitOff > 5) {
+      code |= (kPacked[byteIdx + 1] << (8 - bitOff)) & 0x07;
+    }
+    acc += qRotated[i] * TURBOQUANT_CENTROIDS_3BIT[code];
+  }
+  return acc * (norm / Math.sqrt(d));
+}
+
+export function e8m0ToF32(e) {
+  const u = e & 0xff;
+  if (u === 0) return Math.pow(2, -127);
+  if (u === 0xff) return NaN;
+  return Math.pow(2, u - 127);
+}
+
+export function fp4E2m1ToF32(nibble) {
+  return FP4_E2M1_TABLE[nibble & 0x0f];
+}
+
+function quantizeSingleFp4E2m1(val) {
+  const sign = val < 0 ? 8 : 0;
+  const a = Math.abs(val);
+  let mag = 0;
+  if (a < 0.25) mag = 0;
+  else if (a < 0.75) mag = 1;
+  else if (a < 1.25) mag = 2;
+  else if (a < 1.75) mag = 3;
+  else if (a < 2.5) mag = 4;
+  else if (a < 3.5) mag = 5;
+  else if (a < 5.0) mag = 6;
+  else mag = 7;
+  return sign | mag;
+}
+
+export function quantizeRowMxfp4(src) {
+  if (src.length === 0 || src.length % 32 !== 0) {
+    throw new AsmieError(`quantizeRowMxfp4 requires length divisible by 32, got ${src.length}`, {
+      code: "INVALID_ARG",
+    });
+  }
+  const nb = src.length / 32;
+  const out = new Uint8Array(nb * 17);
+  for (let b = 0; b < nb; b++) {
+    const base = b * 32;
+    let amax = 0;
+    for (let j = 0; j < 32; j++) {
+      const v = Math.abs(src[base + j]);
+      if (v > amax) amax = v;
+    }
+    let e = 0;
+    let invScale = 0;
+    if (amax > 0) {
+      const expRaw = Math.floor(Math.log2(amax / 6.0)) + 1;
+      const eClamped = Math.max(-126, Math.min(127, expRaw));
+      e = (eClamped + 127) & 0xff;
+      invScale = Math.pow(2, -eClamped);
+    }
+    const off = b * 17;
+    out[off] = e;
+    for (let j = 0; j < 16; j++) {
+      const lo = quantizeSingleFp4E2m1(src[base + j] * invScale);
+      const hi = quantizeSingleFp4E2m1(src[base + j + 16] * invScale);
+      out[off + 1 + j] = (lo & 0x0f) | ((hi & 0x0f) << 4);
+    }
+  }
+  return out;
+}
+
+export function dequantizeRowMxfp4(srcBlocks, n) {
+  if (n === 0 || n % 32 !== 0) {
+    throw new AsmieError(`dequantizeRowMxfp4 requires n divisible by 32, got ${n}`, {
+      code: "INVALID_ARG",
+    });
+  }
+  const nb = n / 32;
+  if (srcBlocks.byteLength < nb * 17) {
+    throw new AsmieError("dequantizeRowMxfp4 buffer too small", { code: "INVALID_ARG" });
+  }
+  const out = new Float32Array(n);
+  for (let b = 0; b < nb; b++) {
+    const off = b * 17;
+    const scale = e8m0ToF32(srcBlocks[off]);
+    const base = b * 32;
+    for (let j = 0; j < 16; j++) {
+      const packed = srcBlocks[off + 1 + j];
+      out[base + j] = FP4_E2M1_TABLE[packed & 0x0f] * scale;
+      out[base + j + 16] = FP4_E2M1_TABLE[packed >>> 4] * scale;
+    }
+  }
+  return out;
+}
+
+export function vecDotMxfp4F32(wBlocks, x, k = x.length) {
+  if (k === 0 || k % 32 !== 0 || x.length < k) {
+    throw new AsmieError(`vecDotMxfp4F32 invalid k=${k}`, { code: "INVALID_ARG" });
+  }
+  const nb = k / 32;
+  if (wBlocks.byteLength < nb * 17) {
+    throw new AsmieError("vecDotMxfp4F32 weight buffer too small", { code: "INVALID_ARG" });
+  }
+  let sum = 0;
+  for (let b = 0; b < nb; b++) {
+    const off = b * 17;
+    const scale = e8m0ToF32(wBlocks[off]);
+    const base = b * 32;
+    let bsum = 0;
+    for (let j = 0; j < 16; j++) {
+      const packed = wBlocks[off + 1 + j];
+      bsum += FP4_E2M1_TABLE[packed & 0x0f] * x[base + j];
+      bsum += FP4_E2M1_TABLE[packed >>> 4] * x[base + j + 16];
+    }
+    sum += bsum * scale;
+  }
+  return sum;
+}
+
+export function gemvMxfp4F32(wBlocks, x, m, k) {
+  if (m <= 0 || k <= 0 || k % 32 !== 0 || x.length < k) {
+    throw new AsmieError(`gemvMxfp4F32 invalid dims m=${m}, k=${k}`, { code: "INVALID_ARG" });
+  }
+  const rowBytes = (k / 32) * 17;
+  if (wBlocks.byteLength < m * rowBytes) {
+    throw new AsmieError("gemvMxfp4F32 weight buffer too small", { code: "INVALID_ARG" });
+  }
+  const y = new Float32Array(m);
+  for (let r = 0; r < m; r++) {
+    const rowView = wBlocks.subarray(r * rowBytes, (r + 1) * rowBytes);
+    y[r] = vecDotMxfp4F32(rowView, x, k);
+  }
+  return y;
+}
+
+export function deltanetStepF32(state, q, k, v, gate, alpha, beta, dK, dV) {
+  if (dK <= 0 || dV <= 0 || state.length < dK * dV || q.length < dK || k.length < dK || v.length < dV) {
+    throw new AsmieError("deltanetStepF32 invalid dimensions", { code: "INVALID_ARG" });
+  }
+  if (gate !== null && gate !== undefined && gate.length < dV) {
+    throw new AsmieError("deltanetStepF32 gate length < dV", { code: "INVALID_ARG" });
+  }
+  // 1. Decay state S <- alpha * S
+  for (let idx = 0; idx < dK * dV; idx++) {
+    state[idx] *= alpha;
+  }
+  // 2. pred[j] = sum_i S[i, j] * k[i]
+  const pred = new Float32Array(dV);
+  for (let i = 0; i < dK; i++) {
+    const ki = k[i];
+    const row = i * dV;
+    for (let j = 0; j < dV; j++) {
+      pred[j] += state[row + j] * ki;
+    }
+  }
+  // 3. Delta rule update: S[i, j] += beta * k[i] * (v[j] - pred[j])
+  for (let i = 0; i < dK; i++) {
+    const bki = beta * k[i];
+    const row = i * dV;
+    for (let j = 0; j < dV; j++) {
+      state[row + j] += bki * (v[j] - pred[j]);
+    }
+  }
+  // 4. Query readout y[j] = sum_i S[i, j] * q[i] and optional SiLU output gate
+  const out = new Float32Array(dV);
+  for (let i = 0; i < dK; i++) {
+    const qi = q[i];
+    const row = i * dV;
+    for (let j = 0; j < dV; j++) {
+      out[j] += state[row + j] * qi;
+    }
+  }
+  if (gate !== null && gate !== undefined) {
+    for (let j = 0; j < dV; j++) {
+      const g = gate[j];
+      const silu = g / (1.0 + Math.exp(-g));
+      out[j] *= silu;
+    }
+  }
+  return out;
+}
+
+export function audioMelFrames(nSamples, cfg) {
+  if (!cfg || !cfg.nFft || !cfg.hopLength || !cfg.nMels || !cfg.sampleRate) {
+    return 0;
+  }
+  if ((cfg.nFft & (cfg.nFft - 1)) !== 0 || nSamples < cfg.nFft) {
+    return 0;
+  }
+  return Math.floor((nSamples - cfg.nFft) / cfg.hopLength) + 1;
+}
+
+function hzToMel(hz) {
+  return 2595.0 * Math.log10(1.0 + hz / 700.0);
+}
+
+function melToHz(mel) {
+  return 700.0 * (Math.pow(10.0, mel / 2595.0) - 1.0);
+}
+
+function radix2FftInPlace(re, im) {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >>> 1;
+    for (; (j & bit) !== 0; bit >>>= 1) {
+      j ^= bit;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const half = len >>> 1;
+    const ang = (-2.0 * Math.PI) / len;
+    const wRe = Math.cos(ang);
+    const wIm = Math.sin(ang);
+    for (let i = 0; i < n; i += len) {
+      let curRe = 1.0;
+      let curIm = 0.0;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * curRe - im[i + j + half] * curIm;
+        const vIm = re[i + j + half] * curIm + im[i + j + half] * curRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nextRe = curRe * wRe - curIm * wIm;
+        curIm = curRe * wIm + curIm * wRe;
+        curRe = nextRe;
+      }
+    }
+  }
+}
+
+export function audioMelSpectrogram(pcmF32, cfg) {
+  const frames = audioMelFrames(pcmF32.length, cfg);
+  if (frames === 0) {
+    throw new AsmieError("audioMelSpectrogram invalid config or insufficient samples", {
+      code: "INVALID_ARG",
+    });
+  }
+  const nFft = cfg.nFft;
+  const hop = cfg.hopLength;
+  const nMels = cfg.nMels;
+  const sr = cfg.sampleRate;
+  const fMin = cfg.fMin ?? 0.0;
+  const fMax = cfg.fMax && cfg.fMax > 0 ? cfg.fMax : sr / 2.0;
+  const nBins = (nFft >>> 1) + 1;
+
+  const hann = new Float32Array(nFft);
+  for (let i = 0; i < nFft; i++) {
+    hann[i] = 0.5 * (1.0 - Math.cos((2.0 * Math.PI * i) / nFft));
+  }
+
+  const melMin = hzToMel(fMin);
+  const melMax = hzToMel(fMax);
+  const binFreqs = new Float32Array(nMels + 2);
+  for (let m = 0; m < nMels + 2; m++) {
+    const mel = melMin + ((melMax - melMin) * m) / (nMels + 1);
+    binFreqs[m] = melToHz(mel);
+  }
+
+  const filters = new Float32Array(nMels * nBins);
+  for (let m = 0; m < nMels; m++) {
+    const fLeft = binFreqs[m];
+    const fCenter = binFreqs[m + 1];
+    const fRight = binFreqs[m + 2];
+    for (let b = 0; b < nBins; b++) {
+      const freq = (sr * b) / nFft;
+      let w = 0.0;
+      if (freq >= fLeft && freq <= fCenter && fCenter > fLeft) {
+        w = (freq - fLeft) / (fCenter - fLeft);
+      } else if (freq > fCenter && freq <= fRight && fRight > fCenter) {
+        w = (fRight - freq) / (fRight - fCenter);
+      }
+      filters[m * nBins + b] = w;
+    }
+  }
+
+  const re = new Float32Array(nFft);
+  const im = new Float32Array(nFft);
+  const power = new Float32Array(nBins);
+  const data = new Float32Array(frames * nMels);
+
+  for (let f = 0; f < frames; f++) {
+    const start = f * hop;
+    for (let i = 0; i < nFft; i++) {
+      re[i] = pcmF32[start + i] * hann[i];
+      im[i] = 0.0;
+    }
+    radix2FftInPlace(re, im);
+    for (let b = 0; b < nBins; b++) {
+      power[b] = re[b] * re[b] + im[b] * im[b];
+    }
+    for (let m = 0; m < nMels; m++) {
+      let energy = 0.0;
+      const fOff = m * nBins;
+      for (let b = 0; b < nBins; b++) {
+        energy += filters[fOff + b] * power[b];
+      }
+      data[f * nMels + m] = Math.log10(Math.max(energy, 1e-10));
+    }
+  }
+  return { frames, nMels, data };
+}
+
+export function audioMelSpectrogramPcm16(pcm16, cfg) {
+  const f32 = new Float32Array(pcm16.length);
+  for (let i = 0; i < pcm16.length; i++) {
+    f32[i] = pcm16[i] / 32768.0;
+  }
+  return audioMelSpectrogram(f32, cfg);
+}
+
+export function visionPatchEmbed(rgb888, srcW, srcH, cfg, projW, projB = null) {
+  if (!cfg || !cfg.width || !cfg.height || !cfg.patchSize || !cfg.embedDim) {
+    throw new AsmieError("visionPatchEmbed invalid VisionConfig", { code: "INVALID_ARG" });
+  }
+  if (cfg.width % cfg.patchSize !== 0 || cfg.height % cfg.patchSize !== 0) {
+    throw new AsmieError("visionPatchEmbed width/height must be divisible by patchSize", {
+      code: "INVALID_ARG",
+    });
+  }
+  if (srcW <= 0 || srcH <= 0 || rgb888.byteLength < srcW * srcH * 3) {
+    throw new AsmieError("visionPatchEmbed invalid RGB888 source image", { code: "INVALID_ARG" });
+  }
+  const mean = cfg.mean ?? [0.5, 0.5, 0.5];
+  const std = cfg.std ?? [0.5, 0.5, 0.5];
+  const dstW = cfg.width;
+  const dstH = cfg.height;
+  const ps = cfg.patchSize;
+  const embedDim = cfg.embedDim;
+  const patchFloats = ps * ps * 3;
+  const gridX = dstW / ps;
+  const gridY = dstH / ps;
+  const nPatches = gridX * gridY;
+  if (projW.length < embedDim * patchFloats) {
+    throw new AsmieError("visionPatchEmbed projW buffer too small", { code: "INVALID_ARG" });
+  }
+
+  // Bilinear resize + channel normalization
+  const resized = new Float32Array(dstW * dstH * 3);
+  for (let y = 0; y < dstH; y++) {
+    const sy = ((y + 0.5) * srcH) / dstH - 0.5;
+    const y0 = Math.max(0, Math.min(srcH - 1, Math.floor(sy)));
+    const y1 = Math.max(0, Math.min(srcH - 1, y0 + 1));
+    const wy = Math.max(0, Math.min(1, sy - y0));
+    for (let x = 0; x < dstW; x++) {
+      const sx = ((x + 0.5) * srcW) / dstW - 0.5;
+      const x0 = Math.max(0, Math.min(srcW - 1, Math.floor(sx)));
+      const x1 = Math.max(0, Math.min(srcW - 1, x0 + 1));
+      const wx = Math.max(0, Math.min(1, sx - x0));
+      for (let c = 0; c < 3; c++) {
+        const p00 = rgb888[(y0 * srcW + x0) * 3 + c] / 255.0;
+        const p01 = rgb888[(y0 * srcW + x1) * 3 + c] / 255.0;
+        const p10 = rgb888[(y1 * srcW + x0) * 3 + c] / 255.0;
+        const p11 = rgb888[(y1 * srcW + x1) * 3 + c] / 255.0;
+        const val = (p00 * (1 - wx) + p01 * wx) * (1 - wy) + (p10 * (1 - wx) + p11 * wx) * wy;
+        resized[(y * dstW + x) * 3 + c] = (val - mean[c]) / std[c];
+      }
+    }
+  }
+
+  const data = new Float32Array(nPatches * embedDim);
+  const patchVec = new Float32Array(patchFloats);
+  let pIdx = 0;
+  for (let py = 0; py < gridY; py++) {
+    for (let px = 0; px < gridX; px++) {
+      let k = 0;
+      for (let dy = 0; dy < ps; dy++) {
+        for (let dx = 0; dx < ps; dx++) {
+          const base = ((py * ps + dy) * dstW + (px * ps + dx)) * 3;
+          patchVec[k++] = resized[base];
+          patchVec[k++] = resized[base + 1];
+          patchVec[k++] = resized[base + 2];
+        }
+      }
+      const outOff = pIdx * embedDim;
+      for (let d = 0; d < embedDim; d++) {
+        let s = projB ? projB[d] : 0.0;
+        const wOff = d * patchFloats;
+        for (let i = 0; i < patchFloats; i++) {
+          s += projW[wOff + i] * patchVec[i];
+        }
+        // Add 2D sinusoidal positional embedding
+        const half = Math.max(1, embedDim >>> 1);
+        const dimIdx = d < half ? d : d - half;
+        const freq = Math.pow(10000.0, -(2.0 * Math.floor(dimIdx / 2)) / half);
+        const coord = d < half ? px : py;
+        const posVal = (dimIdx & 1) === 0 ? Math.sin(coord * freq) : Math.cos(coord * freq);
+        data[outOff + d] = s + posVal;
+      }
+      // Per-patch LayerNorm
+      let meanVal = 0.0;
+      for (let d = 0; d < embedDim; d++) meanVal += data[outOff + d];
+      meanVal /= embedDim;
+      let varVal = 0.0;
+      for (let d = 0; d < embedDim; d++) {
+        const diff = data[outOff + d] - meanVal;
+        varVal += diff * diff;
+      }
+      const invStd = 1.0 / Math.sqrt(varVal / embedDim + 1e-5);
+      for (let d = 0; d < embedDim; d++) {
+        data[outOff + d] = (data[outOff + d] - meanVal) * invStd;
+      }
+      pIdx++;
+    }
+  }
+  return { nPatches, embedDim, data };
+}
+
+export function linearProjectF32(input, weight, bias, nTokens, inDim, outDim) {
+  if (
+    nTokens <= 0 ||
+    inDim <= 0 ||
+    outDim <= 0 ||
+    input.length < nTokens * inDim ||
+    weight.length < outDim * inDim
+  ) {
+    throw new AsmieError("linearProjectF32 invalid dimensions", { code: "INVALID_ARG" });
+  }
+  const out = new Float32Array(nTokens * outDim);
+  for (let t = 0; t < nTokens; t++) {
+    const inBase = t * inDim;
+    const outBase = t * outDim;
+    for (let o = 0; o < outDim; o++) {
+      let s = bias ? bias[o] : 0.0;
+      const wBase = o * inDim;
+      for (let i = 0; i < inDim; i++) {
+        s += input[inBase + i] * weight[wBase + i];
+      }
+      out[outBase + o] = s;
+    }
+  }
+  return out;
 }

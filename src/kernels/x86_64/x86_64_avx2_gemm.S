@@ -649,57 +649,24 @@ ASMIE_FUNC_END asmie_gemm_tiled_f32_avx2
  * 2. void asmie_gemm_tiled_q8_0_q8_0_avx2(float *c, const void *a_q8,
  *                                         const void *b_q8,
  *                                         const asmie_gemm_params_t *p)
- *    L1d-resident pre-packed 4-token A_pack (KC_BLK=64 = 10 KB) + 4x3 register
- *    tiling (12 YMM accumulators, zero spills, batched 3-row FP16 scales!).
+ *    L1d-resident pre-packed 8-token A_pack (KC_BLK=64 = 18 KB) + 8x1 register
+ *    tiling (ymm0..7 = 8 token accs, ymm8 = gm_ones_i16 IN REGISTER, 1 weight
+ *    load + 1 abs(b) + 1 FP16 d_b decode amortized across ALL 8 tokens!).
  * ============================================================================ */
 #define GQ8_KC_BLK       64                 /* 64 blocks = 2048 elems */
-#define GQ8_APACK_STRIDE 160                /* 128B qs (4x32B) + 16B d_a + 16B pad */
-#define GQ8_SC_OFF       10240              /* 64 * 160 = 10,240B; 3x16B scale slots */
-#define GQ8_LOC_OFF      10304
-#define GQ8_FRAME_SZ     10560              /* 10304 + 192 + 64 align pad */
+#define GQ8_APACK_STRIDE 288                /* 256B qs (8x32B) + 32B d_a[0..7] */
+#define GQ8_SC_OFF       18432              /* 64 * 288 = 18,432B; 32B scale slot */
+#define GQ8_LOC_OFF      18496
+#define GQ8_FRAME_SZ     18752              /* 18496 + 192 + 64 align pad */
 
-/* Helper: dot 1 B_q8 weight row against 4 pre-packed L1-hot tokens at r12 (32B aligned!).
- *   [rsp + GQ8_SC_OFF + sc_off] holds float d_b * d_a[0..3] (pre-batched!).
- *   Clobbers: ymm12..ymm15. */
-.macro _ASMIE_GQ8_4X1_PACKED b_ptr, sc_off, acc0, acc1, acc2, acc3
-    vmovdqu     ymm14, ymmword ptr [\b_ptr + rbp + ASMIE_OFF_Q8_0_QS]
-    vpsignb     ymm13, ymm14, ymm14         /* abs(b) ONCE for all 4 tokens (exact on -128!) */
-
-    /* Token 0 */
-    vmovdqa     ymm15, ymmword ptr [r12 +  0]
-    vpsignb     ymm15, ymm15, ymm14
-    vpmaddubsw  ymm15, ymm13, ymm15
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm12, dword ptr [rsp + GQ8_SC_OFF + (\sc_off) + 0]
-    vfmadd231ps \acc0, ymm15, ymm12
-
-    /* Token 1 */
-    vmovdqa     ymm15, ymmword ptr [r12 + 32]
-    vpsignb     ymm15, ymm15, ymm14
-    vpmaddubsw  ymm15, ymm13, ymm15
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm12, dword ptr [rsp + GQ8_SC_OFF + (\sc_off) + 4]
-    vfmadd231ps \acc1, ymm15, ymm12
-
-    /* Token 2 */
-    vmovdqa     ymm15, ymmword ptr [r12 + 64]
-    vpsignb     ymm15, ymm15, ymm14
-    vpmaddubsw  ymm15, ymm13, ymm15
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm12, dword ptr [rsp + GQ8_SC_OFF + (\sc_off) + 8]
-    vfmadd231ps \acc2, ymm15, ymm12
-
-    /* Token 3 */
-    vmovdqa     ymm15, ymmword ptr [r12 + 96]
-    vpsignb     ymm15, ymm15, ymm14
-    vpmaddubsw  ymm15, ymm13, ymm15
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm12, dword ptr [rsp + GQ8_SC_OFF + (\sc_off) + 12]
-    vfmadd231ps \acc3, ymm15, ymm12
+.macro _ASMIE_GQ8_TOK tok_idx, acc_ymm
+    vmovdqa      ymm15, ymmword ptr [r12 + (\tok_idx) * 32]
+    vpsignb      ymm15, ymm15, ymm14
+    vpmaddubsw   ymm15, ymm13, ymm15
+    vpmaddwd     ymm15, ymm15, ymm8
+    vcvtdq2ps    ymm15, ymm15
+    vbroadcastss ymm12, dword ptr [rsp + GQ8_SC_OFF + (\tok_idx) * 4]
+    vfmadd231ps  \acc_ymm, ymm15, ymm12
 .endm
 
 ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_avx2
@@ -745,16 +712,16 @@ ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_avx2
     mov         [rsp + GQ8_LOC_OFF + 112], rsi /* a_row0 */
     mov         [rsp + GQ8_LOC_OFF + 120], rdi /* c_row0 */
 
-    cmp         rax, 4
+    cmp         rax, 8
     jb          ASMIE_L(gq8_m1_chk)
 
-    /* ======== 4-TOKEN L1-PACKED x 3-WEIGHT MAIN LOOP ======== */
+    /* ======== 8-TOKEN L1-PACKED x 1-WEIGHT MAIN LOOP (ZERO N-TAIL!) ======== */
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq8_m4):
+ASMIE_L(gq8_m8):
     mov         qword ptr [rsp + GQ8_LOC_OFF + 128], 0 /* k_blk0 = 0 */
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq8_m4_kblk):
+ASMIE_L(gq8_m8_kblk):
     mov         rcx, [rsp + GQ8_LOC_OFF + 128] /* k_blk0 */
     mov         rax, [rsp + GQ8_LOC_OFF + 40]  /* nb */
     sub         rax, rcx
@@ -766,13 +733,17 @@ ASMIE_L(gq8_kb_set):
     imul        rdx, rcx, ASMIE_SIZEOF_BLOCK_Q8_0
     mov         [rsp + GQ8_LOC_OFF + 144], rdx /* k_boff = k_blk0 * 34 */
 
-    /* ---- Pre-pack 4 tokens' Q8_0 blocks ONCE for ALL N columns! ---- */
-    mov         r12, [rsp + GQ8_LOC_OFF + 112] /* a0 */
-    add         r12, rdx
+    /* ---- Pre-pack 8 tokens' Q8_0 blocks ONCE for ALL N columns! ---- */
+    mov         r8,  [rsp + GQ8_LOC_OFF + 112] /* a0 */
+    add         r8,  rdx
     mov         r11, [rsp + GQ8_LOC_OFF + 64]  /* lda */
-    lea         r13, [r12 + r11]               /* a1 */
-    lea         r14, [r13 + r11]               /* a2 */
-    lea         r15, [r14 + r11]               /* a3 */
+    lea         r9,  [r8  + r11]               /* a1 */
+    lea         r10, [r9  + r11]               /* a2 */
+    lea         r12, [r10 + r11]               /* a3 */
+    lea         r13, [r12 + r11]               /* a4 */
+    lea         r14, [r13 + r11]               /* a5 */
+    lea         r15, [r14 + r11]               /* a6 */
+    lea         rsi, [r15 + r11]               /* a7 */
 
     mov         rbx, rax                       /* kb */
     mov         rdi, rsp                       /* A_pack dst */
@@ -782,28 +753,48 @@ ASMIE_L(gq8_kb_set):
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(gq8_pack_lp):
-    vmovdqu     ymm0, ymmword ptr [r12 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqu     ymm1, ymmword ptr [r13 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqu     ymm2, ymmword ptr [r14 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqu     ymm3, ymmword ptr [r15 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqa     ymmword ptr [rdi +  0], ymm0
-    vmovdqa     ymmword ptr [rdi + 32], ymm1
-    vmovdqa     ymmword ptr [rdi + 64], ymm2
-    vmovdqa     ymmword ptr [rdi + 96], ymm3
+    vmovdqu     ymm0, ymmword ptr [r8  + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm1, ymmword ptr [r9  + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm2, ymmword ptr [r10 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm3, ymmword ptr [r12 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm4, ymmword ptr [r13 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm5, ymmword ptr [r14 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm6, ymmword ptr [r15 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqu     ymm7, ymmword ptr [rsi + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi +   0], ymm0
+    vmovdqa     ymmword ptr [rdi +  32], ymm1
+    vmovdqa     ymmword ptr [rdi +  64], ymm2
+    vmovdqa     ymmword ptr [rdi +  96], ymm3
+    vmovdqa     ymmword ptr [rdi + 128], ymm4
+    vmovdqa     ymmword ptr [rdi + 160], ymm5
+    vmovdqa     ymmword ptr [rdi + 192], ymm6
+    vmovdqa     ymmword ptr [rdi + 224], ymm7
 
-    movzx       eax, word ptr [r12 + rbp + ASMIE_OFF_Q8_0_D]
-    movzx       edx, word ptr [r13 + rbp + ASMIE_OFF_Q8_0_D]
-    movzx       r8d, word ptr [r14 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       eax, word ptr [r8  + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r9  + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       ecx, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
     shl         edx, 16
     or          eax, edx
-    movzx       edx, word ptr [r15 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r12 + rbp + ASMIE_OFF_Q8_0_D]
     shl         edx, 16
-    or          r8d, edx
-    shl         r8,  32
-    or          rax, r8
-    vmovq       xmm4, rax
-    vcvtph2ps   xmm4, xmm4
-    vmovaps     xmmword ptr [rdi + 128], xmm4
+    or          ecx, edx
+    shl         rcx, 32
+    or          rax, rcx
+    vmovq       xmm8, rax
+
+    movzx       eax, word ptr [r13 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r14 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       ecx, word ptr [r15 + rbp + ASMIE_OFF_Q8_0_D]
+    shl         edx, 16
+    or          eax, edx
+    movzx       edx, word ptr [rsi + rbp + ASMIE_OFF_Q8_0_D]
+    shl         edx, 16
+    or          ecx, edx
+    shl         rcx, 32
+    or          rax, rcx
+    vpinsrq     xmm8, xmm8, rax, 1
+    vcvtph2ps   ymm8, xmm8
+    vmovaps     ymmword ptr [rdi + 256], ymm8
 
     add         rdi, GQ8_APACK_STRIDE
     add         rbp, ASMIE_SIZEOF_BLOCK_Q8_0
@@ -811,81 +802,60 @@ ASMIE_L(gq8_pack_lp):
     jnz         ASMIE_L(gq8_pack_lp)
 
 ASMIE_L(gq8_pack_done):
-    mov         rax, [rsp + GQ8_LOC_OFF + 16]  /* b_base */
-    add         rax, [rsp + GQ8_LOC_OFF + 144] /* + k_boff */
-    mov         [rsp + GQ8_LOC_OFF + 96],  rax /* b_cur */
-    mov         rax, [rsp + GQ8_LOC_OFF + 32]  /* N */
-    mov         [rsp + GQ8_LOC_OFF + 88],  rax /* j_rem */
-    mov         qword ptr [rsp + GQ8_LOC_OFF + 104], 0 /* c_col_off */
-
-    cmp         rax, 3
-    jb          ASMIE_L(gq8_m4_n1_chk)
+    vmovdqa     ymm8, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
+    mov         r8,  [rsp + GQ8_LOC_OFF + 16]  /* b_base */
+    add         r8,  [rsp + GQ8_LOC_OFF + 144] /* + k_boff */
+    mov         r10, [rsp + GQ8_LOC_OFF + 32]  /* j_rem = N */
+    mov         r11, [rsp + GQ8_LOC_OFF + 72]  /* ldb */
+    mov         rdi, [rsp + GQ8_LOC_OFF + 120] /* c_cur = c_row0 */
+    mov         rdx, [rsp + GQ8_LOC_OFF + 56]  /* ldc */
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq8_m4_n3):
-    mov         r8,  [rsp + GQ8_LOC_OFF + 96]  /* b0 */
-    mov         rax, [rsp + GQ8_LOC_OFF + 72]  /* ldb */
-    lea         r9,  [r8 + rax]                /* b1 */
-    lea         r10, [r9 + rax]                /* b2 */
-    lea         r11, [r10 + rax]
-    mov         [rsp + GQ8_LOC_OFF + 96], r11  /* next b_cur */
+ASMIE_L(gq8_m8_n1):
+    vxorps      ymm0, ymm0, ymm0
+    vxorps      ymm1, ymm1, ymm1
+    vxorps      ymm2, ymm2, ymm2
+    vxorps      ymm3, ymm3, ymm3
+    vxorps      ymm4, ymm4, ymm4
+    vxorps      ymm5, ymm5, ymm5
+    vxorps      ymm6, ymm6, ymm6
+    vxorps      ymm7, ymm7, ymm7
 
-    vxorps      ymm0,  ymm0,  ymm0
-    vxorps      ymm1,  ymm1,  ymm1
-    vxorps      ymm2,  ymm2,  ymm2
-    vxorps      ymm3,  ymm3,  ymm3
-    vxorps      ymm4,  ymm4,  ymm4
-    vxorps      ymm5,  ymm5,  ymm5
-    vxorps      ymm6,  ymm6,  ymm6
-    vxorps      ymm7,  ymm7,  ymm7
-    vxorps      ymm8,  ymm8,  ymm8
-    vxorps      ymm9,  ymm9,  ymm9
-    vxorps      ymm10, ymm10, ymm10
-    vxorps      ymm11, ymm11, ymm11
-
-    mov         r12, rsp                       /* A_pack ptr (step 160) */
+    mov         r12, rsp                       /* A_pack ptr (step 288) */
     xor         rbp, rbp                       /* B block byte offset (step 34) */
     mov         rbx, [rsp + GQ8_LOC_OFF + 136] /* kb */
     test        rbx, rbx
-    jz          ASMIE_L(gq8_m4_n3_hsum)
+    jz          ASMIE_L(gq8_m8_n1_hsum)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq8_m4_n3_blk):
-    prefetcht0  [r8  + rbp + 544]
-    prefetcht0  [r9  + rbp + 544]
-    prefetcht0  [r10 + rbp + 544]
+ASMIE_L(gq8_m8_n1_blk):
+    prefetcht0  [r8 + rbp + 544]
 
-    /* Batch convert all 3 weight rows' FP16 scales in ONE vcvtph2ps -> 3 separate slots! */
-    movzx       eax, word ptr [r8  + rbp + ASMIE_OFF_Q8_0_D]
-    movzx       edx, word ptr [r9  + rbp + ASMIE_OFF_Q8_0_D]
-    movzx       ecx, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
-    shl         edx, 16
-    or          eax, edx
-    shl         rcx, 32
-    or          rax, rcx
-    vmovq       xmm12, rax
-    vcvtph2ps   xmm12, xmm12                /* [db0, db1, db2, 0] */
-    vmovaps     xmm13, xmmword ptr [r12 + 128] /* d_a[0..3] */
-    vshufps     xmm14, xmm12, xmm12, 0x00
-    vshufps     xmm15, xmm12, xmm12, 0x55
-    vshufps     xmm12, xmm12, xmm12, 0xAA
-    vmulps      xmm14, xmm14, xmm13
-    vmulps      xmm15, xmm15, xmm13
-    vmulps      xmm12, xmm12, xmm13
-    vmovaps     xmmword ptr [rsp + GQ8_SC_OFF +  0], xmm14
-    vmovaps     xmmword ptr [rsp + GQ8_SC_OFF + 16], xmm15
-    vmovaps     xmmword ptr [rsp + GQ8_SC_OFF + 32], xmm12
+    movzx       eax, word ptr [r8 + rbp + ASMIE_OFF_Q8_0_D]
+    vmovd       xmm12, eax
+    vcvtph2ps   xmm12, xmm12
+    vbroadcastss ymm12, xmm12
+    vmulps      ymm12, ymm12, ymmword ptr [r12 + 256]
+    vmovaps     ymmword ptr [rsp + GQ8_SC_OFF], ymm12
 
-    _ASMIE_GQ8_4X1_PACKED r8,   0, ymm0, ymm1, ymm2,  ymm3
-    _ASMIE_GQ8_4X1_PACKED r9,  16, ymm4, ymm5, ymm6,  ymm7
-    _ASMIE_GQ8_4X1_PACKED r10, 32, ymm8, ymm9, ymm10, ymm11
+    vmovdqu     ymm14, ymmword ptr [r8 + rbp + ASMIE_OFF_Q8_0_QS]
+    vpsignb     ymm13, ymm14, ymm14            /* abs(b) ONCE for ALL 8 tokens! */
+
+    _ASMIE_GQ8_TOK 0, ymm0
+    _ASMIE_GQ8_TOK 1, ymm1
+    _ASMIE_GQ8_TOK 2, ymm2
+    _ASMIE_GQ8_TOK 3, ymm3
+    _ASMIE_GQ8_TOK 4, ymm4
+    _ASMIE_GQ8_TOK 5, ymm5
+    _ASMIE_GQ8_TOK 6, ymm6
+    _ASMIE_GQ8_TOK 7, ymm7
 
     add         r12, GQ8_APACK_STRIDE
     add         rbp, ASMIE_SIZEOF_BLOCK_Q8_0
     dec         rbx
-    jnz         ASMIE_L(gq8_m4_n3_blk)
+    jnz         ASMIE_L(gq8_m8_n1_blk)
 
-ASMIE_L(gq8_m4_n3_hsum):
+ASMIE_L(gq8_m8_n1_hsum):
     vhaddps     ymm0, ymm0, ymm1
     vhaddps     ymm2, ymm2, ymm3
     vhaddps     ymm0, ymm0, ymm2
@@ -898,170 +868,83 @@ ASMIE_L(gq8_m4_n3_hsum):
     vextractf128 xmm5, ymm4, 1
     vaddps      xmm4, xmm4, xmm5
 
-    vhaddps     ymm8, ymm8, ymm9
-    vhaddps     ymm10, ymm10, ymm11
-    vhaddps     ymm8, ymm8, ymm10
-    vextractf128 xmm9, ymm8, 1
-    vaddps      xmm8, xmm8, xmm9
-
-    vunpcklps   xmm1, xmm0, xmm4
-    vunpckhps   xmm2, xmm0, xmm4
-    mov         rdi, [rsp + GQ8_LOC_OFF + 120]
-    add         rdi, [rsp + GQ8_LOC_OFF + 104]
-    mov         rdx, [rsp + GQ8_LOC_OFF + 56]
-    lea         rsi, [rdi + rdx]
-    lea         rcx, [rsi + rdx]
-    lea         r8,  [rcx + rdx]
-
+    mov         rsi, rdi
     mov         rax, [rsp + GQ8_LOC_OFF + 128] /* k_blk0 */
-    mov         rbx, [rsp + GQ8_LOC_OFF + 48]  /* flags */
-    and         rbx, 1
-    or          rax, rbx
-    jz          ASMIE_L(gq8_m4_n3_ovw)
+    mov         rcx, [rsp + GQ8_LOC_OFF + 48]  /* flags */
+    and         rcx, 1
+    or          rax, rcx
+    jz          ASMIE_L(gq8_m8_n1_ovw)
 
-    vmovsd      xmm12, qword ptr [rdi]
-    vaddps      xmm12, xmm12, xmm1
-    vmovlps     qword ptr [rdi], xmm12
-    vaddss      xmm13, xmm8, dword ptr [rdi + 8]
-    vmovss      dword ptr [rdi + 8], xmm13
-
-    vmovhlps    xmm3, xmm1, xmm1
-    vmovsd      xmm12, qword ptr [rsi]
-    vaddps      xmm12, xmm12, xmm3
-    vmovlps     qword ptr [rsi], xmm12
-    vshufps     xmm14, xmm8, xmm8, 0x55
-    vaddss      xmm14, xmm14, dword ptr [rsi + 8]
-    vmovss      dword ptr [rsi + 8], xmm14
-
-    vmovsd      xmm12, qword ptr [rcx]
-    vaddps      xmm12, xmm12, xmm2
-    vmovlps     qword ptr [rcx], xmm12
-    vshufps     xmm14, xmm8, xmm8, 0xAA
-    vaddss      xmm14, xmm14, dword ptr [rcx + 8]
-    vmovss      dword ptr [rcx + 8], xmm14
-
-    vmovhlps    xmm3, xmm2, xmm2
-    vmovsd      xmm12, qword ptr [r8]
-    vaddps      xmm12, xmm12, xmm3
-    vmovlps     qword ptr [r8], xmm12
-    vshufps     xmm14, xmm8, xmm8, 0xFF
-    vaddss      xmm14, xmm14, dword ptr [r8 + 8]
-    vmovss      dword ptr [r8 + 8], xmm14
-    jmp         ASMIE_L(gq8_m4_n3_next)
-
-ASMIE_L(gq8_m4_n3_ovw):
-    vmovlps     qword ptr [rdi], xmm1
-    vmovss      dword ptr [rdi + 8], xmm8
-    vmovhps     qword ptr [rsi], xmm1
-    vextractps  dword ptr [rsi + 8], xmm8, 1
-    vmovlps     qword ptr [rcx], xmm2
-    vextractps  dword ptr [rcx + 8], xmm8, 2
-    vmovhps     qword ptr [r8],  xmm2
-    vextractps  dword ptr [r8  + 8], xmm8, 3
-
-ASMIE_L(gq8_m4_n3_next):
-    add         qword ptr [rsp + GQ8_LOC_OFF + 104], 12
-    sub         qword ptr [rsp + GQ8_LOC_OFF + 88], 3
-    cmp         qword ptr [rsp + GQ8_LOC_OFF + 88], 3
-    jae         ASMIE_L(gq8_m4_n3)
-
-    /* ---- 4 tokens x 1 col tail (N % 3, reuses L1-hot A_pack!) ---- */
-ASMIE_L(gq8_m4_n1_chk):
-    cmp         qword ptr [rsp + GQ8_LOC_OFF + 88], 0
-    jz          ASMIE_L(gq8_m4_kblk_next)
-
-ASMIE_ALIGN_LOOP
-ASMIE_L(gq8_m4_n1):
-    mov         r8, [rsp + GQ8_LOC_OFF + 96]
-    mov         rax, r8
-    add         rax, [rsp + GQ8_LOC_OFF + 72]
-    mov         [rsp + GQ8_LOC_OFF + 96], rax
-
-    vxorps      ymm0, ymm0, ymm0
-    vxorps      ymm1, ymm1, ymm1
-    vxorps      ymm2, ymm2, ymm2
-    vxorps      ymm3, ymm3, ymm3
-
-    mov         r12, rsp
-    xor         rbp, rbp
-    mov         rbx, [rsp + GQ8_LOC_OFF + 136]
-    test        rbx, rbx
-    jz          ASMIE_L(gq8_m4_n1_hsum)
-
-ASMIE_ALIGN_LOOP
-ASMIE_L(gq8_m4_n1_blk):
-    movzx       eax, word ptr [r8 + rbp + ASMIE_OFF_Q8_0_D]
-    vmovd       xmm12, eax
-    vcvtph2ps   xmm12, xmm12
-    vshufps     xmm12, xmm12, xmm12, 0x00
-    vmulps      xmm12, xmm12, xmmword ptr [r12 + 128]
-    vmovaps     xmmword ptr [rsp + GQ8_SC_OFF + 0], xmm12
-
-    _ASMIE_GQ8_4X1_PACKED r8, 0, ymm0, ymm1, ymm2, ymm3
-
-    add         r12, GQ8_APACK_STRIDE
-    add         rbp, ASMIE_SIZEOF_BLOCK_Q8_0
-    dec         rbx
-    jnz         ASMIE_L(gq8_m4_n1_blk)
-
-ASMIE_L(gq8_m4_n1_hsum):
-    vhaddps     ymm0, ymm0, ymm1
-    vhaddps     ymm2, ymm2, ymm3
-    vhaddps     ymm0, ymm0, ymm2
-    vextractf128 xmm1, ymm0, 1
-    vaddps      xmm0, xmm0, xmm1
-
-    mov         rdi, [rsp + GQ8_LOC_OFF + 120]
-    add         rdi, [rsp + GQ8_LOC_OFF + 104]
-    mov         rdx, [rsp + GQ8_LOC_OFF + 56]
-    lea         rsi, [rdi + rdx]
-    lea         rcx, [rsi + rdx]
-    lea         r8,  [rcx + rdx]
-
-    mov         rax, [rsp + GQ8_LOC_OFF + 128]
-    mov         rbx, [rsp + GQ8_LOC_OFF + 48]
-    and         rbx, 1
-    or          rax, rbx
-    jz          ASMIE_L(gq8_m4_n1_ovw)
-    vaddss      xmm1, xmm0, dword ptr [rdi]
-    vmovss      dword ptr [rdi], xmm1
+    vaddss      xmm1, xmm0, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
     vshufps     xmm1, xmm0, xmm0, 0x55
     vaddss      xmm1, xmm1, dword ptr [rsi]
     vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
     vshufps     xmm1, xmm0, xmm0, 0xAA
-    vaddss      xmm1, xmm1, dword ptr [rcx]
-    vmovss      dword ptr [rcx], xmm1
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
     vshufps     xmm1, xmm0, xmm0, 0xFF
-    vaddss      xmm1, xmm1, dword ptr [r8]
-    vmovss      dword ptr [r8], xmm1
-    jmp         ASMIE_L(gq8_m4_n1_next)
-ASMIE_L(gq8_m4_n1_ovw):
-    vmovss      dword ptr [rdi], xmm0
-    vextractps  dword ptr [rsi], xmm0, 1
-    vextractps  dword ptr [rcx], xmm0, 2
-    vextractps  dword ptr [r8],  xmm0, 3
-ASMIE_L(gq8_m4_n1_next):
-    add         qword ptr [rsp + GQ8_LOC_OFF + 104], 4
-    dec         qword ptr [rsp + GQ8_LOC_OFF + 88]
-    jnz         ASMIE_L(gq8_m4_n1)
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vaddss      xmm1, xmm4, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vshufps     xmm1, xmm4, xmm4, 0x55
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vshufps     xmm1, xmm4, xmm4, 0xAA
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vshufps     xmm1, xmm4, xmm4, 0xFF
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    jmp         ASMIE_L(gq8_m8_n1_next)
 
-ASMIE_L(gq8_m4_kblk_next):
+ASMIE_L(gq8_m8_n1_ovw):
+    vmovss      dword ptr [rsi], xmm0
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm0, 1
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm0, 2
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm0, 3
+    add         rsi, rdx
+    vmovss      dword ptr [rsi], xmm4
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm4, 1
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm4, 2
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm4, 3
+
+ASMIE_L(gq8_m8_n1_next):
+    add         rdi, 4
+    add         r8,  r11
+    dec         r10
+    jnz         ASMIE_L(gq8_m8_n1)
+
     add         qword ptr [rsp + GQ8_LOC_OFF + 128], GQ8_KC_BLK
     mov         rax, [rsp + GQ8_LOC_OFF + 128]
     cmp         rax, [rsp + GQ8_LOC_OFF + 40]
-    jb          ASMIE_L(gq8_m4_kblk)
+    jb          ASMIE_L(gq8_m8_kblk)
 
     mov         rax, [rsp + GQ8_LOC_OFF + 64]
-    shl         rax, 2
+    shl         rax, 3
     add         qword ptr [rsp + GQ8_LOC_OFF + 112], rax
     mov         rax, [rsp + GQ8_LOC_OFF + 56]
-    shl         rax, 2
+    shl         rax, 3
     add         qword ptr [rsp + GQ8_LOC_OFF + 120], rax
-    sub         qword ptr [rsp + GQ8_LOC_OFF + 80], 4
-    cmp         qword ptr [rsp + GQ8_LOC_OFF + 80], 4
-    jae         ASMIE_L(gq8_m4)
+    sub         qword ptr [rsp + GQ8_LOC_OFF + 80], 8
+    cmp         qword ptr [rsp + GQ8_LOC_OFF + 80], 8
+    jae         ASMIE_L(gq8_m8)
 
-    /* ======== REMAINING 1..3 TOKEN ROWS (1 row x 1 col clean tail) ======== */
+    /* ======== REMAINING 1..7 TOKEN ROWS (1 row x 1 col clean tail) ======== */
 ASMIE_L(gq8_m1_chk):
     cmp         qword ptr [rsp + GQ8_LOC_OFF + 80], 0
     jz          ASMIE_L(gq8_done)
@@ -1136,56 +1019,23 @@ ASMIE_FUNC_END asmie_gemm_tiled_q8_0_q8_0_avx2
  * 3. void asmie_gemm_tiled_q4_0_q8_0_avx2(float *c, const void *a_q8,
  *                                         const void *b_q4,
  *                                         const asmie_gemm_params_t *p)
- *    Zero-vpsignb L1d-resident pre-packed 4-token A_pack (KC_BLK=64 = 18 KB)
- *    with precomputed xbias = 8*sum(a) & FP32 d_a ONCE across ALL N columns!
+ *    Zero-vpsignb L1d-resident pre-packed 8-token A_pack (KC_BLK=32 = 17 KB)
+ *    + 8x1 register tiling (ymm0..7 = 8 token accs, ymm8 = gm_ones_i16 IN REG,
+ *    ymm9 = gm_mask_0f IN REG, 1 Q4_0 unpack + 1 d_b decode per 8 tokens!).
  * ============================================================================ */
-#define GQ4_KC_BLK       64                 /* 64 blocks = 2048 elems */
-#define GQ4_APACK_STRIDE 288                /* 128B qs + 128B xbias + 16B d_a + 16B pad */
-#define GQ4_SC_OFF       18432              /* 64 * 288 = 18,432B; 3x16B scale slots */
-#define GQ4_LOC_OFF      18496
-#define GQ4_FRAME_SZ     18752              /* 18496 + 192 + 64 align pad */
+#define GQ4_KC_BLK       32                 /* 32 blocks = 1024 elems */
+#define GQ4_APACK_STRIDE 544                /* 256B qs + 256B xbias + 32B d_a[0..7] */
+#define GQ4_SC_OFF       17408              /* 32 * 544 = 17,408B; 32B scale slot */
+#define GQ4_LOC_OFF      17472
+#define GQ4_FRAME_SZ     17728              /* 17472 + 192 + 64 align pad */
 
-/* Helper: unpack 1 B_q4 weight row ONCE into ymm14 and dot against 4 L1-packed tokens at r12!
- *   [r12 +   0..127] : a0..a3 qs[32] (32B aligned)
- *   [r12 + 128..255] : xbias0..xbias3 = 8*sum(a_t) (32B aligned, precomputed!)
- *   [rsp + GQ4_SC_OFF + sc_off] : float d_b*d_a[0..3] (pre-batched!) */
-.macro _ASMIE_GQ4_4X1_PACKED b_ptr, sc_off, acc0, acc1, acc2, acc3
-    vmovdqu     xmm14, xmmword ptr [\b_ptr + rcx + ASMIE_OFF_Q4_0_QS]
-    vpsrlw      xmm15, xmm14, 4
-    vinserti128 ymm14, ymm14, xmm15, 1
-    vpand       ymm14, ymm14, ymmword ptr [rip + ASMIE_L(gm_mask_0f)]
-
-    /* Token 0 */
-    vpmaddubsw  ymm15, ymm14, ymmword ptr [r12 +  0]
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vpsubd      ymm15, ymm15, ymmword ptr [r12 + 128]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm13, dword ptr [rsp + GQ4_SC_OFF + (\sc_off) + 0]
-    vfmadd231ps \acc0, ymm15, ymm13
-
-    /* Token 1 */
-    vpmaddubsw  ymm15, ymm14, ymmword ptr [r12 + 32]
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vpsubd      ymm15, ymm15, ymmword ptr [r12 + 160]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm13, dword ptr [rsp + GQ4_SC_OFF + (\sc_off) + 4]
-    vfmadd231ps \acc1, ymm15, ymm13
-
-    /* Token 2 */
-    vpmaddubsw  ymm15, ymm14, ymmword ptr [r12 + 64]
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vpsubd      ymm15, ymm15, ymmword ptr [r12 + 192]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm13, dword ptr [rsp + GQ4_SC_OFF + (\sc_off) + 8]
-    vfmadd231ps \acc2, ymm15, ymm13
-
-    /* Token 3 */
-    vpmaddubsw  ymm15, ymm14, ymmword ptr [r12 + 96]
-    vpmaddwd    ymm15, ymm15, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
-    vpsubd      ymm15, ymm15, ymmword ptr [r12 + 224]
-    vcvtdq2ps   ymm15, ymm15
-    vbroadcastss ymm13, dword ptr [rsp + GQ4_SC_OFF + (\sc_off) + 12]
-    vfmadd231ps \acc3, ymm15, ymm13
+.macro _ASMIE_GQ4_TOK tok_idx, acc_ymm
+    vpmaddubsw   ymm15, ymm14, ymmword ptr [r12 + (\tok_idx) * 32]
+    vpmaddwd     ymm15, ymm15, ymm8
+    vpsubd       ymm15, ymm15, ymmword ptr [r12 + 256 + (\tok_idx) * 32]
+    vcvtdq2ps    ymm15, ymm15
+    vbroadcastss ymm13, dword ptr [rsp + GQ4_SC_OFF + (\tok_idx) * 4]
+    vfmadd231ps  \acc_ymm, ymm15, ymm13
 .endm
 
 ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_avx2
@@ -1231,16 +1081,16 @@ ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_avx2
     mov         [rsp + GQ4_LOC_OFF + 112], rsi
     mov         [rsp + GQ4_LOC_OFF + 120], rdi
 
-    cmp         rax, 4
+    cmp         rax, 8
     jb          ASMIE_L(gq4_m1_chk)
 
-    /* ======== 4-TOKEN L1-PACKED ZERO-VPSIGNB x 3-WEIGHT MAIN LOOP ======== */
+    /* ======== 8-TOKEN L1-PACKED ZERO-VPSIGNB x 1-WEIGHT MAIN LOOP ======== */
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq4_m4):
+ASMIE_L(gq4_m8):
     mov         qword ptr [rsp + GQ4_LOC_OFF + 128], 0 /* k_blk0 = 0 */
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq4_m4_kblk):
+ASMIE_L(gq4_m8_kblk):
     mov         rcx, [rsp + GQ4_LOC_OFF + 128] /* k_blk0 */
     mov         rax, [rsp + GQ4_LOC_OFF + 40]  /* nb */
     sub         rax, rcx
@@ -1253,13 +1103,17 @@ ASMIE_L(gq4_kb_set):
     imul        r8,  rcx, ASMIE_SIZEOF_BLOCK_Q4_0
     mov         [rsp + GQ4_LOC_OFF + 144], r8  /* k_b_boff = k_blk0 * 18 */
 
-    /* ---- Pre-pack 4 tokens' Q8_0 qs + xbias + FP32 d_a ONCE for ALL N cols! ---- */
-    mov         r12, [rsp + GQ4_LOC_OFF + 112]
-    add         r12, rdx
+    /* ---- Pre-pack 8 tokens' Q8_0 qs + xbias + FP32 d_a ONCE for ALL N cols! ---- */
+    mov         r8,  [rsp + GQ4_LOC_OFF + 112]
+    add         r8,  rdx
     mov         r11, [rsp + GQ4_LOC_OFF + 64]  /* lda */
+    lea         r9,  [r8  + r11]
+    lea         r10, [r9  + r11]
+    lea         r12, [r10 + r11]
     lea         r13, [r12 + r11]
     lea         r14, [r13 + r11]
     lea         r15, [r14 + r11]
+    lea         rsi, [r15 + r11]
 
     vmovdqa     ymm12, ymmword ptr [rip + ASMIE_L(gm_eight_u8)]
     vmovdqa     ymm13, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
@@ -1272,43 +1126,79 @@ ASMIE_L(gq4_kb_set):
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(gq4_pack_lp):
-    vmovdqu     ymm0, ymmword ptr [r12 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqa     ymmword ptr [rdi +  0], ymm0
+    vmovdqu     ymm0, ymmword ptr [r8  + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi +   0], ymm0
     vpmaddubsw  ymm4, ymm12, ymm0
     vpmaddwd    ymm4, ymm4,  ymm13
-    vmovdqa     ymmword ptr [rdi + 128], ymm4
+    vmovdqa     ymmword ptr [rdi + 256], ymm4
 
-    vmovdqu     ymm1, ymmword ptr [r13 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqa     ymmword ptr [rdi + 32], ymm1
+    vmovdqu     ymm1, ymmword ptr [r9  + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi +  32], ymm1
     vpmaddubsw  ymm5, ymm12, ymm1
     vpmaddwd    ymm5, ymm5,  ymm13
-    vmovdqa     ymmword ptr [rdi + 160], ymm5
+    vmovdqa     ymmword ptr [rdi + 288], ymm5
 
-    vmovdqu     ymm2, ymmword ptr [r14 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqa     ymmword ptr [rdi + 64], ymm2
+    vmovdqu     ymm2, ymmword ptr [r10 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi +  64], ymm2
     vpmaddubsw  ymm6, ymm12, ymm2
     vpmaddwd    ymm6, ymm6,  ymm13
-    vmovdqa     ymmword ptr [rdi + 192], ymm6
+    vmovdqa     ymmword ptr [rdi + 320], ymm6
 
-    vmovdqu     ymm3, ymmword ptr [r15 + rbp + ASMIE_OFF_Q8_0_QS]
-    vmovdqa     ymmword ptr [rdi + 96], ymm3
+    vmovdqu     ymm3, ymmword ptr [r12 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi +  96], ymm3
     vpmaddubsw  ymm7, ymm12, ymm3
     vpmaddwd    ymm7, ymm7,  ymm13
-    vmovdqa     ymmword ptr [rdi + 224], ymm7
+    vmovdqa     ymmword ptr [rdi + 352], ymm7
 
-    movzx       eax, word ptr [r12 + rbp + ASMIE_OFF_Q8_0_D]
-    movzx       edx, word ptr [r13 + rbp + ASMIE_OFF_Q8_0_D]
-    movzx       r8d, word ptr [r14 + rbp + ASMIE_OFF_Q8_0_D]
+    vmovdqu     ymm0, ymmword ptr [r13 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi + 128], ymm0
+    vpmaddubsw  ymm4, ymm12, ymm0
+    vpmaddwd    ymm4, ymm4,  ymm13
+    vmovdqa     ymmword ptr [rdi + 384], ymm4
+
+    vmovdqu     ymm1, ymmword ptr [r14 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi + 160], ymm1
+    vpmaddubsw  ymm5, ymm12, ymm1
+    vpmaddwd    ymm5, ymm5,  ymm13
+    vmovdqa     ymmword ptr [rdi + 416], ymm5
+
+    vmovdqu     ymm2, ymmword ptr [r15 + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi + 192], ymm2
+    vpmaddubsw  ymm6, ymm12, ymm2
+    vpmaddwd    ymm6, ymm6,  ymm13
+    vmovdqa     ymmword ptr [rdi + 448], ymm6
+
+    vmovdqu     ymm3, ymmword ptr [rsi + rbp + ASMIE_OFF_Q8_0_QS]
+    vmovdqa     ymmword ptr [rdi + 224], ymm3
+    vpmaddubsw  ymm7, ymm12, ymm3
+    vpmaddwd    ymm7, ymm7,  ymm13
+    vmovdqa     ymmword ptr [rdi + 480], ymm7
+
+    movzx       eax, word ptr [r8  + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r9  + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       ecx, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
     shl         edx, 16
     or          eax, edx
-    movzx       edx, word ptr [r15 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r12 + rbp + ASMIE_OFF_Q8_0_D]
     shl         edx, 16
-    or          r8d, edx
-    shl         r8,  32
-    or          rax, r8
+    or          ecx, edx
+    shl         rcx, 32
+    or          rax, rcx
     vmovq       xmm8, rax
-    vcvtph2ps   xmm8, xmm8
-    vmovaps     xmmword ptr [rdi + 256], xmm8
+
+    movzx       eax, word ptr [r13 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r14 + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       ecx, word ptr [r15 + rbp + ASMIE_OFF_Q8_0_D]
+    shl         edx, 16
+    or          eax, edx
+    movzx       edx, word ptr [rsi + rbp + ASMIE_OFF_Q8_0_D]
+    shl         edx, 16
+    or          ecx, edx
+    shl         rcx, 32
+    or          rax, rcx
+    vpinsrq     xmm8, xmm8, rax, 1
+    vcvtph2ps   ymm8, xmm8
+    vmovaps     ymmword ptr [rdi + 512], ymm8
 
     add         rdi, GQ4_APACK_STRIDE
     add         rbp, ASMIE_SIZEOF_BLOCK_Q8_0
@@ -1316,81 +1206,64 @@ ASMIE_L(gq4_pack_lp):
     jnz         ASMIE_L(gq4_pack_lp)
 
 ASMIE_L(gq4_pack_done):
-    mov         rax, [rsp + GQ4_LOC_OFF + 16]  /* b_base */
-    add         rax, [rsp + GQ4_LOC_OFF + 144] /* + k_b_boff */
-    mov         [rsp + GQ4_LOC_OFF + 96],  rax /* b_cur */
-    mov         rax, [rsp + GQ4_LOC_OFF + 32]  /* N */
-    mov         [rsp + GQ4_LOC_OFF + 88],  rax /* j_rem */
-    mov         qword ptr [rsp + GQ4_LOC_OFF + 104], 0
-
-    cmp         rax, 3
-    jb          ASMIE_L(gq4_m4_n1_chk)
+    vmovdqa     ymm8, ymmword ptr [rip + ASMIE_L(gm_ones_i16)]
+    vmovdqa     ymm9, ymmword ptr [rip + ASMIE_L(gm_mask_0f)]
+    mov         r8,  [rsp + GQ4_LOC_OFF + 16]  /* b_base */
+    add         r8,  [rsp + GQ4_LOC_OFF + 144] /* + k_b_boff */
+    mov         r10, [rsp + GQ4_LOC_OFF + 32]  /* j_rem = N */
+    mov         r11, [rsp + GQ4_LOC_OFF + 72]  /* ldb */
+    mov         rdi, [rsp + GQ4_LOC_OFF + 120] /* c_cur = c_row0 */
+    mov         rdx, [rsp + GQ4_LOC_OFF + 56]  /* ldc */
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq4_m4_n3):
-    mov         r8,  [rsp + GQ4_LOC_OFF + 96]
-    mov         rax, [rsp + GQ4_LOC_OFF + 72]
-    lea         r9,  [r8 + rax]
-    lea         r10, [r9 + rax]
-    lea         r11, [r10 + rax]
-    mov         [rsp + GQ4_LOC_OFF + 96], r11
+ASMIE_L(gq4_m8_n1):
+    vxorps      ymm0, ymm0, ymm0
+    vxorps      ymm1, ymm1, ymm1
+    vxorps      ymm2, ymm2, ymm2
+    vxorps      ymm3, ymm3, ymm3
+    vxorps      ymm4, ymm4, ymm4
+    vxorps      ymm5, ymm5, ymm5
+    vxorps      ymm6, ymm6, ymm6
+    vxorps      ymm7, ymm7, ymm7
 
-    vxorps      ymm0,  ymm0,  ymm0
-    vxorps      ymm1,  ymm1,  ymm1
-    vxorps      ymm2,  ymm2,  ymm2
-    vxorps      ymm3,  ymm3,  ymm3
-    vxorps      ymm4,  ymm4,  ymm4
-    vxorps      ymm5,  ymm5,  ymm5
-    vxorps      ymm6,  ymm6,  ymm6
-    vxorps      ymm7,  ymm7,  ymm7
-    vxorps      ymm8,  ymm8,  ymm8
-    vxorps      ymm9,  ymm9,  ymm9
-    vxorps      ymm10, ymm10, ymm10
-    vxorps      ymm11, ymm11, ymm11
-
-    mov         r12, rsp                       /* A_pack ptr (step 288) */
+    mov         r12, rsp                       /* A_pack ptr (step 544) */
     xor         rcx, rcx                       /* B offset (step 18) */
     mov         rbx, [rsp + GQ4_LOC_OFF + 136] /* kb */
     test        rbx, rbx
-    jz          ASMIE_L(gq4_m4_n3_hsum)
+    jz          ASMIE_L(gq4_m8_n1_hsum)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gq4_m4_n3_blk):
-    prefetcht0  [r8  + rcx + 576]
-    prefetcht0  [r9  + rcx + 576]
-    prefetcht0  [r10 + rcx + 576]
+ASMIE_L(gq4_m8_n1_blk):
+    prefetcht0  [r8 + rcx + 576]
 
-    /* Batch convert all 3 weight rows' FP16 scales in ONE vcvtph2ps -> 3 separate slots! */
-    movzx       eax, word ptr [r8  + rcx + ASMIE_OFF_Q4_0_D]
-    movzx       edx, word ptr [r9  + rcx + ASMIE_OFF_Q4_0_D]
-    movzx       ebp, word ptr [r10 + rcx + ASMIE_OFF_Q4_0_D]
-    shl         edx, 16
-    or          eax, edx
-    shl         rbp, 32
-    or          rax, rbp
-    vmovq       xmm12, rax
+    movzx       eax, word ptr [r8 + rcx + ASMIE_OFF_Q4_0_D]
+    vmovd       xmm12, eax
     vcvtph2ps   xmm12, xmm12
-    vmovaps     xmm13, xmmword ptr [r12 + 256] /* d_a[0..3] */
-    vshufps     xmm14, xmm12, xmm12, 0x00
-    vshufps     xmm15, xmm12, xmm12, 0x55
-    vshufps     xmm12, xmm12, xmm12, 0xAA
-    vmulps      xmm14, xmm14, xmm13
-    vmulps      xmm15, xmm15, xmm13
-    vmulps      xmm12, xmm12, xmm13
-    vmovaps     xmmword ptr [rsp + GQ4_SC_OFF +  0], xmm14
-    vmovaps     xmmword ptr [rsp + GQ4_SC_OFF + 16], xmm15
-    vmovaps     xmmword ptr [rsp + GQ4_SC_OFF + 32], xmm12
+    vbroadcastss ymm12, xmm12
+    vmulps      ymm12, ymm12, ymmword ptr [r12 + 512]
+    vmovaps     ymmword ptr [rsp + GQ4_SC_OFF], ymm12
 
-    _ASMIE_GQ4_4X1_PACKED r8,   0, ymm0, ymm1, ymm2,  ymm3
-    _ASMIE_GQ4_4X1_PACKED r9,  16, ymm4, ymm5, ymm6,  ymm7
-    _ASMIE_GQ4_4X1_PACKED r10, 32, ymm8, ymm9, ymm10, ymm11
+    /* Unpack 1 Q4_0 block ONCE across ALL 8 tokens! */
+    vmovdqu     xmm14, xmmword ptr [r8 + rcx + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm15, xmm14, 4
+    vinserti128 ymm14, ymm14, xmm15, 1
+    vpand       ymm14, ymm14, ymm9
+
+    _ASMIE_GQ4_TOK 0, ymm0
+    _ASMIE_GQ4_TOK 1, ymm1
+    _ASMIE_GQ4_TOK 2, ymm2
+    _ASMIE_GQ4_TOK 3, ymm3
+    _ASMIE_GQ4_TOK 4, ymm4
+    _ASMIE_GQ4_TOK 5, ymm5
+    _ASMIE_GQ4_TOK 6, ymm6
+    _ASMIE_GQ4_TOK 7, ymm7
 
     add         r12, GQ4_APACK_STRIDE
     add         rcx, ASMIE_SIZEOF_BLOCK_Q4_0
     dec         rbx
-    jnz         ASMIE_L(gq4_m4_n3_blk)
+    jnz         ASMIE_L(gq4_m8_n1_blk)
 
-ASMIE_L(gq4_m4_n3_hsum):
+ASMIE_L(gq4_m8_n1_hsum):
     vhaddps     ymm0, ymm0, ymm1
     vhaddps     ymm2, ymm2, ymm3
     vhaddps     ymm0, ymm0, ymm2
@@ -1403,170 +1276,83 @@ ASMIE_L(gq4_m4_n3_hsum):
     vextractf128 xmm5, ymm4, 1
     vaddps      xmm4, xmm4, xmm5
 
-    vhaddps     ymm8, ymm8, ymm9
-    vhaddps     ymm10, ymm10, ymm11
-    vhaddps     ymm8, ymm8, ymm10
-    vextractf128 xmm9, ymm8, 1
-    vaddps      xmm8, xmm8, xmm9
-
-    vunpcklps   xmm1, xmm0, xmm4
-    vunpckhps   xmm2, xmm0, xmm4
-    mov         rdi, [rsp + GQ4_LOC_OFF + 120]
-    add         rdi, [rsp + GQ4_LOC_OFF + 104]
-    mov         rdx, [rsp + GQ4_LOC_OFF + 56]
-    lea         rsi, [rdi + rdx]
-    lea         rcx, [rsi + rdx]
-    lea         r8,  [rcx + rdx]
-
+    mov         rsi, rdi
     mov         rax, [rsp + GQ4_LOC_OFF + 128]
-    mov         rbx, [rsp + GQ4_LOC_OFF + 48]
-    and         rbx, 1
-    or          rax, rbx
-    jz          ASMIE_L(gq4_m4_n3_ovw)
+    mov         rcx, [rsp + GQ4_LOC_OFF + 48]
+    and         rcx, 1
+    or          rax, rcx
+    jz          ASMIE_L(gq4_m8_n1_ovw)
 
-    vmovsd      xmm12, qword ptr [rdi]
-    vaddps      xmm12, xmm12, xmm1
-    vmovlps     qword ptr [rdi], xmm12
-    vaddss      xmm13, xmm8, dword ptr [rdi + 8]
-    vmovss      dword ptr [rdi + 8], xmm13
-
-    vmovhlps    xmm3, xmm1, xmm1
-    vmovsd      xmm12, qword ptr [rsi]
-    vaddps      xmm12, xmm12, xmm3
-    vmovlps     qword ptr [rsi], xmm12
-    vshufps     xmm14, xmm8, xmm8, 0x55
-    vaddss      xmm14, xmm14, dword ptr [rsi + 8]
-    vmovss      dword ptr [rsi + 8], xmm14
-
-    vmovsd      xmm12, qword ptr [rcx]
-    vaddps      xmm12, xmm12, xmm2
-    vmovlps     qword ptr [rcx], xmm12
-    vshufps     xmm14, xmm8, xmm8, 0xAA
-    vaddss      xmm14, xmm14, dword ptr [rcx + 8]
-    vmovss      dword ptr [rcx + 8], xmm14
-
-    vmovhlps    xmm3, xmm2, xmm2
-    vmovsd      xmm12, qword ptr [r8]
-    vaddps      xmm12, xmm12, xmm3
-    vmovlps     qword ptr [r8], xmm12
-    vshufps     xmm14, xmm8, xmm8, 0xFF
-    vaddss      xmm14, xmm14, dword ptr [r8 + 8]
-    vmovss      dword ptr [r8 + 8], xmm14
-    jmp         ASMIE_L(gq4_m4_n3_next)
-
-ASMIE_L(gq4_m4_n3_ovw):
-    vmovlps     qword ptr [rdi], xmm1
-    vmovss      dword ptr [rdi + 8], xmm8
-    vmovhps     qword ptr [rsi], xmm1
-    vextractps  dword ptr [rsi + 8], xmm8, 1
-    vmovlps     qword ptr [rcx], xmm2
-    vextractps  dword ptr [rcx + 8], xmm8, 2
-    vmovhps     qword ptr [r8],  xmm2
-    vextractps  dword ptr [r8  + 8], xmm8, 3
-
-ASMIE_L(gq4_m4_n3_next):
-    add         qword ptr [rsp + GQ4_LOC_OFF + 104], 12
-    sub         qword ptr [rsp + GQ4_LOC_OFF + 88], 3
-    cmp         qword ptr [rsp + GQ4_LOC_OFF + 88], 3
-    jae         ASMIE_L(gq4_m4_n3)
-
-    /* ---- 4 tokens x 1 col tail (N % 3, reuses L1-hot A_pack!) ---- */
-ASMIE_L(gq4_m4_n1_chk):
-    cmp         qword ptr [rsp + GQ4_LOC_OFF + 88], 0
-    jz          ASMIE_L(gq4_m4_kblk_next)
-
-ASMIE_ALIGN_LOOP
-ASMIE_L(gq4_m4_n1):
-    mov         r8, [rsp + GQ4_LOC_OFF + 96]
-    mov         rax, r8
-    add         rax, [rsp + GQ4_LOC_OFF + 72]
-    mov         [rsp + GQ4_LOC_OFF + 96], rax
-
-    vxorps      ymm0, ymm0, ymm0
-    vxorps      ymm1, ymm1, ymm1
-    vxorps      ymm2, ymm2, ymm2
-    vxorps      ymm3, ymm3, ymm3
-
-    mov         r12, rsp
-    xor         rcx, rcx
-    mov         rbx, [rsp + GQ4_LOC_OFF + 136]
-    test        rbx, rbx
-    jz          ASMIE_L(gq4_m4_n1_hsum)
-
-ASMIE_ALIGN_LOOP
-ASMIE_L(gq4_m4_n1_blk):
-    movzx       eax, word ptr [r8 + rcx + ASMIE_OFF_Q4_0_D]
-    vmovd       xmm12, eax
-    vcvtph2ps   xmm12, xmm12
-    vshufps     xmm12, xmm12, xmm12, 0x00
-    vmulps      xmm12, xmm12, xmmword ptr [r12 + 256]
-    vmovaps     xmmword ptr [rsp + GQ4_SC_OFF + 0], xmm12
-
-    _ASMIE_GQ4_4X1_PACKED r8, 0, ymm0, ymm1, ymm2, ymm3
-
-    add         r12, GQ4_APACK_STRIDE
-    add         rcx, ASMIE_SIZEOF_BLOCK_Q4_0
-    dec         rbx
-    jnz         ASMIE_L(gq4_m4_n1_blk)
-
-ASMIE_L(gq4_m4_n1_hsum):
-    vhaddps     ymm0, ymm0, ymm1
-    vhaddps     ymm2, ymm2, ymm3
-    vhaddps     ymm0, ymm0, ymm2
-    vextractf128 xmm1, ymm0, 1
-    vaddps      xmm0, xmm0, xmm1
-
-    mov         rdi, [rsp + GQ4_LOC_OFF + 120]
-    add         rdi, [rsp + GQ4_LOC_OFF + 104]
-    mov         rdx, [rsp + GQ4_LOC_OFF + 56]
-    lea         rsi, [rdi + rdx]
-    lea         rcx, [rsi + rdx]
-    lea         r8,  [rcx + rdx]
-
-    mov         rax, [rsp + GQ4_LOC_OFF + 128]
-    mov         rbx, [rsp + GQ4_LOC_OFF + 48]
-    and         rbx, 1
-    or          rax, rbx
-    jz          ASMIE_L(gq4_m4_n1_ovw)
-    vaddss      xmm1, xmm0, dword ptr [rdi]
-    vmovss      dword ptr [rdi], xmm1
+    vaddss      xmm1, xmm0, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
     vshufps     xmm1, xmm0, xmm0, 0x55
     vaddss      xmm1, xmm1, dword ptr [rsi]
     vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
     vshufps     xmm1, xmm0, xmm0, 0xAA
-    vaddss      xmm1, xmm1, dword ptr [rcx]
-    vmovss      dword ptr [rcx], xmm1
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
     vshufps     xmm1, xmm0, xmm0, 0xFF
-    vaddss      xmm1, xmm1, dword ptr [r8]
-    vmovss      dword ptr [r8], xmm1
-    jmp         ASMIE_L(gq4_m4_n1_next)
-ASMIE_L(gq4_m4_n1_ovw):
-    vmovss      dword ptr [rdi], xmm0
-    vextractps  dword ptr [rsi], xmm0, 1
-    vextractps  dword ptr [rcx], xmm0, 2
-    vextractps  dword ptr [r8],  xmm0, 3
-ASMIE_L(gq4_m4_n1_next):
-    add         qword ptr [rsp + GQ4_LOC_OFF + 104], 4
-    dec         qword ptr [rsp + GQ4_LOC_OFF + 88]
-    jnz         ASMIE_L(gq4_m4_n1)
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vaddss      xmm1, xmm4, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vshufps     xmm1, xmm4, xmm4, 0x55
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vshufps     xmm1, xmm4, xmm4, 0xAA
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    add         rsi, rdx
+    vshufps     xmm1, xmm4, xmm4, 0xFF
+    vaddss      xmm1, xmm1, dword ptr [rsi]
+    vmovss      dword ptr [rsi], xmm1
+    jmp         ASMIE_L(gq4_m8_n1_next)
 
-ASMIE_L(gq4_m4_kblk_next):
+ASMIE_L(gq4_m8_n1_ovw):
+    vmovss      dword ptr [rsi], xmm0
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm0, 1
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm0, 2
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm0, 3
+    add         rsi, rdx
+    vmovss      dword ptr [rsi], xmm4
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm4, 1
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm4, 2
+    add         rsi, rdx
+    vextractps  dword ptr [rsi], xmm4, 3
+
+ASMIE_L(gq4_m8_n1_next):
+    add         rdi, 4
+    add         r8,  r11
+    dec         r10
+    jnz         ASMIE_L(gq4_m8_n1)
+
     add         qword ptr [rsp + GQ4_LOC_OFF + 128], GQ4_KC_BLK
     mov         rax, [rsp + GQ4_LOC_OFF + 128]
     cmp         rax, [rsp + GQ4_LOC_OFF + 40]
-    jb          ASMIE_L(gq4_m4_kblk)
+    jb          ASMIE_L(gq4_m8_kblk)
 
     mov         rax, [rsp + GQ4_LOC_OFF + 64]
-    shl         rax, 2
+    shl         rax, 3
     add         qword ptr [rsp + GQ4_LOC_OFF + 112], rax
     mov         rax, [rsp + GQ4_LOC_OFF + 56]
-    shl         rax, 2
+    shl         rax, 3
     add         qword ptr [rsp + GQ4_LOC_OFF + 120], rax
-    sub         qword ptr [rsp + GQ4_LOC_OFF + 80], 4
-    cmp         qword ptr [rsp + GQ4_LOC_OFF + 80], 4
-    jae         ASMIE_L(gq4_m4)
+    sub         qword ptr [rsp + GQ4_LOC_OFF + 80], 8
+    cmp         qword ptr [rsp + GQ4_LOC_OFF + 80], 8
+    jae         ASMIE_L(gq4_m8)
 
-    /* ======== REMAINING 1..3 TOKEN ROWS (1 row x 1 col clean tail) ======== */
+    /* ======== REMAINING 1..7 TOKEN ROWS (1 row x 1 col clean tail) ======== */
 ASMIE_L(gq4_m1_chk):
     cmp         qword ptr [rsp + GQ4_LOC_OFF + 80], 0
     jz          ASMIE_L(gq4_done)

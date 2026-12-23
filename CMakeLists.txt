@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 project(asmie
-    VERSION 0.3.0
+    VERSION 0.4.0
     DESCRIPTION "ASMIE - Pure Cross-Platform Assembly LLM Inference Engine"
     LANGUAGES C ASM
 )
@@ -174,6 +174,8 @@ file(GLOB ASMIE_CORE_SRCS CONFIGURE_DEPENDS
     "src/formats/*.c"
     "src/runtime/*.c"
     "src/nano/*.c"
+    "src/frontier/*.c"
+    "src/multimodal/*.c"
     "src/kernels/common/*.c"
     "src/kernels/portable/*.c"
 )

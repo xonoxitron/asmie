@@ -133,3 +133,37 @@ ASMIE_0.3 {
         asmie_nano_build_demo_blob;
         asmie_nano_backend_name;
 } ASMIE_0.2;
+
+ASMIE_0.4 {
+    global:
+        /* asmie_frontier.h (v0.4.0) */
+        asmie_fwht_f32;
+        asmie_turboquant_packed_bytes;
+        asmie_turboquant_pack_3bit;
+        asmie_turboquant_dot_3bit;
+        asmie_turboquant_unpack_3bit;
+        asmie_quantize_row_mxfp4;
+        asmie_dequantize_row_mxfp4;
+        asmie_vec_dot_mxfp4_f32;
+        asmie_gemv_mxfp4_f32;
+        asmie_deltanet_step_f32;
+        asmie_lora_init;
+        asmie_lora_export_file;
+        asmie_lora_load_file;
+        asmie_lora_free;
+        asmie_ctx_attach_lora;
+        asmie_ctx_detach_lora;
+        asmie_ctx_prefix_size;
+        asmie_ctx_prefix_save;
+        asmie_ctx_prefix_restore;
+        asmie_generate_speculative_ngram;
+        asmie_eval_embedding;
+        asmie_frontier_backend_name;
+
+        /* asmie_multimodal.h (v0.4.0) */
+        asmie_audio_mel_frames;
+        asmie_audio_mel_spectrogram;
+        asmie_audio_mel_spectrogram_pcm16;
+        asmie_vision_patch_embed;
+        asmie_linear_project_f32;
+} ASMIE_0.3;

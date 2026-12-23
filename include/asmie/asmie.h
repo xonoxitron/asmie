@@ -18,19 +18,14 @@
 #include "asmie_model.h"
 #include "asmie_formats.h"
 #include "asmie_nano.h"
+#include "asmie_frontier.h"
+#include "asmie_multimodal.h"
 
 ASMIE_EXTERN_C_BEGIN
 
 /* ============================================================================
  * High-Level Streaming Generation API
  * ============================================================================ */
-
-/*
- * Token emission callback invoked for each generated token.
- * Return 0 to continue generation, or non-zero to stop early.
- */
-typedef int (*asmie_token_cb)(int32_t token_id, const char *piece,
-                              size_t piece_len, void *user_ctx);
 
 typedef struct asmie_gen_params_s {
     uint32_t               max_new_tokens;

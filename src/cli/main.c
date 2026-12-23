@@ -47,8 +47,18 @@ static const char *arch_name(asmie_arch_type_t arch) {
         case ASMIE_ARCH_MAMBA:        return "mamba-ssm";
         case ASMIE_ARCH_RWKV:         return "rwkv-ssm";
         case ASMIE_ARCH_HYBRID:       return "hybrid";
+        case ASMIE_ARCH_QWEN3_NEXT:   return "qwen3-next";
+        case ASMIE_ARCH_LLAMA4:       return "llama4";
+        case ASMIE_ARCH_GEMMA3:       return "gemma3";
         default:                      return "unknown";
     }
+}
+
+static const char *kv_type_label(const asmie_ctx_params_t *cparams) {
+    if (cparams && (cparams->flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U) {
+        return "turboquant";
+    }
+    return asmie_dtype_name(cparams ? cparams->kv_dtype : ASMIE_DTYPE_F32);
 }
 
 static const char *norm_name(asmie_norm_type_t n) {
@@ -277,9 +287,14 @@ static void print_usage(const char *prog) {
         "Hardware, Security, Profiling & Receipt Options:\n"
         "  -t, --threads <N>             Worker thread count; 0 = auto (default: 0)\n"
         "  --isa <tier>                  Force ISA (fail-closed): auto|portable|sse2|avx2|avx512|neon|i8mm|sve2|armv7|rvv|wasm\n"
-        "  --kv-dtype <dtype>            KV cache dtype: f32|f16|i8|q8_0|q4_0 (default: f32)\n"
+        "  --kv-type <type>              KV cache format: f32|f16|i8|q8_0|q4_0|turboquant (alias: --kv-dtype)\n"
         "  --sink-len <N>                StreamingLLM pinned attention-sink tokens (default: 0)\n"
         "  --ring-cap <N>                Total KV cache sequence capacity (default: model max)\n"
+        "  --lora <path>                 Attach zero-malloc runtime .asml LoRA adapter\n"
+        "  --lora-sha256 <hex>           Verify 64-hex SHA-256 digest of --lora adapter\n"
+        "  --prefix-save <path>          Save Radix Prefix KV + recurrent state snapshot (ASPX)\n"
+        "  --prefix-load <path>          Restore Radix Prefix KV + recurrent state snapshot (ASPX)\n"
+        "  --spec-ngram                  Use training-free N-gram/suffix speculative decoding\n"
         "  --speculative <mode>          Speculative decoding: off|ngram|layerskip|draft (default: off)\n"
         "  --draft-model <path>          External draft model path (for --speculative draft)\n"
         "  --draft-k <N>                 Speculative draft tokens per step (default: 4)\n"
@@ -446,7 +461,13 @@ static int require_next_arg(int argc, char **argv, int *idx, const char *opt, co
     return 1;
 }
 
-static int parse_kv_dtype(const char *s, asmie_dtype_t *dt_out) {
+static int parse_kv_dtype(const char *s, asmie_dtype_t *dt_out, uint32_t *flags_inout) {
+    if (strcmp(s, "turboquant") == 0 || strcmp(s, "tq3") == 0) {
+        *dt_out = ASMIE_DTYPE_U8;
+        if (flags_inout) *flags_inout |= ASMIE_CTX_FLAG_TURBOQUANT_KV;
+        return 1;
+    }
+    if (flags_inout) *flags_inout &= ~ASMIE_CTX_FLAG_TURBOQUANT_KV;
     if (strcmp(s, "f32") == 0)  { *dt_out = ASMIE_DTYPE_F32;  return 1; }
     if (strcmp(s, "f16") == 0)  { *dt_out = ASMIE_DTYPE_F16;  return 1; }
     if (strcmp(s, "i8") == 0)   { *dt_out = ASMIE_DTYPE_I8;   return 1; }
@@ -532,9 +553,10 @@ static void print_host_features_text(const asmie_cpu_info_t *ci, const asmie_kop
         }
     }
     printf(")\n");
-    printf("  Active Backend: %s (ISA mask=0x%016llx)\n",
+    printf("  Active Backend: %s (ISA mask=0x%016llx, frontier=%s)\n",
            kops->backend_name ? kops->backend_name : "portable-c99",
-           (unsigned long long)kops->active_isa);
+           (unsigned long long)kops->active_isa,
+           asmie_frontier_backend_name());
 }
 
 static void print_host_features_json_fields(FILE *fp, const asmie_cpu_info_t *ci,
@@ -552,6 +574,8 @@ static void print_host_features_json_fields(FILE *fp, const asmie_cpu_info_t *ci
     json_write_isa_array(fp, ci->isa_flags);
     fprintf(fp, ",\n%s\"active_backend\": ", indent);
     json_write_escaped(fp, kops->backend_name ? kops->backend_name : "portable-c99");
+    fprintf(fp, ",\n%s\"frontier_backend\": ", indent);
+    json_write_escaped(fp, asmie_frontier_backend_name());
     fprintf(fp, ",\n%s\"active_isa_mask\": \"0x%016llx\"\n",
             indent, (unsigned long long)kops->active_isa);
 }
@@ -586,7 +610,7 @@ static void print_model_info_text(const asmie_model_t *model,
     }
     if (st == ASMIE_OK) {
         printf("Deterministic RAM Budget (kv=%s, sink=%u):\n",
-               asmie_dtype_name(cparams->kv_dtype), cparams->kv_sink_len);
+               kv_type_label(cparams), cparams->kv_sink_len);
         printf("  Activations   : %.2f KB (static-liveness aliased)\n",
                (double)b.activation_peak_bytes / 1024.0);
         printf("  KV Cache      : %.2f KB\n", (double)b.kv_cache_bytes / 1024.0);
@@ -641,7 +665,7 @@ static void print_info_json(const asmie_cpu_info_t *ci, const asmie_kops_t *kops
 
         if (bst == ASMIE_OK) {
             fputs(",\n  \"ram_budget\": {\n    \"kv_dtype\": ", stdout);
-            json_write_escaped(stdout, asmie_dtype_name(cparams->kv_dtype));
+            json_write_escaped(stdout, kv_type_label(cparams));
             fprintf(stdout, ",\n    \"kv_sink_len\": %u,\n", cparams->kv_sink_len);
             fprintf(stdout, "    \"activation_peak_bytes\": %llu,\n",
                     (unsigned long long)b.activation_peak_bytes);
@@ -1050,6 +1074,72 @@ static int run_embed_mode(asmie_ctx_t *ctx,
     return 0;
 }
 
+static uint8_t *cli_read_file_all(const char *path, size_t max_bytes, size_t *len_out) {
+    if (!path || !len_out) {
+        return NULL;
+    }
+    *len_out = 0U;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    long fsz = ftell(fp);
+    if (fsz <= 0 || (unsigned long)fsz > (unsigned long)max_bytes) {
+        fclose(fp);
+        return NULL;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) {
+        fclose(fp);
+        return NULL;
+    }
+    size_t sz = (size_t)fsz;
+    uint8_t *buf = (uint8_t *)malloc(sz);
+    if (!buf) {
+        fclose(fp);
+        return NULL;
+    }
+    if (fread(buf, 1U, sz, fp) != sz) {
+        free(buf);
+        fclose(fp);
+        return NULL;
+    }
+    fclose(fp);
+    *len_out = sz;
+    return buf;
+}
+
+static asmie_status_t cli_tokenize_prompt(const asmie_ctx_t *ctx,
+                                          const char *prompt,
+                                          size_t prompt_len,
+                                          int32_t **ids_out,
+                                          size_t *n_ids_out) {
+    *ids_out   = NULL;
+    *n_ids_out = 0U;
+    size_t cap = (prompt_len > 0U) ? (prompt_len + 2U) : 4U;
+    int32_t *buf = (int32_t *)malloc(cap * sizeof(int32_t));
+    if (!buf) {
+        return ASMIE_ERR_OOM;
+    }
+    bool add_bos = (ctx->kv.total_seen == 0U &&
+                    ctx->model->tokenizer.type != ASMIE_TOK_NONE &&
+                    ctx->model->tokenizer.vocab_size > 0U &&
+                    ctx->model->tokenizer.bos_id >= 0);
+    size_t n_ids = 0U;
+    asmie_status_t st = asmie_tokenize(&ctx->model->tokenizer, prompt, prompt_len,
+                                       buf, cap, &n_ids, add_bos);
+    if (st != ASMIE_OK) {
+        free(buf);
+        return st;
+    }
+    *ids_out   = buf;
+    *n_ids_out = n_ids;
+    return ASMIE_OK;
+}
+
 /* ============================================================================
  * 6. Main Entrypoint
  * ============================================================================ */
@@ -1060,6 +1150,9 @@ int main(int argc, char **argv) {
     const char *export_path      = NULL;
     const char *receipt_path     = NULL;
     const char *receipt_key_arg  = NULL;
+    const char *lora_path        = NULL;
+    const char *prefix_save_path = NULL;
+    const char *prefix_load_path = NULL;
     const char *prompt           = "";
     int         info_only        = 0;
     int         host_features    = 0;
@@ -1070,8 +1163,12 @@ int main(int argc, char **argv) {
     int         use_sandbox      = 0;
     int         use_zeroize      = 0;
     int         use_profile      = 0;
+    int         use_spec_ngram   = 0;
     int         export_sha256    = 0;
     int         verify_pinned    = 0;
+    int         has_lora_sha     = 0;
+    uint8_t     lora_expected_sha[32];
+    memset(lora_expected_sha, 0, sizeof(lora_expected_sha));
 
     asmie_load_options_t lopts   = asmie_load_default_options();
     asmie_ctx_params_t   cparams = asmie_ctx_default_params();
@@ -1110,6 +1207,8 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--profile") == 0) {
             use_profile = 1;
             cparams.flags |= ASMIE_CTX_FLAG_PROFILE;
+        } else if (strcmp(arg, "--spec-ngram") == 0) {
+            use_spec_ngram = 1;
         } else if (strcmp(arg, "--export-sha256") == 0) {
             export_sha256 = 1;
         } else if (strcmp(arg, "--no-mmap") == 0) {
@@ -1184,12 +1283,28 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: unknown --isa '%s'\n", val);
                 return 2;
             }
-        } else if (strcmp(arg, "--kv-dtype") == 0) {
+        } else if (strcmp(arg, "--kv-dtype") == 0 || strcmp(arg, "--kv-type") == 0) {
             if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
-            if (!parse_kv_dtype(val, &cparams.kv_dtype)) {
-                fprintf(stderr, "Error: unknown --kv-dtype '%s'\n", val);
+            if (!parse_kv_dtype(val, &cparams.kv_dtype, &cparams.flags)) {
+                fprintf(stderr, "Error: unknown %s '%s'\n", arg, val);
                 return 2;
             }
+        } else if (strcmp(arg, "--lora") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            lora_path = val;
+        } else if (strcmp(arg, "--lora-sha256") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            if (!parse_sha256_hex(val, lora_expected_sha)) {
+                fprintf(stderr, "Error: --lora-sha256 requires a 64-character hex digest\n");
+                return 2;
+            }
+            has_lora_sha = 1;
+        } else if (strcmp(arg, "--prefix-save") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            prefix_save_path = val;
+        } else if (strcmp(arg, "--prefix-load") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            prefix_load_path = val;
         } else if (strcmp(arg, "--sink-len") == 0) {
             if (!require_next_arg(argc, argv, &i, arg, &val) ||
                 !parse_u32_arg(arg, val, &cparams.kv_sink_len)) return 2;
@@ -1249,6 +1364,10 @@ int main(int argc, char **argv) {
     }
     if (cparams.spec.mode == ASMIE_SPEC_DRAFT_MODEL && !draft_model_path) {
         fprintf(stderr, "Error: --speculative draft requires --draft-model <path>\n");
+        return 2;
+    }
+    if (has_lora_sha && !lora_path) {
+        fprintf(stderr, "Error: --lora-sha256 requires --lora <path>\n");
         return 2;
     }
 
@@ -1404,10 +1523,54 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* Pre-compute model SHA-256 and open receipt handle BEFORE OS sandbox lock */
-    char  model_sha_hex[65];
-    FILE *receipt_fp = NULL;
+    /* Load optional .asml LoRA adapter, prefix snapshot, and open output handles BEFORE sandbox */
+    asmie_lora_t lora;
+    int          has_lora       = 0;
+    uint8_t     *prefix_in_buf  = NULL;
+    size_t       prefix_in_len  = 0U;
+    FILE        *prefix_save_fp = NULL;
+    size_t       prefix_saved_bytes = 0U;
+    char         model_sha_hex[65];
+    FILE        *receipt_fp     = NULL;
+    asmie_ctx_t *ctx            = NULL;
+    cli_stream_ctx_t sctx;
+    char         key_buf[512];
+    size_t       key_len        = 0U;
+    int          exit_code      = 1;
+
+    memset(&lora, 0, sizeof(lora));
+    memset(&sctx, 0, sizeof(sctx));
+    memset(key_buf, 0, sizeof(key_buf));
     model_sha_hex[0] = '\0';
+
+    if (lora_path) {
+        st = asmie_lora_load_file(&lora, lora_path, has_lora_sha ? lora_expected_sha : NULL);
+        if (st != ASMIE_OK) {
+            fprintf(stderr, "Error: failed to load LoRA '%s': %s (%d)\n",
+                    lora_path, asmie_status_str(st), (int)st);
+            goto cleanup;
+        }
+        has_lora = 1;
+    }
+
+    if (prefix_load_path) {
+        prefix_in_buf = cli_read_file_all(prefix_load_path,
+                                          (size_t)(512U * 1024U * 1024U),
+                                          &prefix_in_len);
+        if (!prefix_in_buf) {
+            fprintf(stderr, "Error: failed to read prefix snapshot '%s'\n", prefix_load_path);
+            goto cleanup;
+        }
+    }
+
+    if (prefix_save_path) {
+        prefix_save_fp = fopen(prefix_save_path, "wb");
+        if (!prefix_save_fp) {
+            fprintf(stderr, "Error: failed to open prefix save path '%s': %s\n",
+                    prefix_save_path, strerror(errno));
+            goto cleanup;
+        }
+    }
 
     if (receipt_path) {
         uint8_t m_digest[32];
@@ -1415,9 +1578,7 @@ int main(int argc, char **argv) {
         if (st != ASMIE_OK) {
             fprintf(stderr, "Error: failed to hash model for receipt: %s (%d)\n",
                     asmie_status_str(st), (int)st);
-            if (has_draft_model) asmie_model_free(&draft_model);
-            asmie_model_free(&model);
-            return 1;
+            goto cleanup;
         }
         asmie_sha256_hex(m_digest, model_sha_hex);
 
@@ -1425,30 +1586,28 @@ int main(int argc, char **argv) {
         if (!receipt_fp) {
             fprintf(stderr, "Error: failed to open receipt path '%s': %s\n",
                     receipt_path, strerror(errno));
-            if (has_draft_model) asmie_model_free(&draft_model);
-            asmie_model_free(&model);
-            return 1;
+            goto cleanup;
         }
     }
 
     /* Resolve optional receipt HMAC key before sandbox lock */
-    const char *env_key = NULL;
-    const char *raw_key = receipt_key_arg;
-    if (!raw_key && receipt_path) {
-        env_key = getenv("ASMIE_RECEIPT_KEY");
-        if (env_key && env_key[0] != '\0') {
-            raw_key = env_key;
+    {
+        const char *env_key = NULL;
+        const char *raw_key = receipt_key_arg;
+        if (!raw_key && receipt_path) {
+            env_key = getenv("ASMIE_RECEIPT_KEY");
+            if (env_key && env_key[0] != '\0') {
+                raw_key = env_key;
+            }
         }
-    }
-    char   key_buf[512];
-    size_t key_len = 0U;
-    if (raw_key && raw_key[0] != '\0') {
-        key_len = strlen(raw_key);
-        if (key_len >= sizeof(key_buf)) {
-            key_len = sizeof(key_buf) - 1U;
+        if (raw_key && raw_key[0] != '\0') {
+            key_len = strlen(raw_key);
+            if (key_len >= sizeof(key_buf)) {
+                key_len = sizeof(key_buf) - 1U;
+            }
+            memcpy(key_buf, raw_key, key_len);
+            key_buf[key_len] = '\0';
         }
-        memcpy(key_buf, raw_key, key_len);
-        key_buf[key_len] = '\0';
     }
 
     /* Optional post-model-load irreversible OS process sandbox */
@@ -1466,35 +1625,45 @@ int main(int argc, char **argv) {
         if (st != ASMIE_OK) {
             fprintf(stderr, "Error: --sandbox failed: %s (%d)\n",
                     asmie_status_str(st), (int)st);
-            if (key_len > 0U) asmie_secure_zero(key_buf, sizeof(key_buf));
-            if (receipt_fp) fclose(receipt_fp);
-            if (has_draft_model) asmie_model_free(&draft_model);
-            asmie_model_free(&model);
-            return 1;
+            goto cleanup;
         }
     }
 
-    asmie_ctx_t *ctx = NULL;
     st = asmie_ctx_create(&ctx, &model, &cparams);
     if (st != ASMIE_OK) {
         fprintf(stderr, "Error: failed to create inference context: %s (%d)\n",
                 asmie_status_str(st), (int)st);
-        if (key_len > 0U) asmie_secure_zero(key_buf, sizeof(key_buf));
-        if (receipt_fp) fclose(receipt_fp);
-        if (has_draft_model) asmie_model_free(&draft_model);
-        asmie_model_free(&model);
-        return 1;
+        goto cleanup;
+    }
+
+    if (has_lora) {
+        st = asmie_ctx_attach_lora(ctx, &lora);
+        if (st != ASMIE_OK) {
+            fprintf(stderr, "Error: failed to attach LoRA '%s': %s (%d)\n",
+                    lora_path, asmie_status_str(st), (int)st);
+            goto cleanup;
+        }
+    }
+
+    if (prefix_in_buf) {
+        st = asmie_ctx_prefix_restore(ctx, prefix_in_buf, prefix_in_len);
+        if (use_zeroize) {
+            asmie_secure_zero(prefix_in_buf, prefix_in_len);
+        }
+        free(prefix_in_buf);
+        prefix_in_buf = NULL;
+        prefix_in_len = 0U;
+        if (st != ASMIE_OK) {
+            fprintf(stderr, "Error: failed to restore prefix '%s': %s (%d)\n",
+                    prefix_load_path, asmie_status_str(st), (int)st);
+            goto cleanup;
+        }
     }
 
     if (embed_mode) {
-        int emb_rc = run_embed_mode(ctx, &model, model_path, prompt, prompt_len,
-                                    json_output, use_zeroize);
-        if (key_len > 0U) asmie_secure_zero(key_buf, sizeof(key_buf));
-        if (receipt_fp) fclose(receipt_fp);
-        asmie_ctx_destroy(ctx);
-        if (has_draft_model) asmie_model_free(&draft_model);
-        asmie_model_free(&model);
-        return emb_rc;
+        exit_code = run_embed_mode(ctx, &model, model_path, prompt, prompt_len,
+                                   json_output, use_zeroize);
+        goto cleanup;
     }
 
     asmie_grammar_t grammar;
@@ -1507,8 +1676,6 @@ int main(int argc, char **argv) {
     g_cli_interrupted = 0;
     (void)signal(SIGINT, cli_on_sigint);
 
-    cli_stream_ctx_t sctx;
-    memset(&sctx, 0, sizeof(sctx));
     sctx.t_start_ns      = asmie_time_ns();
     sctx.capture         = (json_output || receipt_path != NULL) ? 1 : 0;
     sctx.suppress_stdout = json_output ? 1 : 0;
@@ -1521,7 +1688,46 @@ int main(int argc, char **argv) {
         fflush(stdout);
     }
 
-    st = asmie_generate_text(ctx, prompt, prompt_len, &gparams);
+    if (gparams.max_new_tokens == 0U && prefix_save_fp != NULL && prompt_len > 0U) {
+        /* Warm-up prefix prefill mode (-n 0 --prefix-save <path>) */
+        int32_t *pids  = NULL;
+        size_t   npids = 0U;
+        st = cli_tokenize_prompt(ctx, prompt, prompt_len, &pids, &npids);
+        if (st == ASMIE_OK && npids > 0U) {
+            if (npids > (size_t)UINT32_MAX) {
+                st = ASMIE_ERR_OVERFLOW;
+            } else {
+                st = asmie_eval_batch(ctx, pids, (uint32_t)npids,
+                                      (uint32_t)ctx->kv.total_seen, NULL);
+            }
+        }
+        if (pids) {
+            if (use_zeroize) {
+                asmie_secure_zero(pids, (prompt_len + 2U) * sizeof(int32_t));
+            }
+            free(pids);
+        }
+    } else if (use_spec_ngram) {
+        int32_t *pids  = NULL;
+        size_t   npids = 0U;
+        st = cli_tokenize_prompt(ctx, prompt, prompt_len, &pids, &npids);
+        if (st == ASMIE_OK) {
+            asmie_spec_stats_t sstats;
+            uint32_t dk = (cparams.spec.draft_k > 0U) ? cparams.spec.draft_k : 4U;
+            st = asmie_generate_speculative_ngram(
+                ctx, pids, npids, gparams.max_new_tokens, 3U, dk,
+                &gparams.sampler, cli_on_token, &sctx, &sstats);
+        }
+        if (pids) {
+            if (use_zeroize) {
+                asmie_secure_zero(pids, (prompt_len + 2U) * sizeof(int32_t));
+            }
+            free(pids);
+        }
+    } else {
+        st = asmie_generate_text(ctx, prompt, prompt_len, &gparams);
+    }
+
     uint64_t t_done_ns = asmie_time_ns();
     if (!json_output) {
         fputc('\n', stdout);
@@ -1532,16 +1738,38 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Error: generation failed: %s (%d)\n",
                 sctx.oom ? "OOM" : asmie_status_str(st),
                 sctx.oom ? (int)ASMIE_ERR_OOM : (int)st);
-        if (sctx.out_buf) {
-            if (use_zeroize) asmie_secure_zero(sctx.out_buf, sctx.out_cap);
-            free(sctx.out_buf);
+        goto cleanup;
+    }
+
+    if (prefix_save_fp) {
+        size_t psz = asmie_ctx_prefix_size(ctx);
+        if (psz == 0U) {
+            fprintf(stderr, "Error: failed to compute prefix snapshot size\n");
+            goto cleanup;
         }
-        if (key_len > 0U) asmie_secure_zero(key_buf, sizeof(key_buf));
-        if (receipt_fp) fclose(receipt_fp);
-        asmie_ctx_destroy(ctx);
-        if (has_draft_model) asmie_model_free(&draft_model);
-        asmie_model_free(&model);
-        return 1;
+        uint8_t *pbuf = (uint8_t *)malloc(psz);
+        if (!pbuf) {
+            fprintf(stderr, "Error: out of memory allocating %zu B prefix snapshot\n", psz);
+            goto cleanup;
+        }
+        size_t pwritten = 0U;
+        st = asmie_ctx_prefix_save(ctx, pbuf, psz, &pwritten);
+        int p_ok = (st == ASMIE_OK && pwritten > 0U &&
+                    fwrite(pbuf, 1U, pwritten, prefix_save_fp) == pwritten &&
+                    fflush(prefix_save_fp) == 0);
+        if (use_zeroize) {
+            asmie_secure_zero(pbuf, psz);
+        }
+        free(pbuf);
+        if (fclose(prefix_save_fp) != 0) {
+            p_ok = 0;
+        }
+        prefix_save_fp = NULL;
+        if (!p_ok) {
+            fprintf(stderr, "Error: failed to write prefix snapshot to '%s'\n", prefix_save_path);
+            goto cleanup;
+        }
+        prefix_saved_bytes = pwritten;
     }
 
     asmie_op_profile_t prof;
@@ -1576,17 +1804,11 @@ int main(int argc, char **argv) {
     }
     if (key_len > 0U) {
         asmie_secure_zero(key_buf, sizeof(key_buf));
+        key_len = 0U;
     }
     if (!receipt_ok) {
         fprintf(stderr, "Error: failed to write receipt to '%s'\n", receipt_path);
-        if (sctx.out_buf) {
-            if (use_zeroize) asmie_secure_zero(sctx.out_buf, sctx.out_cap);
-            free(sctx.out_buf);
-        }
-        asmie_ctx_destroy(ctx);
-        if (has_draft_model) asmie_model_free(&draft_model);
-        asmie_model_free(&model);
-        return 1;
+        goto cleanup;
     }
 
     double ttft_ms = (sctx.t_first_tok_ns > sctx.t_start_ns)
@@ -1607,6 +1829,8 @@ int main(int argc, char **argv) {
         json_write_escaped(stdout, model_path);
         fputs(",\n  \"backend\": ", stdout);
         json_write_escaped(stdout, ctx->kops.backend_name ? ctx->kops.backend_name : "portable-c99");
+        fputs(",\n  \"kv_type\": ", stdout);
+        json_write_escaped(stdout, kv_type_label(&cparams));
         fputs(",\n  \"prompt\": ", stdout);
         json_write_escaped_len(stdout, prompt, prompt_len);
         fputs(",\n  \"output\": ", stdout);
@@ -1624,6 +1848,13 @@ int main(int argc, char **argv) {
         fprintf(stdout, "  \"zeroize\": %s,\n", use_zeroize ? "true" : "false");
         fputs("  \"sandbox_layers\": ", stdout);
         json_write_sandbox_layers(stdout, sb_status.active_layers);
+        if (has_lora) {
+            fputs(",\n  \"lora_attached\": true", stdout);
+        }
+        if (prefix_saved_bytes > 0U) {
+            fprintf(stdout, ",\n  \"prefix_saved_bytes\": %llu",
+                    (unsigned long long)prefix_saved_bytes);
+        }
         if (ctx->perf.spec_drafted > 0U) {
             fprintf(stdout, ",\n  \"spec_drafted\": %llu,\n  \"spec_accepted\": %llu",
                     (unsigned long long)ctx->perf.spec_drafted,
@@ -1641,11 +1872,18 @@ int main(int argc, char **argv) {
         fflush(stdout);
     } else {
         fprintf(stderr,
-                "\n[asmie] backend=%s | tokens=%u | ttft=%.2f ms | "
+                "\n[asmie] backend=%s | kv=%s | tokens=%u | ttft=%.2f ms | "
                 "prefill=%.1f tok/s | decode=%.1f tok/s | wall=%.3f s | peak_ram=%.2f KB",
                 ctx->kops.backend_name ? ctx->kops.backend_name : "portable-c99",
+                kv_type_label(&cparams),
                 sctx.count, ttft_ms, pre_tps, dec_tps, total_s,
                 (double)ctx->perf.peak_ram_bytes / 1024.0);
+        if (has_lora) {
+            fprintf(stderr, " | lora=r%u", lora.rank);
+        }
+        if (prefix_saved_bytes > 0U) {
+            fprintf(stderr, " | prefix_saved=%zu B", prefix_saved_bytes);
+        }
         if (ctx->perf.spec_drafted > 0U) {
             double acc_pct = 100.0 * (double)ctx->perf.spec_accepted / (double)ctx->perf.spec_drafted;
             fprintf(stderr, " | spec=%llu/%llu (%.1f%%)",
@@ -1668,14 +1906,40 @@ int main(int argc, char **argv) {
         }
     }
 
+    exit_code = 0;
+
+cleanup:
+    if (key_len > 0U) {
+        asmie_secure_zero(key_buf, sizeof(key_buf));
+    }
+    if (prefix_in_buf) {
+        if (use_zeroize) {
+            asmie_secure_zero(prefix_in_buf, prefix_in_len);
+        }
+        free(prefix_in_buf);
+    }
+    if (prefix_save_fp) {
+        fclose(prefix_save_fp);
+    }
+    if (receipt_fp) {
+        fclose(receipt_fp);
+    }
     if (sctx.out_buf) {
         if (use_zeroize) {
             asmie_secure_zero(sctx.out_buf, sctx.out_cap);
         }
         free(sctx.out_buf);
     }
-    asmie_ctx_destroy(ctx);
-    if (has_draft_model) asmie_model_free(&draft_model);
+    if (ctx) {
+        asmie_ctx_detach_lora(ctx);
+        asmie_ctx_destroy(ctx);
+    }
+    if (has_lora) {
+        asmie_lora_free(&lora);
+    }
+    if (has_draft_model) {
+        asmie_model_free(&draft_model);
+    }
     asmie_model_free(&model);
-    return 0;
+    return exit_code;
 }

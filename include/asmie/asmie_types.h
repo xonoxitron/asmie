@@ -121,6 +121,26 @@ ASMIE_INLINE asmie_bf16_t asmie_f32_to_bf16(float f) {
     return (asmie_bf16_t)((u + rounding_bias) >> 16);
 }
 
+/* Freestanding OCP MX v1.0 E8M0 unsigned exponent -> IEEE binary32: 2^(e - 127). */
+ASMIE_INLINE float asmie_e8m0_to_f32(uint8_t e) {
+    if (e == UINT8_C(0)) {
+        return asmie_bits_to_f32(UINT32_C(0x00400000)); /* 2^-127 binary32 subnormal */
+    }
+    if (e == UINT8_C(0xFF)) {
+        return asmie_bits_to_f32(UINT32_C(0x7FC00000)); /* OCP MX v1.0 NaN */
+    }
+    return asmie_bits_to_f32((uint32_t)e << 23);
+}
+
+/* Freestanding OCP MX v1.0 FP4 E2M1 nibble (1 sign, 2 exp, 1 mant) -> IEEE binary32. */
+ASMIE_INLINE float asmie_fp4_e2m1_to_f32(uint8_t nib) {
+    static const float k_e2m1_lut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+    };
+    return k_e2m1_lut[nib & UINT8_C(0x0F)];
+}
+
 /* ============================================================================
  * 2. Tensor Element / Quantization Dtype Enumeration
  * ============================================================================ */
@@ -143,7 +163,8 @@ typedef enum asmie_dtype_e {
     ASMIE_DTYPE_I16         = 14,
     ASMIE_DTYPE_I32         = 15,
     ASMIE_DTYPE_U8          = 16,
-    ASMIE_DTYPE_COUNT       = 17
+    ASMIE_DTYPE_MXFP4       = 17, /* OCP MX v1.0 FP4 E2M1 + E8M0 scale (32 elem = 17B) */
+    ASMIE_DTYPE_COUNT       = 18
 } asmie_dtype_t;
 
 /* ============================================================================
@@ -161,6 +182,7 @@ typedef enum asmie_dtype_e {
 #define ASMIE_TILE_M_TQ1_58   16U
 #define ASMIE_QK_TQ1_0        256U
 #define ASMIE_QK_TQ2_0        256U
+#define ASMIE_QK_MXFP4        32U
 
 /*
  * Q8_0 (GGML-exact, 32 weights, 34 bytes):
@@ -332,9 +354,74 @@ typedef struct asmie_block_tq2_0_s {
 ASMIE_STATIC_ASSERT(sizeof(asmie_block_tq2_0_t) == 66, block_tq2_0_size_66);
 ASMIE_STATIC_ASSERT(offsetof(asmie_block_tq2_0_t, d) == 64, block_tq2_0_d_off);
 
+/*
+ * OCP MXFP4 Microscaling Block (OCP MX v1.0 / GGUF-exact, 32 weights, 17 bytes):
+ *   Split-half nibble layout (matching Q4_0 and GGUF GGML_TYPE_MXFP4):
+ *     w[j]      = asmie_fp4_e2m1_to_f32(qs[j] & 0x0F) * asmie_e8m0_to_f32(e),  j in 0..15
+ *     w[j + 16] = asmie_fp4_e2m1_to_f32(qs[j] >> 4)   * asmie_e8m0_to_f32(e),  j in 0..15
+ */
+typedef struct asmie_block_mxfp4_s {
+    uint8_t e;      /* +0 : E8M0 shared exponent (scale = 2^(e - 127)) */
+    uint8_t qs[16]; /* +1 : 32 packed FP4 E2M1 nibbles (lo=qs[j]&0xF, hi=qs[j]>>4) */
+} asmie_block_mxfp4_t;
+
+ASMIE_STATIC_ASSERT(sizeof(asmie_block_mxfp4_t) == 17, block_mxfp4_size_17);
+ASMIE_STATIC_ASSERT(offsetof(asmie_block_mxfp4_t, e) == 0, block_mxfp4_e_off);
+ASMIE_STATIC_ASSERT(offsetof(asmie_block_mxfp4_t, qs) == 1, block_mxfp4_qs_off);
+
 /* ============================================================================
  * 4. Dtype Metadata Queries
  * ============================================================================ */
+
+ASMIE_INLINE uint32_t asmie_dtype_block_size(asmie_dtype_t dtype) {
+    switch (dtype) {
+        case ASMIE_DTYPE_F32:         return 1U;
+        case ASMIE_DTYPE_F16:         return 1U;
+        case ASMIE_DTYPE_BF16:        return 1U;
+        case ASMIE_DTYPE_Q8_0:        return ASMIE_QK_Q8_0;
+        case ASMIE_DTYPE_Q4_0:        return ASMIE_QK_Q4_0;
+        case ASMIE_DTYPE_Q4_1:        return ASMIE_QK_Q4_1;
+        case ASMIE_DTYPE_Q4_K:        return ASMIE_QK_Q4_K;
+        case ASMIE_DTYPE_Q6_K:        return ASMIE_QK_Q6_K;
+        case ASMIE_DTYPE_Q8_K:        return ASMIE_QK_Q8_K;
+        case ASMIE_DTYPE_TQ1_58:      return ASMIE_QK_TQ1_58;
+        case ASMIE_DTYPE_TQ1_58_TILE: return ASMIE_TILE_M_TQ1_58 * ASMIE_QK_TQ1_58;
+        case ASMIE_DTYPE_TQ1_0:       return ASMIE_QK_TQ1_0;
+        case ASMIE_DTYPE_TQ2_0:       return ASMIE_QK_TQ2_0;
+        case ASMIE_DTYPE_I8:          return 1U;
+        case ASMIE_DTYPE_I16:         return 1U;
+        case ASMIE_DTYPE_I32:         return 1U;
+        case ASMIE_DTYPE_U8:          return 1U;
+        case ASMIE_DTYPE_MXFP4:       return ASMIE_QK_MXFP4;
+        case ASMIE_DTYPE_COUNT:
+        default:                      return 1U;
+    }
+}
+
+ASMIE_INLINE uint32_t asmie_dtype_block_bytes(asmie_dtype_t dtype) {
+    switch (dtype) {
+        case ASMIE_DTYPE_F32:         return 4U;
+        case ASMIE_DTYPE_F16:         return 2U;
+        case ASMIE_DTYPE_BF16:        return 2U;
+        case ASMIE_DTYPE_Q8_0:        return 34U;
+        case ASMIE_DTYPE_Q4_0:        return 18U;
+        case ASMIE_DTYPE_Q4_1:        return 20U;
+        case ASMIE_DTYPE_Q4_K:        return 144U;
+        case ASMIE_DTYPE_Q6_K:        return 210U;
+        case ASMIE_DTYPE_Q8_K:        return 292U;
+        case ASMIE_DTYPE_TQ1_58:      return 34U;
+        case ASMIE_DTYPE_TQ1_58_TILE: return 544U;
+        case ASMIE_DTYPE_TQ1_0:       return 54U;
+        case ASMIE_DTYPE_TQ2_0:       return 66U;
+        case ASMIE_DTYPE_I8:          return 1U;
+        case ASMIE_DTYPE_I16:         return 2U;
+        case ASMIE_DTYPE_I32:         return 4U;
+        case ASMIE_DTYPE_U8:          return 1U;
+        case ASMIE_DTYPE_MXFP4:       return 17U;
+        case ASMIE_DTYPE_COUNT:
+        default:                      return 0U;
+    }
+}
 
 typedef struct asmie_dtype_info_s {
     const char *name;

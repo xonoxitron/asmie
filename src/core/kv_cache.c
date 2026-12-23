@@ -62,6 +62,24 @@ static size_t kv_token_stride(asmie_dtype_t dt, uint32_t head_dim, uint32_t v_he
     return (sk >= sv) ? sk : sv;
 }
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+static uint32_t kv_tq_pad_dim(uint32_t d) {
+    uint32_t p = 1U;
+    while (p < d && p < 256U) {
+        p <<= 1U;
+    }
+    return p;
+}
+
+static size_t kv_tq_token_stride(uint32_t head_dim, uint32_t v_head_dim) {
+    uint32_t dk = kv_tq_pad_dim(head_dim);
+    uint32_t dv = kv_tq_pad_dim(v_head_dim);
+    size_t   sk = (size_t)(2U + ((dk * 3U + 7U) >> 3U));
+    size_t   sv = (size_t)(2U + ((dv * 3U + 7U) >> 3U));
+    return (sk >= sv) ? sk : sv;
+}
+#endif
+
 static size_t kv_calc_ssm_bytes(const asmie_model_config_t *cfg) {
 #if ASMIE_ARCH_ARM_CORTEX_M
     ASMIE_UNUSED(cfg);
@@ -113,13 +131,23 @@ size_t asmie_kv_calc_bytes(const asmie_model_config_t *cfg,
     uint32_t n_kv_heads, head_dim, v_head_dim;
     kv_effective_dims(cfg, &n_kv_heads, &head_dim, &v_head_dim);
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    int is_tq = (params && (params->flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U) ? 1 : 0;
+    size_t tok_stride = is_tq ? kv_tq_token_stride(head_dim, v_head_dim)
+                              : kv_token_stride(dt, head_dim, v_head_dim);
+#else
     size_t tok_stride = kv_token_stride(dt, head_dim, v_head_dim);
+#endif
     size_t head_bytes = (size_t)max_seq * tok_stride;
     size_t layer_bytes = (size_t)n_kv_heads * head_bytes;
     size_t kv_plane = asmie_align_up((size_t)cfg->n_layers * layer_bytes, align);
 
     size_t total = kv_plane * 2U; /* K + V */
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (!is_tq && dt == ASMIE_DTYPE_I8) {
+#else
     if (dt == ASMIE_DTYPE_I8) {
+#endif
         size_t scale_elems = (size_t)cfg->n_layers * (size_t)n_kv_heads * (size_t)max_seq;
         size_t scale_bytes = asmie_align_up(scale_elems * sizeof(float), align);
         total += scale_bytes * 2U;
@@ -139,9 +167,19 @@ asmie_status_t asmie_kv_init_static(asmie_kv_cache_t *kv,
     asmie_fs_memzero(kv, sizeof(*kv));
 
     asmie_dtype_t dt = (params) ? params->kv_dtype : ASMIE_DTYPE_F32;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    int is_tq = (params && (params->flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U) ? 1 : 0;
+    if (!is_tq && !kv_dtype_supported(dt)) {
+        return ASMIE_ERR_UNSUPPORTED;
+    }
+    if (is_tq) {
+        dt = ASMIE_DTYPE_U8; /* Packed TurboQuant 3-bit stream */
+    }
+#else
     if (!kv_dtype_supported(dt)) {
         return ASMIE_ERR_UNSUPPORTED;
     }
+#endif
 
     uint32_t max_seq = kv_effective_max_seq(cfg, params);
     uint32_t sink_len = params ? params->kv_sink_len : 0U;
@@ -167,7 +205,15 @@ asmie_status_t asmie_kv_init_static(asmie_kv_cache_t *kv,
 
     if (cfg->arch != ASMIE_ARCH_MAMBA && cfg->arch != ASMIE_ARCH_RWKV &&
         cfg->n_layers > 0U && n_kv_heads > 0U && max_seq > 0U) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (is_tq && (head_dim > 256U || v_head_dim > 256U)) {
+            return ASMIE_ERR_UNSUPPORTED;
+        }
+        size_t tok_stride = is_tq ? kv_tq_token_stride(head_dim, v_head_dim)
+                                  : kv_token_stride(dt, head_dim, v_head_dim);
+#else
         size_t tok_stride = kv_token_stride(dt, head_dim, v_head_dim);
+#endif
 #if !ASMIE_ARCH_ARM_CORTEX_M
         if (tok_stride == 0U || (size_t)max_seq > (~(size_t)0U) / tok_stride) {
             return ASMIE_ERR_OVERFLOW;
@@ -593,3 +639,168 @@ void asmie_kv_fill_attn_params(const asmie_kv_cache_t *kv,
     out->scale           = scale;
     out->softcap         = softcap;
 }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+asmie_status_t asmie_kv_write_layer_tq(asmie_kv_cache_t *kv,
+                                       uint32_t layer_idx,
+                                       uint32_t phys_slot,
+                                       uint64_t seed,
+                                       const float *k_vec,
+                                       const float *v_vec) {
+    if (!kv || !k_vec || !v_vec || !kv->k_data || !kv->v_data) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    if (layer_idx >= kv->n_layers || phys_slot >= kv->max_seq_len) {
+        return ASMIE_ERR_BOUNDS;
+    }
+    uint32_t dk_pad = kv_tq_pad_dim(kv->head_dim);
+    uint32_t dv_pad = kv_tq_pad_dim(kv->v_head_dim);
+    if (dk_pad > 256U || dv_pad > 256U) {
+        return ASMIE_ERR_UNSUPPORTED;
+    }
+
+    uint64_t seed_k = seed ^ ((uint64_t)layer_idx * UINT64_C(0x9E3779B97F4A7C15));
+    uint64_t seed_v = seed_k ^ UINT64_C(0xBF58476D1CE4E5B9);
+    uint8_t *k_layer = (uint8_t *)kv->k_data + (size_t)layer_idx * kv->layer_stride_k;
+    uint8_t *v_layer = (uint8_t *)kv->v_data + (size_t)layer_idx * kv->layer_stride_v;
+    float    rot_buf[256];
+    uint32_t h;
+
+    for (h = 0U; h < kv->n_kv_heads; h++) {
+        uint8_t *k_dst = k_layer + (size_t)h * kv->head_stride_k +
+                         (size_t)phys_slot * kv->token_stride_k;
+        uint8_t *v_dst = v_layer + (size_t)h * kv->head_stride_v +
+                         (size_t)phys_slot * kv->token_stride_v;
+
+        asmie_fs_memzero(rot_buf, (size_t)dk_pad * sizeof(float));
+        asmie_fs_memcpy(rot_buf, k_vec + (size_t)h * (size_t)kv->head_dim,
+                        (size_t)kv->head_dim * sizeof(float));
+        asmie_status_t st = asmie_fwht_f32(rot_buf, dk_pad, seed_k ^ (uint64_t)h);
+        if (st != ASMIE_OK) return st;
+        st = asmie_turboquant_pack_3bit(k_dst, rot_buf, dk_pad);
+        if (st != ASMIE_OK) return st;
+
+        asmie_fs_memzero(rot_buf, (size_t)dv_pad * sizeof(float));
+        asmie_fs_memcpy(rot_buf, v_vec + (size_t)h * (size_t)kv->v_head_dim,
+                        (size_t)kv->v_head_dim * sizeof(float));
+        st = asmie_fwht_f32(rot_buf, dv_pad, seed_v ^ (uint64_t)h);
+        if (st != ASMIE_OK) return st;
+        st = asmie_turboquant_pack_3bit(v_dst, rot_buf, dv_pad);
+        if (st != ASMIE_OK) return st;
+    }
+    return ASMIE_OK;
+}
+
+void asmie_kv_attn_head_tq(const asmie_kv_cache_t *kv,
+                           uint32_t layer_idx,
+                           uint32_t kv_head_idx,
+                           uint32_t kv_len,
+                           uint32_t ring_head_eff,
+                           uint32_t sliding_window,
+                           uint64_t seed,
+                           float scale,
+                           float softcap,
+                           const float *q,
+                           float *out) {
+    if (!kv || !q || !out || kv_len == 0U) {
+        return;
+    }
+    uint32_t dk_pad = kv_tq_pad_dim(kv->head_dim);
+    uint32_t dv_pad = kv_tq_pad_dim(kv->v_head_dim);
+    if (dk_pad > 256U || dv_pad > 256U) {
+        asmie_fs_memzero(out, (size_t)kv->v_head_dim * sizeof(float));
+        return;
+    }
+
+    uint64_t seed_k = (seed ^ ((uint64_t)layer_idx * UINT64_C(0x9E3779B97F4A7C15))) ^
+                      (uint64_t)kv_head_idx;
+    uint64_t seed_v = (seed ^ ((uint64_t)layer_idx * UINT64_C(0x9E3779B97F4A7C15)) ^
+                       UINT64_C(0xBF58476D1CE4E5B9)) ^
+                      (uint64_t)kv_head_idx;
+
+    float q_rot[256];
+    float v_rot[256];
+    float o_rot[256];
+    asmie_fs_memzero(q_rot, (size_t)dk_pad * sizeof(float));
+    asmie_fs_memcpy(q_rot, q, (size_t)kv->head_dim * sizeof(float));
+    (void)asmie_fwht_f32(q_rot, dk_pad, seed_k);
+    asmie_fs_memzero(o_rot, (size_t)dv_pad * sizeof(float));
+
+    const uint8_t *k_head = (const uint8_t *)kv->k_data +
+                            (size_t)layer_idx * kv->layer_stride_k +
+                            (size_t)kv_head_idx * kv->head_stride_k;
+    const uint8_t *v_head = (const uint8_t *)kv->v_data +
+                            (size_t)layer_idx * kv->layer_stride_v +
+                            (size_t)kv_head_idx * kv->head_stride_v;
+
+    uint32_t ring_cap   = 0U;
+    uint32_t ring_start = 0U;
+    if (kv->sink_len > 0U && kv->max_seq_len > kv->sink_len) {
+        ring_cap = kv->max_seq_len - kv->sink_len;
+        if (ring_head_eff >= kv->sink_len) {
+            ring_start = (ring_head_eff - kv->sink_len) % ring_cap;
+        }
+    }
+
+    uint32_t t_start = 0U;
+    if (sliding_window > 0U && kv_len > sliding_window) {
+        t_start = kv_len - sliding_window;
+    }
+
+    float max_s = -3.402823466e+38f;
+    float sum_e = 0.0f;
+    int   first = 1;
+    uint32_t t, j;
+
+    for (t = t_start; t < kv_len; t++) {
+        uint32_t phys = t;
+        if (kv->sink_len > 0U && ring_cap > 0U && t >= kv->sink_len) {
+            uint32_t off = (ring_start + (t - kv->sink_len)) % ring_cap;
+            phys = kv->sink_len + off;
+        }
+
+        const uint8_t *kp = k_head + (size_t)phys * kv->token_stride_k;
+        const uint8_t *vp = v_head + (size_t)phys * kv->token_stride_v;
+
+        float s = asmie_turboquant_dot_3bit(q_rot, kp, dk_pad) * scale;
+        if (softcap > 0.0f) {
+            s = softcap * asmie_fs_tanhf(s / softcap);
+        }
+
+        (void)asmie_turboquant_unpack_3bit(v_rot, vp, dv_pad);
+
+        if (first) {
+            max_s = s;
+            sum_e = 1.0f;
+            for (j = 0U; j < dv_pad; j++) {
+                o_rot[j] = v_rot[j];
+            }
+            first = 0;
+        } else if (s > max_s) {
+            float corr = asmie_fs_expf(max_s - s);
+            sum_e = sum_e * corr + 1.0f;
+            for (j = 0U; j < dv_pad; j++) {
+                o_rot[j] = o_rot[j] * corr + v_rot[j];
+            }
+            max_s = s;
+        } else {
+            float w = asmie_fs_expf(s - max_s);
+            sum_e += w;
+            for (j = 0U; j < dv_pad; j++) {
+                o_rot[j] += w * v_rot[j];
+            }
+        }
+    }
+
+    if (sum_e > 0.0f) {
+        float inv_l = 1.0f / sum_e;
+        for (j = 0U; j < dv_pad; j++) {
+            o_rot[j] *= inv_l;
+        }
+    }
+
+    /* Orthonormal involution FWHT(FWHT(v, seed_v), seed_v) == v restores unrotated output! */
+    (void)asmie_fwht_f32(o_rot, dv_pad, seed_v);
+    asmie_fs_memcpy(out, o_rot, (size_t)kv->v_head_dim * sizeof(float));
+}
+#endif

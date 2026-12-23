@@ -20,9 +20,9 @@
  * ============================================================================ */
 
 #define ASMIE_VERSION_MAJOR 0
-#define ASMIE_VERSION_MINOR 3
+#define ASMIE_VERSION_MINOR 4
 #define ASMIE_VERSION_PATCH 0
-#define ASMIE_VERSION_STRING "0.3.0"
+#define ASMIE_VERSION_STRING "0.4.0"
 
 #ifdef __cplusplus
 #  define ASMIE_EXTERN_C_BEGIN extern "C" {

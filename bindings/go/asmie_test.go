@@ -408,3 +408,357 @@ func TestNanoZeroFloat2KBSRAM(t *testing.T) {
 	}
 }
 
+
+func TestFrontierPrimitivesAndMultimodal(t *testing.T) {
+	if bn := FrontierBackendName(); bn == "" {
+		t.Fatal("FrontierBackendName() returned empty string")
+	}
+
+	// 1. FWHT orthonormal involution
+	const d = 128
+	orig := make([]float32, d)
+	rot := make([]float32, d)
+	for i := 0; i < d; i++ {
+		orig[i] = float32(math.Sin(float64(i)*0.37 + 0.1))
+		rot[i] = orig[i]
+	}
+	if err := FWHTF32(rot, 0xA51E0400); err != nil {
+		t.Fatalf("FWHTF32 forward: %v", err)
+	}
+	inv := make([]float32, d)
+	copy(inv, rot)
+	if err := FWHTF32(inv, 0xA51E0400); err != nil {
+		t.Fatalf("FWHTF32 inverse: %v", err)
+	}
+	for i := 0; i < d; i++ {
+		if math.Abs(float64(inv[i]-orig[i])) > 1e-4 {
+			t.Fatalf("FWHT involution mismatch at %d: got %.6f want %.6f", i, inv[i], orig[i])
+		}
+	}
+
+	// 2. TurboQuant 3-bit packing (>10x compression) + dot + unpack
+	if got := TurboQuantPackedBytes(d); got != 50 {
+		t.Fatalf("TurboQuantPackedBytes(128) = %d, want 50", got)
+	}
+	packed, err := TurboQuantPack3Bit(rot)
+	if err != nil || len(packed) != 50 {
+		t.Fatalf("TurboQuantPack3Bit: len=%d err=%v", len(packed), err)
+	}
+	unpacked, err := TurboQuantUnpack3Bit(packed, d)
+	if err != nil || len(unpacked) != d {
+		t.Fatalf("TurboQuantUnpack3Bit: len=%d err=%v", len(unpacked), err)
+	}
+	dotTq := TurboQuantDot3Bit(rot, packed)
+	var dotUnpack float32
+	for i := 0; i < d; i++ {
+		dotUnpack += rot[i] * unpacked[i]
+	}
+	if math.Abs(float64(dotTq-dotUnpack)) > 1e-3 {
+		t.Fatalf("TurboQuantDot3Bit mismatch vs unpack: %.5f vs %.5f", dotTq, dotUnpack)
+	}
+
+	// 3. OCP MXFP4 quantize / dequantize / vecDot / GEMV
+	const m, k = 8, 64
+	wF32 := make([]float32, m*k)
+	xF32 := make([]float32, k)
+	for i := range wF32 {
+		wF32[i] = float32(math.Cos(float64(i)*0.19)) * 2.5
+	}
+	for i := range xF32 {
+		xF32[i] = float32(math.Sin(float64(i)*0.23))
+	}
+	rowBytes := (k / 32) * 17
+	wMx := make([]byte, m*rowBytes)
+	wDeq := make([]float32, m*k)
+	for r := 0; r < m; r++ {
+		qb, err := QuantizeRowMXFP4(wF32[r*k : (r+1)*k])
+		if err != nil {
+			t.Fatalf("QuantizeRowMXFP4: %v", err)
+		}
+		copy(wMx[r*rowBytes:], qb)
+		dq, err := DequantizeRowMXFP4(qb, k)
+		if err != nil {
+			t.Fatalf("DequantizeRowMXFP4: %v", err)
+		}
+		copy(wDeq[r*k:], dq)
+	}
+	dot0, err := VecDotMXFP4F32(wMx[:rowBytes], xF32)
+	if err != nil {
+		t.Fatalf("VecDotMXFP4F32: %v", err)
+	}
+	var ref0 float32
+	for c := 0; c < k; c++ {
+		ref0 += wDeq[c] * xF32[c]
+	}
+	if math.Abs(float64(dot0-ref0)) > 1e-3 {
+		t.Fatalf("VecDotMXFP4F32 mismatch: %.5f vs %.5f", dot0, ref0)
+	}
+	yMx, err := GEMVMXFP4F32(wMx, xF32, m, k)
+	if err != nil || len(yMx) != m {
+		t.Fatalf("GEMVMXFP4F32: len=%d err=%v", len(yMx), err)
+	}
+	if math.Abs(float64(yMx[0]-dot0)) > 1e-4 {
+		t.Fatalf("GEMVMXFP4F32 row 0 mismatch: %.5f vs %.5f", yMx[0], dot0)
+	}
+
+	// 4. Gated DeltaNet recurrent step
+	const dK, dV = 16, 16
+	state := make([]float32, dK*dV)
+	q := make([]float32, dK)
+	kv := make([]float32, dK)
+	vv := make([]float32, dV)
+	gate := make([]float32, dV)
+	for i := 0; i < dK; i++ {
+		q[i] = 0.25
+		kv[i] = 0.5
+		vv[i] = 1.0
+		gate[i] = 1.5
+	}
+	dnOut, err := DeltaNetStepF32(state, q, kv, vv, gate, 0.9, 0.5, dK, dV)
+	if err != nil || len(dnOut) != dV {
+		t.Fatalf("DeltaNetStepF32: len=%d err=%v", len(dnOut), err)
+	}
+	if dnOut[0] <= 0 || math.IsNaN(float64(dnOut[0])) {
+		t.Fatalf("unexpected DeltaNetStepF32 output: %v", dnOut[0])
+	}
+
+	// 5. Multimodal Audio Mel (F32 & PCM16) + Vision Patch Embed + Projector
+	melCfg := MelConfig{SampleRate: 16000, NFft: 256, HopLength: 160, NMels: 40}
+	const nSamples = 1600
+	expFrames := AudioMelFrames(nSamples, melCfg)
+	if expFrames == 0 {
+		t.Fatal("AudioMelFrames returned 0")
+	}
+	pcmF32 := make([]float32, nSamples)
+	pcm16 := make([]int16, nSamples)
+	for i := 0; i < nSamples; i++ {
+		s := 0.5 * math.Sin(2.0*math.Pi*440.0*float64(i)/16000.0)
+		pcm16[i] = int16(s * 32767.0)
+		pcmF32[i] = float32(pcm16[i]) / 32768.0
+	}
+	mel1, f1, err := AudioMelSpectrogram(pcmF32, melCfg)
+	if err != nil || f1 != expFrames || len(mel1) != int(expFrames*melCfg.NMels) {
+		t.Fatalf("AudioMelSpectrogram: f=%d len=%d err=%v", f1, len(mel1), err)
+	}
+	mel2, f2, err := AudioMelSpectrogramPCM16(pcm16, melCfg)
+	if err != nil || f2 != expFrames {
+		t.Fatalf("AudioMelSpectrogramPCM16: f=%d err=%v", f2, err)
+	}
+	for i := range mel1 {
+		if math.Abs(float64(mel1[i]-mel2[i])) > 1e-5 {
+			t.Fatalf("Mel F32 vs PCM16 mismatch at %d: %.5f vs %.5f", i, mel1[i], mel2[i])
+		}
+	}
+
+	visCfg := VisionConfig{
+		Width: 16, Height: 16, PatchSize: 8, EmbedDim: 16,
+		Mean: [3]float32{0.5, 0.5, 0.5},
+		Std:  [3]float32{0.5, 0.5, 0.5},
+	}
+	rgb := make([]byte, 24*24*3)
+	for i := range rgb {
+		rgb[i] = byte((i * 37) & 0xff)
+	}
+	projW := make([]float32, 16*(8*8*3))
+	for i := range projW {
+		projW[i] = 0.01
+	}
+	patches, nPatches, err := VisionPatchEmbed(rgb, 24, 24, visCfg, projW, nil)
+	if err != nil || nPatches != 4 || len(patches) != 64 {
+		t.Fatalf("VisionPatchEmbed: patches=%d len=%d err=%v", nPatches, len(patches), err)
+	}
+
+	xW := make([]float32, 8*16)
+	for i := range xW {
+		xW[i] = 0.05
+	}
+	xB := make([]float32, 8)
+	projected, err := LinearProjectF32(patches, xW, xB, nPatches, 16, 8)
+	if err != nil || len(projected) != 32 {
+		t.Fatalf("LinearProjectF32: len=%d err=%v", len(projected), err)
+	}
+}
+
+func TestFrontierRuntimeLoraPrefixSpecNgramAndEvalEmbedding(t *testing.T) {
+	modelsDir := genTestModels(t)
+	modelPath := filepath.Join(modelsDir, "tiny_llama_f32.asmie")
+
+	m, err := LoadModelFile(modelPath, nil)
+	if err != nil {
+		t.Fatalf("LoadModelFile: %v", err)
+	}
+	defer m.Close()
+
+	cfg, err := m.Config()
+	if err != nil {
+		t.Fatalf("Config: %v", err)
+	}
+
+	ctx, err := NewContext(m, &ContextParams{NThreads: 1, ZeroizeOnFree: true})
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	// 1. Hot-swappable LoRA (.asml export/load/SHA-256 verify/attach/detach)
+	const rank = uint32(4)
+	kvDim := cfg.NKVHeads * cfg.HeadDim
+	if kvDim == 0 {
+		kvDim = cfg.HiddenSize
+	}
+	layers := make([]LoraLayerMatrices, int(cfg.NLayers))
+	for l := range layers {
+		a := make([]float32, int(rank*cfg.HiddenSize))
+		b := make([]float32, int(cfg.HiddenSize*rank))
+		for i := range a {
+			a[i] = 0.05 * float32((i%7)-3)
+		}
+		for i := range b {
+			b[i] = 0.05 * float32(((i+l)%5)-2)
+		}
+		layers[l].WqA = a
+		layers[l].WqB = b
+		layers[l].WoA = a
+		layers[l].WoB = b
+	}
+	lora, err := NewLora(rank, 8.0, cfg.HiddenSize, kvDim, cfg.IntermediateSize, layers)
+	if err != nil {
+		t.Fatalf("NewLora: %v", err)
+	}
+	defer lora.Close()
+
+	loraPath := filepath.Join(t.TempDir(), "adapter.asml")
+	if err := lora.ExportFile(loraPath, LoraFlagHasSHA256); err != nil {
+		t.Fatalf("Lora.ExportFile: %v", err)
+	}
+	loadedLora, err := LoadLoraFile(loraPath, nil)
+	if err != nil {
+		t.Fatalf("LoadLoraFile: %v", err)
+	}
+	defer loadedLora.Close()
+	if loadedLora.Rank() != rank {
+		t.Fatalf("loaded LoRA rank = %d, want %d", loadedLora.Rank(), rank)
+	}
+	sha := loadedLora.SHA256()
+	verifiedLora, err := LoadLoraFile(loraPath, &sha)
+	if err != nil {
+		t.Fatalf("LoadLoraFile(pinned SHA-256): %v", err)
+	}
+	verifiedLora.Close()
+
+	toks, err := m.Tokenize("Hi", true)
+	if err != nil {
+		t.Fatalf("Tokenize: %v", err)
+	}
+	baseLogits, err := ctx.EvalToken(toks[0], 0)
+	if err != nil {
+		t.Fatalf("EvalToken(base): %v", err)
+	}
+	if err := ctx.ResetKV(); err != nil {
+		t.Fatalf("ResetKV: %v", err)
+	}
+	if err := ctx.AttachLora(loadedLora); err != nil {
+		t.Fatalf("AttachLora: %v", err)
+	}
+	loraLogits, err := ctx.EvalToken(toks[0], 0)
+	if err != nil {
+		t.Fatalf("EvalToken(lora): %v", err)
+	}
+	var maxDiff float64
+	for i := range baseLogits {
+		d := math.Abs(float64(baseLogits[i] - loraLogits[i]))
+		if d > maxDiff {
+			maxDiff = d
+		}
+	}
+	if maxDiff < 1e-6 {
+		t.Fatalf("expected LoRA adapter to modify logits, maxDiff=%.9f", maxDiff)
+	}
+	if err := ctx.DetachLora(); err != nil {
+		t.Fatalf("DetachLora: %v", err)
+	}
+
+	// 2. Radix Prefix Save / Restore bit-exact replay + CRC32 tamper check
+	if err := ctx.ResetKV(); err != nil {
+		t.Fatalf("ResetKV: %v", err)
+	}
+	if _, err := ctx.EvalBatch(toks, 0); err != nil {
+		t.Fatalf("EvalBatch: %v", err)
+	}
+	snap, err := ctx.PrefixSave()
+	if err != nil || len(snap) == 0 {
+		t.Fatalf("PrefixSave: len=%d err=%v", len(snap), err)
+	}
+	nextRef, err := ctx.EvalToken(toks[len(toks)-1], uint32(len(toks)))
+	if err != nil {
+		t.Fatalf("EvalToken(ref): %v", err)
+	}
+	if err := ctx.ResetKV(); err != nil {
+		t.Fatalf("ResetKV: %v", err)
+	}
+	if err := ctx.PrefixRestore(snap); err != nil {
+		t.Fatalf("PrefixRestore: %v", err)
+	}
+	nextRestored, err := ctx.EvalToken(toks[len(toks)-1], uint32(len(toks)))
+	if err != nil {
+		t.Fatalf("EvalToken(restored): %v", err)
+	}
+	for i := range nextRef {
+		if nextRef[i] != nextRestored[i] {
+			t.Fatalf("PrefixRestore logit mismatch at %d: %.7f vs %.7f", i, nextRef[i], nextRestored[i])
+		}
+	}
+	badSnap := append([]byte(nil), snap...)
+	badSnap[len(badSnap)-1] ^= 0xFF
+	if err := ctx.PrefixRestore(badSnap); err == nil {
+		t.Fatal("expected tampered ASPX snapshot to fail CRC32 check")
+	}
+
+	// 3. Training-free N-gram speculative decoding lossless greedy parity
+	promptToks, err := m.Tokenize("Hi Hi Hi", true)
+	if err != nil {
+		t.Fatalf("Tokenize(ngram): %v", err)
+	}
+	if err := ctx.ResetKV(); err != nil {
+		t.Fatalf("ResetKV: %v", err)
+	}
+	refText, err := ctx.GenerateText("Hi Hi Hi", &GenParams{
+		MaxNewTokens: 10,
+		Temperature:  Float32Ptr(0.0),
+		Seed:         Uint64Ptr(42),
+	})
+	if err != nil {
+		t.Fatalf("GenerateText(ref): %v", err)
+	}
+	if err := ctx.ResetKV(); err != nil {
+		t.Fatalf("ResetKV: %v", err)
+	}
+	specText, stats, err := ctx.GenerateSpeculativeNgram(promptToks, 10, 2, 4, &GenParams{
+		Temperature: Float32Ptr(0.0),
+		Seed:        Uint64Ptr(42),
+	})
+	if err != nil {
+		t.Fatalf("GenerateSpeculativeNgram: %v", err)
+	}
+	if specText != refText {
+		t.Fatalf("speculative ngram mismatch: got %q want %q", specText, refText)
+	}
+	if stats.TotalGenerated == 0 || stats.VerifySteps == 0 {
+		t.Fatalf("unexpected spec stats: %+v", stats)
+	}
+
+	// 4. Multimodal EvalEmbedding + TurboQuant KV context
+	tqCtx, err := NewContext(m, &ContextParams{NThreads: 1, TurboQuantKV: true, ZeroizeOnFree: true})
+	if err != nil {
+		t.Fatalf("NewContext(TurboQuantKV): %v", err)
+	}
+	defer tqCtx.Close()
+	embVec := make([]float32, int(cfg.HiddenSize))
+	for i := range embVec {
+		embVec[i] = 0.1 * float32((i%5)-2)
+	}
+	embLogits, err := tqCtx.EvalEmbedding(embVec, 0)
+	if err != nil || uint32(len(embLogits)) != cfg.VocabSize {
+		t.Fatalf("EvalEmbedding(TurboQuantKV): len=%d err=%v", len(embLogits), err)
+	}
+}

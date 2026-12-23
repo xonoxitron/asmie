@@ -329,6 +329,34 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                                          float **logits_out);
 
 #if !ASMIE_ARCH_ARM_CORTEX_M
+/* Forward a caller-supplied FP32 hidden/embedding vector directly through layers */
+asmie_status_t asmie_forward_hidden_range(asmie_ctx_t *ctx,
+                                          const float *emb_vec,
+                                          uint32_t pos,
+                                          uint32_t n_layers_limit,
+                                          int compute_logits,
+                                          float **logits_out);
+
+/* TurboQuant 3-bit FWHT compressed KV helpers (`kv_cache.c`) */
+asmie_status_t asmie_kv_write_layer_tq(asmie_kv_cache_t *kv,
+                                       uint32_t layer_idx,
+                                       uint32_t phys_slot,
+                                       uint64_t seed,
+                                       const float *k_vec,
+                                       const float *v_vec);
+
+void           asmie_kv_attn_head_tq(const asmie_kv_cache_t *kv,
+                                     uint32_t layer_idx,
+                                     uint32_t kv_head_idx,
+                                     uint32_t kv_len,
+                                     uint32_t ring_head_eff,
+                                     uint32_t sliding_window,
+                                     uint64_t seed,
+                                     float scale,
+                                     float softcap,
+                                     const float *q,
+                                     float *out);
+
 /* Retrieve internal external draft-model context if configured (else NULL) */
 asmie_ctx_t *asmie_ctx_get_draft(const asmie_ctx_t *ctx);
 #endif

@@ -139,6 +139,7 @@ const (
 	DtypeI16        Dtype = C.ASMIE_DTYPE_I16
 	DtypeI32        Dtype = C.ASMIE_DTYPE_I32
 	DtypeU8         Dtype = C.ASMIE_DTYPE_U8
+	DtypeMXFP4      Dtype = C.ASMIE_DTYPE_MXFP4
 )
 
 func (d Dtype) String() string {
@@ -199,6 +200,23 @@ const (
 const (
 	CtxFlagZeroizeOnFree uint32 = C.ASMIE_CTX_FLAG_ZEROIZE_ON_FREE
 	CtxFlagProfile       uint32 = C.ASMIE_CTX_FLAG_PROFILE
+	CtxFlagTurboQuantKV  uint32 = C.ASMIE_CTX_FLAG_TURBOQUANT_KV
+)
+
+// Architecture, layer, and KV quantization constants (v0.4.0 frontier additions).
+const (
+	ArchQwen3Next uint32 = C.ASMIE_ARCH_QWEN3_NEXT
+	ArchLlama4    uint32 = C.ASMIE_ARCH_LLAMA4
+	ArchGemma3    uint32 = C.ASMIE_ARCH_GEMMA3
+
+	LayerGatedDeltaNet uint32 = C.ASMIE_LAYER_GATED_DELTANET
+
+	LayerFlagNoPE          uint32 = C.ASMIE_LAYER_FLAG_NOPE
+	LayerFlagQKNorm        uint32 = C.ASMIE_LAYER_FLAG_QK_NORM
+	LayerFlagAttnOutGate   uint32 = C.ASMIE_LAYER_FLAG_ATTN_OUT_GATE
+	LayerFlagSlidingWindow uint32 = C.ASMIE_LAYER_FLAG_SLIDING_WINDOW
+
+	KVTurboQuant uint32 = C.ASMIE_KV_TURBOQUANT
 )
 
 // Sandbox flags and active layer constants.
@@ -861,6 +879,7 @@ type ContextParams struct {
 	SpecDraftModel *Model
 	ZeroizeOnFree  bool
 	Profile        bool
+	TurboQuantKV   bool
 }
 
 func (p ContextParams) toC() C.asmie_ctx_params_t {
@@ -904,6 +923,9 @@ func (p ContextParams) toC() C.asmie_ctx_params_t {
 	}
 	if p.Profile {
 		raw.flags |= C.ASMIE_CTX_FLAG_PROFILE
+	}
+	if p.TurboQuantKV {
+		raw.flags |= C.ASMIE_CTX_FLAG_TURBOQUANT_KV
 	}
 	return raw
 }

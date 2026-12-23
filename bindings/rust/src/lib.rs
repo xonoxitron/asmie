@@ -1,16 +1,32 @@
-//! ASMIE - Assembly Inference Engine (v0.3.0)
+//! ASMIE - Assembly Inference Engine (v0.4.0)
 //!
 //! Zero-crate-dependency safe RAII Rust bindings linking directly against `libasmie`:
-//! - `#![no_std]`-compatible `ffi` and `nano` modules (`NanoModel`, `NanoContext`)
-//! - Hosted `std` RAII wrappers (`Model`, `Context`, `Grammar`, embeddings, profiler,
-//!   SHA-256 verification, sandbox confinement, and automatic `Drop` zeroization)
+//! - `#![no_std]`-compatible `ffi`, `nano` (`NanoModel`, `NanoContext`), and `frontier`
+//!   modules (FWHT, TurboQuant 3-bit KV, OCP MXFP4, Gated DeltaNet, Audio Mel, Vision Patch)
+//! - Hosted `std` RAII wrappers (`Model`, `Context`, `Grammar`, `Lora`, prefix snapshots,
+//!   N-gram speculative decoding, embeddings, profiler, SHA-256 verification, sandbox
+//!   confinement, and automatic `Drop` zeroization)
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
 pub mod ffi;
+pub mod frontier;
 pub mod nano;
 
+pub use frontier::{
+    audio_mel_frames, audio_mel_spectrogram_into, audio_mel_spectrogram_pcm16_into,
+    deltanet_step_f32_into, dequantize_row_mxfp4_into, frontier_backend_name, fwht_f32,
+    gemv_mxfp4_f32_into, linear_project_f32_into, quantize_row_mxfp4_into, turboquant_dot_3bit,
+    turboquant_pack_3bit_into, turboquant_packed_bytes, turboquant_unpack_3bit_into,
+    vec_dot_mxfp4_f32, vision_patch_embed_into, MelConfig, SpecStats, VisionConfig,
+};
 pub use nano::{AlignedSram, NanoContext, NanoError, NanoHeader, NanoModel};
+#[cfg(feature = "std")]
+pub use frontier::hosted::{
+    audio_mel_spectrogram, audio_mel_spectrogram_pcm16, deltanet_step_f32, dequantize_row_mxfp4,
+    gemv_mxfp4_f32, linear_project_f32, quantize_row_mxfp4, turboquant_pack_3bit,
+    turboquant_unpack_3bit, vision_patch_embed, Lora, LoraLayerMatrices,
+};
 #[cfg(feature = "std")]
 pub use nano::owned::{OwnedNanoContext, OwnedNanoModel};
 
@@ -528,6 +544,15 @@ mod hosted {
                 self.raw.flags |= ffi::ASMIE_CTX_FLAG_PROFILE;
             } else {
                 self.raw.flags &= !ffi::ASMIE_CTX_FLAG_PROFILE;
+            }
+            self
+        }
+
+        pub fn turboquant_kv(mut self, enabled: bool) -> Self {
+            if enabled {
+                self.raw.flags |= ffi::ASMIE_CTX_FLAG_TURBOQUANT_KV;
+            } else {
+                self.raw.flags &= !ffi::ASMIE_CTX_FLAG_TURBOQUANT_KV;
             }
             self
         }
@@ -1091,11 +1116,160 @@ mod hosted {
             check_status(st, "asmie_generate_text")?;
             Ok(collected)
         }
+
+        /// Hot-swap a LoRA adapter onto this context. Caller must call `detach_lora()`
+        /// (or use `with_lora()`) before dropping `lora`.
+        pub fn attach_lora(&mut self, lora: &crate::Lora) -> Result<(), Error> {
+            check_status(
+                unsafe { ffi::asmie_ctx_attach_lora(self.raw.as_ptr(), lora.as_raw()) },
+                "asmie_ctx_attach_lora",
+            )
+        }
+
+        /// Detach any currently attached LoRA adapter (restores 0% overhead base path).
+        pub fn detach_lora(&mut self) {
+            unsafe { ffi::asmie_ctx_detach_lora(self.raw.as_ptr()) };
+        }
+
+        /// Scoped LoRA attachment guaranteeing automatic detach even on early return or panic.
+        pub fn with_lora<R, F: FnOnce(&mut Self) -> R>(
+            &mut self,
+            lora: &crate::Lora,
+            f: F,
+        ) -> Result<R, Error> {
+            self.attach_lora(lora)?;
+            struct DetachGuard<'a, 'm>(&'a mut Context<'m>);
+            impl Drop for DetachGuard<'_, '_> {
+                fn drop(&mut self) {
+                    self.0.detach_lora();
+                }
+            }
+            let guard = DetachGuard(self);
+            Ok(f(guard.0))
+        }
+
+        /// Exact byte size required to snapshot active KV + recurrent state.
+        pub fn prefix_size(&self) -> usize {
+            unsafe { ffi::asmie_ctx_prefix_size(self.raw.as_ptr()) }
+        }
+
+        /// Serialize active KV cache + recurrent state + CRC32 into an `ASPX` snapshot.
+        pub fn prefix_save(&self) -> Result<Vec<u8>, Error> {
+            let sz = self.prefix_size();
+            if sz == 0 {
+                return Err(Error::new("asmie_ctx_prefix_size", Status::State));
+            }
+            let mut buf = vec![0u8; sz];
+            let mut out_bytes: usize = 0;
+            check_status(
+                unsafe {
+                    ffi::asmie_ctx_prefix_save(
+                        self.raw.as_ptr(),
+                        buf.as_mut_ptr(),
+                        buf.len(),
+                        &mut out_bytes,
+                    )
+                },
+                "asmie_ctx_prefix_save",
+            )?;
+            buf.truncate(out_bytes);
+            Ok(buf)
+        }
+
+        /// Validate CRC32 & model geometry, then restore an `ASPX` prefix snapshot.
+        pub fn prefix_restore(&mut self, snapshot: &[u8]) -> Result<(), Error> {
+            if snapshot.is_empty() {
+                return Err(Error::new("asmie_ctx_prefix_restore", Status::InvalidArg));
+            }
+            check_status(
+                unsafe {
+                    ffi::asmie_ctx_prefix_restore(
+                        self.raw.as_ptr(),
+                        snapshot.as_ptr(),
+                        snapshot.len(),
+                    )
+                },
+                "asmie_ctx_prefix_restore",
+            )
+        }
+
+        /// Training-free lossless N-gram / suffix prompt-lookup speculative decoding.
+        pub fn generate_speculative_ngram<F: FnMut(i32, &str) -> bool>(
+            &mut self,
+            prompt_tokens: &[i32],
+            max_new_tokens: u32,
+            ngram_len: u32,
+            draft_k: u32,
+            params: &GenParams,
+            mut on_token: F,
+        ) -> Result<(String, crate::SpecStats), Error> {
+            let gp = params.raw_copy();
+            let mut collected = String::new();
+            let mut bridge = CallbackBridge {
+                cb: Some(&mut on_token),
+                collector: Some(&mut collected),
+                panic_payload: None,
+            };
+            let dummy: i32 = 0;
+            let p_ptr = if prompt_tokens.is_empty() {
+                &dummy as *const i32
+            } else {
+                prompt_tokens.as_ptr()
+            };
+            let mut stats = crate::SpecStats::default();
+            let st = unsafe {
+                ffi::asmie_generate_speculative_ngram(
+                    self.raw.as_ptr(),
+                    p_ptr,
+                    prompt_tokens.len(),
+                    max_new_tokens,
+                    ngram_len,
+                    draft_k,
+                    &gp.sampler,
+                    Some(token_trampoline::<F>),
+                    (&mut bridge as *mut CallbackBridge<'_, F>) as *mut c_void,
+                    &mut stats,
+                )
+            };
+            if let Some(payload) = bridge.panic_payload.take() {
+                panic::resume_unwind(payload);
+            }
+            check_status(st, "asmie_generate_speculative_ngram")?;
+            Ok((collected, stats))
+        }
+
+        /// Feed an external FP32 multimodal embedding vector into the forward pass at `pos`.
+        pub fn eval_embedding(&mut self, emb_vec: &[f32], pos: u32) -> Result<Vec<f32>, Error> {
+            if emb_vec.is_empty() || emb_vec.len() > u32::MAX as usize {
+                return Err(Error::new("Context::eval_embedding", Status::InvalidArg));
+            }
+            let vocab = self.model.config().vocab_size as usize;
+            let mut logits = vec![0.0f32; vocab];
+            let l_ptr = if vocab == 0 {
+                ptr::null_mut()
+            } else {
+                logits.as_mut_ptr()
+            };
+            check_status(
+                unsafe {
+                    ffi::asmie_eval_embedding(
+                        self.raw.as_ptr(),
+                        emb_vec.as_ptr(),
+                        emb_vec.len() as u32,
+                        pos,
+                        l_ptr,
+                    )
+                },
+                "asmie_eval_embedding",
+            )?;
+            Ok(logits)
+        }
     }
 
     impl Drop for Context<'_> {
         fn drop(&mut self) {
             unsafe {
+                ffi::asmie_ctx_detach_lora(self.raw.as_ptr());
                 // Guarantee deterministic secret zeroization on every drop.
                 ffi::asmie_ctx_zeroize(self.raw.as_ptr());
                 ffi::asmie_ctx_destroy(self.raw.as_ptr());

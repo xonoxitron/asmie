@@ -58,10 +58,166 @@ static asmie_dtype_t ggml_type_to_asmie(uint32_t ggml_type) {
         case 34U: return ASMIE_DTYPE_TQ1_0;
         case 35U: return ASMIE_DTYPE_TQ2_0;
         case 36U: return ASMIE_DTYPE_TQ1_58; /* Optional ASMIE extension */
+        case 39U: return ASMIE_DTYPE_MXFP4;  /* GGML_TYPE_MXFP4 = 39 (OCP MX v1.0) */
         case 158U: return ASMIE_DTYPE_TQ1_58;
         default:  return ASMIE_DTYPE_COUNT;
     }
 }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+typedef enum gguf_frontier_kind_e {
+    GGUF_FT_NONE = 0,
+    GGUF_FT_Q_NORM,
+    GGUF_FT_K_NORM,
+    GGUF_FT_WO_GATE,
+    GGUF_FT_DN_A,
+    GGUF_FT_DN_B,
+    GGUF_FT_DN_G,
+    GGUF_FT_DN_NORM
+} gguf_frontier_kind_t;
+
+static gguf_frontier_kind_t gguf_parse_frontier_tensor(const char *name, uint16_t *layer_out) {
+    const char *p = name;
+    const char *sub = NULL;
+    uint32_t lval = 0U;
+    size_t digits = 0U;
+
+    if (!name) {
+        return GGUF_FT_NONE;
+    }
+    if (fmt_str_has_prefix(p, "blk.")) {
+        p += 4;
+    } else if (fmt_str_has_prefix(p, "model.layers.")) {
+        p += 13;
+    } else if (fmt_str_has_prefix(p, "layers.")) {
+        p += 7;
+    } else {
+        return GGUF_FT_NONE;
+    }
+
+    while (p[digits] >= '0' && p[digits] <= '9') {
+        lval = lval * 10U + (uint32_t)(p[digits] - '0');
+        if (lval > 65534U) {
+            return GGUF_FT_NONE;
+        }
+        ++digits;
+    }
+    if (digits == 0U || p[digits] != '.') {
+        return GGUF_FT_NONE;
+    }
+    sub = p + digits + 1U;
+    if (layer_out) {
+        *layer_out = (uint16_t)lval;
+    }
+
+    /* QK-Norm (Qwen3 / Qwen3-Next / Gemma-3 / Llama-4) */
+    if (fmt_strcmp(sub, "attn_q_norm.weight") == 0 ||
+        fmt_strcmp(sub, "self_attn.q_norm.weight") == 0 ||
+        fmt_strcmp(sub, "attention.q_norm.weight") == 0) {
+        return GGUF_FT_Q_NORM;
+    }
+    if (fmt_strcmp(sub, "attn_k_norm.weight") == 0 ||
+        fmt_strcmp(sub, "self_attn.k_norm.weight") == 0 ||
+        fmt_strcmp(sub, "attention.k_norm.weight") == 0) {
+        return GGUF_FT_K_NORM;
+    }
+
+    /* Attention Output Gate (Qwen3-Next) */
+    if (fmt_strcmp(sub, "attn_output_gate.weight") == 0 ||
+        fmt_strcmp(sub, "attn_gate.weight") == 0 ||
+        fmt_strcmp(sub, "self_attn.o_gate.weight") == 0) {
+        return GGUF_FT_WO_GATE;
+    }
+
+    /* Gated DeltaNet Linear-Attention Projections (Qwen3-Next) */
+    if (fmt_strcmp(sub, "ssm_alpha.weight") == 0 ||
+        fmt_strcmp(sub, "ssm_alpha") == 0 ||
+        fmt_strcmp(sub, "linear_attn.a_proj.weight") == 0 ||
+        fmt_strcmp(sub, "deltanet.a_proj.weight") == 0 ||
+        fmt_strcmp(sub, "dn_a_proj.weight") == 0) {
+        return GGUF_FT_DN_A;
+    }
+    if (fmt_strcmp(sub, "ssm_beta.weight") == 0 ||
+        fmt_strcmp(sub, "ssm_beta") == 0 ||
+        fmt_strcmp(sub, "linear_attn.b_proj.weight") == 0 ||
+        fmt_strcmp(sub, "deltanet.b_proj.weight") == 0 ||
+        fmt_strcmp(sub, "dn_b_proj.weight") == 0) {
+        return GGUF_FT_DN_B;
+    }
+    if (fmt_strcmp(sub, "ssm_g.weight") == 0 ||
+        fmt_strcmp(sub, "ssm_gate.weight") == 0 ||
+        fmt_strcmp(sub, "linear_attn.g_proj.weight") == 0 ||
+        fmt_strcmp(sub, "deltanet.g_proj.weight") == 0 ||
+        fmt_strcmp(sub, "dn_g_proj.weight") == 0) {
+        return GGUF_FT_DN_G;
+    }
+    if (fmt_strcmp(sub, "ssm_norm.weight") == 0 ||
+        fmt_strcmp(sub, "linear_attn.norm.weight") == 0 ||
+        fmt_strcmp(sub, "deltanet.norm.weight") == 0 ||
+        fmt_strcmp(sub, "dn_norm.weight") == 0) {
+        return GGUF_FT_DN_NORM;
+    }
+
+    return GGUF_FT_NONE;
+}
+
+static void gguf_bind_frontier_tensor(asmie_model_t *model,
+                                      gguf_frontier_kind_t kind,
+                                      uint16_t layer_idx,
+                                      const asmie_tensor_t *t) {
+    asmie_layer_weights_t *L;
+    if (!model || !model->layers || (uint32_t)layer_idx >= model->cfg.n_layers) {
+        return;
+    }
+    L = &model->layers[layer_idx];
+    if (t->io_bytes > 0U) {
+        uint64_t t_start = t->io_offset;
+        uint64_t t_end = t->io_offset + t->io_bytes;
+        if (L->io_layer_bytes == 0U) {
+            L->io_layer_offset = t_start;
+            L->io_layer_bytes = t->io_bytes;
+        } else {
+            uint64_t cur_end = L->io_layer_offset + L->io_layer_bytes;
+            if (t_start < L->io_layer_offset) L->io_layer_offset = t_start;
+            if (t_end > cur_end) cur_end = t_end;
+            L->io_layer_bytes = cur_end - L->io_layer_offset;
+        }
+    }
+    switch (kind) {
+        case GGUF_FT_Q_NORM:
+            L->q_norm_w = *t;
+            L->layer_flags |= ASMIE_LAYER_FLAG_QK_NORM;
+            break;
+        case GGUF_FT_K_NORM:
+            L->k_norm_w = *t;
+            L->layer_flags |= ASMIE_LAYER_FLAG_QK_NORM;
+            break;
+        case GGUF_FT_WO_GATE:
+            L->wo_gate = *t;
+            L->layer_flags |= ASMIE_LAYER_FLAG_ATTN_OUT_GATE;
+            break;
+        case GGUF_FT_DN_A:
+            L->dn_a_proj = *t;
+            L->type = ASMIE_LAYER_GATED_DELTANET;
+            break;
+        case GGUF_FT_DN_B:
+            L->dn_b_proj = *t;
+            L->type = ASMIE_LAYER_GATED_DELTANET;
+            break;
+        case GGUF_FT_DN_G:
+            L->dn_g_proj = *t;
+            L->type = ASMIE_LAYER_GATED_DELTANET;
+            break;
+        case GGUF_FT_DN_NORM:
+            L->dn_norm_w = *t;
+            L->type = ASMIE_LAYER_GATED_DELTANET;
+            break;
+        case GGUF_FT_NONE:
+        default:
+            break;
+    }
+}
+#endif /* !ASMIE_ARCH_ARM_CORTEX_M */
 
 typedef struct gguf_reader_s {
     const asmie_io_t *io;
@@ -311,6 +467,11 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
     int can_mmap, stream_mode, copy_payloads;
     size_t needed_arena;
     char arch_str[64];
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    float local_rope_freq_base = 0.0f;
+    uint32_t full_attn_interval = 0U;
+    uint32_t nope_layer_interval = 0U;
+#endif
 
     if (!model_out || !io) {
         return ASMIE_ERR_INVALID_ARG;
@@ -595,6 +756,24 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
                     if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
                     model_out->cfg.rope_freq_base = fval;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                } else if (fmt_strcmp(suf, "rope.freq_base_local") == 0) {
+                    if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
+                    if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
+                    local_rope_freq_base = fval;
+                } else if (fmt_strcmp(suf, "attention.sliding_window_pattern") == 0 ||
+                           fmt_strcmp(suf, "full_attention_interval") == 0) {
+                    if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval <= (uint64_t)FMT_MAX_LAYERS) {
+                        full_attn_interval = (uint32_t)uval;
+                    }
+                } else if (fmt_strcmp(suf, "rope.nope_layer_interval") == 0 ||
+                           fmt_strcmp(suf, "attention.nope_layer_interval") == 0) {
+                    if ((st = gr_read_u64_coerce(&r, vtype, &uval)) != ASMIE_OK) goto cleanup;
+                    if (uval <= (uint64_t)FMT_MAX_LAYERS) {
+                        nope_layer_interval = (uint32_t)uval;
+                    }
+#endif
                 } else if (fmt_strcmp(suf, "rope.scaling.factor") == 0) {
                     if ((st = gr_read_f32_coerce(&r, vtype, &fval)) != ASMIE_OK) goto cleanup;
                     if (!fmt_f32_is_finite(fval) || fval < 0.0f) { st = ASMIE_ERR_FORMAT; goto cleanup; }
@@ -696,7 +875,16 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         }
 
         /* Infer layer/expert counts if absent from KV metadata */
-        fmt_map_tensor_name_to_role(trecs[i].name, &lidx, &eidx, &is_sh);
+        {
+            asmie_tensor_role_t role_chk = fmt_map_tensor_name_to_role(trecs[i].name, &lidx, &eidx, &is_sh);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (role_chk == ASMIE_ROLE_UNKNOWN) {
+                (void)gguf_parse_frontier_tensor(trecs[i].name, &lidx);
+            }
+#else
+            ASMIE_UNUSED(role_chk);
+#endif
+        }
         if (lidx != ASMIE_LAYER_NONE) {
             if ((uint32_t)lidx >= FMT_MAX_LAYERS) {
                 st = ASMIE_ERR_FORMAT;
@@ -914,6 +1102,56 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         }
 
         role = fmt_map_tensor_name_to_role(trecs[i].name, &lidx, &eidx, &is_sh);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        {
+            gguf_frontier_kind_t fkind = GGUF_FT_NONE;
+            if (role == ASMIE_ROLE_UNKNOWN) {
+                fkind = gguf_parse_frontier_tensor(trecs[i].name, &lidx);
+                if (fkind == GGUF_FT_NONE) {
+                    continue;
+                }
+            }
+            if (can_mmap && !stream_mode) {
+                size_t map_sz = 0U;
+                const void *p;
+                if (!fmt_u64_to_size(nbytes, &map_sz)) {
+                    st = ASMIE_ERR_OVERFLOW;
+                    goto fail_model;
+                }
+                p = fmt_io_map_or_null(io, abs_off, map_sz);
+                if (!p) {
+                    st = ASMIE_ERR_IO;
+                    goto fail_model;
+                }
+                ptr = (void *)(uintptr_t)p;
+            } else if (copy_payloads) {
+                size_t cp_sz = 0U;
+                if (!fmt_u64_to_size(nbytes, &cp_sz)) {
+                    st = ASMIE_ERR_OVERFLOW;
+                    goto fail_model;
+                }
+                ptr = fmt_arena_alloc(&model_out->meta_arena, cp_sz, 64U);
+                if (!ptr) {
+                    st = ASMIE_ERR_OOM;
+                    goto fail_model;
+                }
+                if ((st = fmt_io_read_exact(io, abs_off, ptr, cp_sz)) != ASMIE_OK) {
+                    goto fail_model;
+                }
+            } else {
+                ptr = NULL;
+                tflags |= ASMIE_TENSOR_FLAG_STREAM;
+            }
+
+            fmt_tensor_setup(&t, trecs[i].dtype, trecs[i].n_dims, trecs[i].ne,
+                             tflags, ptr, abs_off, nbytes);
+            if (fkind != GGUF_FT_NONE) {
+                gguf_bind_frontier_tensor(model_out, fkind, lidx, &t);
+            } else if ((st = fmt_bind_tensor_role(model_out, role, lidx, eidx, is_sh, &t)) != ASMIE_OK) {
+                goto fail_model;
+            }
+        }
+#else
         if (role == ASMIE_ROLE_UNKNOWN) {
             continue;
         }
@@ -955,7 +1193,29 @@ asmie_status_t asmie_load_gguf(asmie_model_t *model_out,
         if ((st = fmt_bind_tensor_role(model_out, role, lidx, eidx, is_sh, &t)) != ASMIE_OK) {
             goto fail_model;
         }
+#endif
     }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (model_out->layers != NULL) {
+        uint32_t l;
+        for (l = 0U; l < model_out->cfg.n_layers; ++l) {
+            asmie_layer_weights_t *L = &model_out->layers[l];
+            if (full_attn_interval > 1U && ((l + 1U) % full_attn_interval) != 0U) {
+                if (model_out->cfg.sliding_window > 0U) {
+                    L->layer_flags |= ASMIE_LAYER_FLAG_SLIDING_WINDOW;
+                    L->layer_sliding_window = model_out->cfg.sliding_window;
+                }
+                if (local_rope_freq_base > 0.0f) {
+                    L->layer_rope_freq_base = local_rope_freq_base;
+                }
+            }
+            if (nope_layer_interval > 1U && ((l + 1U) % nope_layer_interval) == 0U) {
+                L->layer_flags |= ASMIE_LAYER_FLAG_NOPE;
+            }
+        }
+    }
+#endif
 
     if (stream_mode) {
         model_out->cfg.flags |= ASMIE_MODEL_FLAG_STREAM_LAYERS;

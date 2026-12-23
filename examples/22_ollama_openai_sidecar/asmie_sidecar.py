@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE - Assembly Inference Engine v0.3.0
+ASMIE - Assembly Inference Engine v0.4.0
 Example 22: Zero-Dependency Production OpenAI + Ollama + Kubernetes Sidecar
 
 100% Python 3 standard library (ZERO pip packages, ZERO external frameworks).
@@ -60,11 +60,13 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import uuid
 
-SIDECAR_VERSION = "0.3.0"
+SIDECAR_VERSION = "0.4.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11434
 DEFAULT_MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_MAX_TOKENS_CAP = 512
+CTX_FLAG_TURBOQUANT_KV = 1 << 2
+VALID_KV_TYPES = ("f32", "f16", "i8", "q8_0", "q4_0", "turboquant")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PY_BINDINGS_DIR = REPO_ROOT / "bindings" / "python"
@@ -271,6 +273,24 @@ class BaseAsmieBackend:
         pass
 
 
+class _CAsmieLora(ctypes.Structure):
+    """Exact mirror of `asmie_lora_t` (include/asmie/asmie_frontier.h v0.4.0)."""
+
+    _fields_ = [
+        ("n_layers", ctypes.c_uint32),
+        ("rank", ctypes.c_uint32),
+        ("alpha", ctypes.c_float),
+        ("scale", ctypes.c_float),
+        ("hidden_size", ctypes.c_uint32),
+        ("kv_dim", ctypes.c_uint32),
+        ("ffn_dim", ctypes.c_uint32),
+        ("layers", ctypes.c_void_p),
+        ("blob_alloc", ctypes.c_void_p),
+        ("blob_bytes", ctypes.c_size_t),
+        ("sha256", ctypes.c_uint8 * 32),
+    ]
+
+
 class CtypesBackend(BaseAsmieBackend):
     """High-performance in-process backend via `bindings/python/asmie.py`."""
 
@@ -281,6 +301,8 @@ class CtypesBackend(BaseAsmieBackend):
         model_name: str,
         threads: int = 0,
         kv_dtype: str = "f32",
+        kv_type: Optional[str] = None,
+        lora_path: Optional[str] = None,
         zeroize: bool = False,
         verify_sha256: bool = False,
         lib_path: Optional[str] = None,
@@ -292,6 +314,13 @@ class CtypesBackend(BaseAsmieBackend):
         self._zeroize = bool(zeroize)
         self._model_path = str(Path(model_path).resolve())
         self._model_name = model_name
+        eff_kv = (kv_type or kv_dtype or "f32").strip().lower()
+        self._kv_type = eff_kv
+        self._turboquant_kv = eff_kv == "turboquant"
+        self._lora_path = str(Path(lora_path).resolve()) if lora_path else None
+        self._lora_obj: Optional[_CAsmieLora] = None
+        self._lora_attached = False
+
         self._model = asmie_py.AsmieModel(
             self._model_path,
             verify_crc=True,
@@ -299,14 +328,28 @@ class CtypesBackend(BaseAsmieBackend):
             lib_path=lib_path,
         )
         sink_len = 4 if self._model.max_seq_len >= 16 else 0
-        self._ctx = asmie_py.AsmieContext(
-            self._model,
-            threads=threads,
-            kv_dtype=kv_dtype,
-            kv_sink_len=sink_len,
-            max_batch_tokens=32,
-            zeroize_on_free=zeroize,
-        )
+        c_kv_dtype = "f32" if self._turboquant_kv else eff_kv
+        ctx_kwargs: Dict[str, Any] = {
+            "threads": threads,
+            "kv_dtype": c_kv_dtype,
+            "kv_sink_len": sink_len,
+            "max_batch_tokens": 32,
+            "zeroize_on_free": zeroize,
+        }
+        if self._turboquant_kv:
+            # Support v0.4.0 bindings kwarg when present, otherwise fall back cleanly
+            try:
+                self._ctx = asmie_py.AsmieContext(
+                    self._model, turboquant_kv=True, **ctx_kwargs
+                )
+            except TypeError:
+                self._ctx = asmie_py.AsmieContext(self._model, **ctx_kwargs)
+                self._apply_turboquant_ctx_recreate(
+                    asmie_py, threads=threads, sink_len=sink_len, zeroize=zeroize
+                )
+        else:
+            self._ctx = asmie_py.AsmieContext(self._model, **ctx_kwargs)
+
         self._lib = self._model._lib  # pylint: disable=protected-access
         self._has_ctx_get_embedding = hasattr(self._lib, "asmie_ctx_get_embedding")
         if self._has_ctx_get_embedding:
@@ -318,12 +361,88 @@ class CtypesBackend(BaseAsmieBackend):
             ]
             self._lib.asmie_ctx_get_embedding.restype = ctypes.c_int
 
+        if self._lora_path:
+            self._attach_lora_file(self._lora_path)
+
         self._cpu = asmie_py.cpu_info(self._lib)
         self._sha256 = self._model.sha256()
         self._file_size = os.path.getsize(self._model_path)
         self._mtime_iso = datetime.datetime.fromtimestamp(
             os.path.getmtime(self._model_path), tz=datetime.timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _apply_turboquant_ctx_recreate(
+        self,
+        asmie_py: Any,
+        *,
+        threads: int,
+        sink_len: int,
+        zeroize: bool,
+    ) -> None:
+        """Recreate underlying C context with ASMIE_CTX_FLAG_TURBOQUANT_KV set."""
+        lib = self._model._lib  # pylint: disable=protected-access
+        params = lib.asmie_ctx_default_params()
+        params.max_batch_tokens = 32
+        params.n_threads = int(threads)
+        params.kv_dtype = asmie_py.DTYPE_F32
+        params.kv_sink_len = int(sink_len)
+        params.flags = CTX_FLAG_TURBOQUANT_KV | (
+            asmie_py.CTX_FLAG_ZEROIZE_ON_FREE if zeroize else 0
+        )
+        new_ptr = ctypes.POINTER(asmie_py._CAsmieCtx)()  # pylint: disable=protected-access
+        st = lib.asmie_ctx_create(
+            ctypes.byref(new_ptr),
+            ctypes.byref(self._model._model),  # pylint: disable=protected-access
+            ctypes.byref(params),
+        )
+        if st == 0 and new_ptr:
+            old_ptr = self._ctx._ctx_ptr  # pylint: disable=protected-access
+            self._ctx._ctx_ptr = new_ptr  # pylint: disable=protected-access
+            if old_ptr:
+                lib.asmie_ctx_destroy(old_ptr)
+
+    def _attach_lora_file(self, lora_path: str) -> None:
+        if not (
+            hasattr(self._lib, "asmie_lora_load_file")
+            and hasattr(self._lib, "asmie_ctx_attach_lora")
+            and hasattr(self._lib, "asmie_lora_free")
+        ):
+            raise RuntimeError(
+                "Loaded libasmie does not export v0.4.0 LoRA symbols; rebuild with `make shared`"
+            )
+        self._lib.asmie_lora_load_file.argtypes = [
+            ctypes.POINTER(_CAsmieLora),
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+        ]
+        self._lib.asmie_lora_load_file.restype = ctypes.c_int
+        self._lib.asmie_ctx_attach_lora.argtypes = [
+            ctypes.POINTER(self._asmie._CAsmieCtx),  # pylint: disable=protected-access
+            ctypes.POINTER(_CAsmieLora),
+        ]
+        self._lib.asmie_ctx_attach_lora.restype = ctypes.c_int
+        self._lib.asmie_lora_free.argtypes = [ctypes.POINTER(_CAsmieLora)]
+        self._lib.asmie_lora_free.restype = None
+        if hasattr(self._lib, "asmie_ctx_detach_lora"):
+            self._lib.asmie_ctx_detach_lora.argtypes = [
+                ctypes.POINTER(self._asmie._CAsmieCtx)  # pylint: disable=protected-access
+            ]
+            self._lib.asmie_ctx_detach_lora.restype = None
+
+        lora = _CAsmieLora()
+        st = self._lib.asmie_lora_load_file(
+            ctypes.byref(lora), os.fsencode(lora_path), None
+        )
+        if st != 0:
+            raise RuntimeError(f"asmie_lora_load_file({lora_path}) failed with status {st}")
+        st = self._lib.asmie_ctx_attach_lora(
+            self._ctx._ctx_ptr, ctypes.byref(lora)  # pylint: disable=protected-access
+        )
+        if st != 0:
+            self._lib.asmie_lora_free(ctypes.byref(lora))
+            raise RuntimeError(f"asmie_ctx_attach_lora({lora_path}) failed with status {st}")
+        self._lora_obj = lora
+        self._lora_attached = True
 
     def info(self) -> Dict[str, Any]:
         cfg = self._model.config
@@ -348,6 +467,9 @@ class CtypesBackend(BaseAsmieBackend):
             "cpu_arch": self._cpu.arch_name,
             "isa_features": list(self._cpu.isa_features),
             "native_embedding_api": self._has_ctx_get_embedding,
+            "kv_type": self._kv_type,
+            "lora_attached": self._lora_attached,
+            "lora_path": self._lora_path or "",
         }
 
     def generate(
@@ -465,6 +587,12 @@ class CtypesBackend(BaseAsmieBackend):
     def close(self) -> None:
         with self._lock:
             try:
+                if self._lora_attached and self._lora_obj is not None:
+                    if hasattr(self._lib, "asmie_ctx_detach_lora") and self._ctx._ctx_ptr:
+                        self._lib.asmie_ctx_detach_lora(self._ctx._ctx_ptr)
+                    self._lib.asmie_lora_free(ctypes.byref(self._lora_obj))
+                    self._lora_obj = None
+                    self._lora_attached = False
                 self._ctx.close()
             finally:
                 self._model.close()
@@ -480,6 +608,8 @@ class CliBackend(BaseAsmieBackend):
         model_name: str,
         threads: int = 0,
         kv_dtype: str = "f32",
+        kv_type: Optional[str] = None,
+        lora_path: Optional[str] = None,
         zeroize: bool = False,
         verify_sha256: bool = False,
         cli_path: Optional[str] = None,
@@ -488,7 +618,9 @@ class CliBackend(BaseAsmieBackend):
         self._model_path = str(Path(model_path).resolve())
         self._model_name = model_name
         self._threads = int(threads)
-        self._kv_dtype = str(kv_dtype)
+        self._kv_type = (kv_type or kv_dtype or "f32").strip().lower()
+        self._kv_dtype = "f32" if self._kv_type == "turboquant" else self._kv_type
+        self._lora_path = str(Path(lora_path).resolve()) if lora_path else None
         self._zeroize = bool(zeroize)
         self._verify_sha256 = bool(verify_sha256)
         self._cli = self._find_cli(cli_path)
@@ -576,6 +708,9 @@ class CliBackend(BaseAsmieBackend):
             "cpu_arch": str(c.get("arch", "unknown")),
             "isa_features": list(c.get("isa_features", c.get("isa", []))),
             "native_embedding_api": False,
+            "kv_type": self._kv_type,
+            "lora_attached": bool(self._lora_path),
+            "lora_path": self._lora_path or "",
         }
 
     def info(self) -> Dict[str, Any]:
@@ -615,6 +750,10 @@ class CliBackend(BaseAsmieBackend):
             self._kv_dtype,
             "--json",
         ]
+        if self._kv_type == "turboquant":
+            args.extend(["--kv-type", "turboquant"])
+        if self._lora_path:
+            args.extend(["--lora", self._lora_path])
         if json_mode:
             args.append("--json-mode")
         if self._zeroize:
@@ -672,6 +811,10 @@ class CliBackend(BaseAsmieBackend):
                 "--embed",
                 "--json",
             ]
+            if self._kv_type == "turboquant":
+                args.extend(["--kv-type", "turboquant"])
+            if self._lora_path:
+                args.extend(["--lora", self._lora_path])
             if self._zeroize:
                 args.append("--zeroize")
             emb: Optional[List[float]] = None
@@ -710,6 +853,8 @@ def create_backend(
     backend_pref: str = "auto",
     threads: int = 0,
     kv_dtype: str = "f32",
+    kv_type: Optional[str] = None,
+    lora_path: Optional[str] = None,
     zeroize: bool = False,
     verify_sha256: bool = False,
     lib_path: Optional[str] = None,
@@ -721,6 +866,8 @@ def create_backend(
             model_name=model_name,
             threads=threads,
             kv_dtype=kv_dtype,
+            kv_type=kv_type,
+            lora_path=lora_path,
             zeroize=zeroize,
             verify_sha256=verify_sha256,
             cli_path=cli_path,
@@ -731,6 +878,8 @@ def create_backend(
             model_name=model_name,
             threads=threads,
             kv_dtype=kv_dtype,
+            kv_type=kv_type,
+            lora_path=lora_path,
             zeroize=zeroize,
             verify_sha256=verify_sha256,
             lib_path=lib_path,
@@ -742,6 +891,8 @@ def create_backend(
             model_name=model_name,
             threads=threads,
             kv_dtype=kv_dtype,
+            kv_type=kv_type,
+            lora_path=lora_path,
             zeroize=zeroize,
             verify_sha256=verify_sha256,
             lib_path=lib_path,
@@ -752,6 +903,8 @@ def create_backend(
             model_name=model_name,
             threads=threads,
             kv_dtype=kv_dtype,
+            kv_type=kv_type,
+            lora_path=lora_path,
             zeroize=zeroize,
             verify_sha256=verify_sha256,
             cli_path=cli_path,
@@ -1091,6 +1244,8 @@ class SidecarHandler(BaseHTTPRequestHandler):
                 "format": info["format"],
                 "weight_dtype": info["weight_dtype"],
                 "backend": info["backend"],
+                "kv_type": info.get("kv_type", "f32"),
+                "lora_attached": bool(info.get("lora_attached", False)),
                 "sha256": info["sha256"],
                 "isa": info["isa_features"],
             },
@@ -1772,6 +1927,8 @@ def run_selftest(args: argparse.Namespace) -> int:
             backend_pref=args.backend,
             threads=args.threads,
             kv_dtype=args.kv_dtype,
+            kv_type=args.kv_type,
+            lora_path=args.lora,
             zeroize=True,
             verify_sha256=False,
             lib_path=args.lib_path,
@@ -2099,7 +2256,7 @@ def run_selftest(args: argparse.Namespace) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="asmie_sidecar.py",
-        description="ASMIE v0.3.0 zero-dependency OpenAI + Ollama + K8s production sidecar",
+        description="ASMIE v0.4.0 zero-dependency OpenAI + Ollama + K8s production sidecar",
     )
     p.add_argument("-m", "--model", default=os.environ.get("ASMIE_MODEL"), help="Model file path")
     p.add_argument("--model-name", default=os.environ.get("ASMIE_MODEL_NAME"), help="Exposed model alias")
@@ -2108,6 +2265,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--api-key", default=os.environ.get("ASMIE_API_KEY", ""), help="Optional Bearer API key")
     p.add_argument("-t", "--threads", type=int, default=int(os.environ.get("ASMIE_THREADS", "0")), help="Worker threads (0 = auto)")
     p.add_argument("--kv-dtype", default=os.environ.get("ASMIE_KV_DTYPE", "f32"), help="KV dtype (f32|f16|i8|q8_0|q4_0)")
+    p.add_argument("--kv-type", choices=VALID_KV_TYPES, default=os.environ.get("ASMIE_KV_TYPE"), help="KV storage mode incl. turboquant (3-bit FWHT)")
+    p.add_argument("--lora", default=os.environ.get("ASMIE_LORA"), help="Optional runtime hot-swappable .asml LoRA adapter path")
     p.add_argument("--max-tokens-cap", type=int, default=int(os.environ.get("ASMIE_MAX_TOKENS_CAP", str(DEFAULT_MAX_TOKENS_CAP))), help="Hard max tokens ceiling")
     p.add_argument("--backend", choices=("auto", "ctypes", "cli"), default=os.environ.get("ASMIE_BACKEND", "auto"), help="Inference backend (default: auto)")
     p.add_argument("--lib-path", default=os.environ.get("ASMIE_LIB_PATH"), help="Explicit path to libasmie.{so,dylib,dll}")
@@ -2140,6 +2299,8 @@ def main(argv: Sequence[str]) -> int:
         backend_pref=args.backend,
         threads=args.threads,
         kv_dtype=args.kv_dtype,
+        kv_type=args.kv_type,
+        lora_path=args.lora,
         zeroize=args.zeroize,
         verify_sha256=args.verify_sha256,
         lib_path=args.lib_path,

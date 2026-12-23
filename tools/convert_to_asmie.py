@@ -43,6 +43,7 @@ DTYPE_I8          = 13
 DTYPE_I16         = 14
 DTYPE_I32         = 15
 DTYPE_U8          = 16
+DTYPE_MXFP4       = 17
 
 ARCH_UNKNOWN      = 0
 ARCH_LLAMA        = 1
@@ -56,6 +57,20 @@ ARCH_MIXTRAL_MOE  = 8
 ARCH_MAMBA        = 9
 ARCH_RWKV         = 10
 ARCH_HYBRID       = 11
+ARCH_QWEN3_NEXT   = 12
+ARCH_LLAMA4       = 13
+ARCH_GEMMA3       = 14
+
+LORA_MAGIC           = 0x4C4D5341  # "ASML" little-endian
+LORA_VERSION         = 1
+LORA_FLAG_HAS_SHA256 = 1 << 0
+LORA_TARGET_WQ       = 1 << 0
+LORA_TARGET_WK       = 1 << 1
+LORA_TARGET_WV       = 1 << 2
+LORA_TARGET_WO       = 1 << 3
+LORA_TARGET_WGATE    = 1 << 4
+LORA_TARGET_WUP      = 1 << 5
+LORA_TARGET_WDOWN    = 1 << 6
 
 NORM_RMS       = 0
 NORM_RMS_GEMMA = 1
@@ -516,7 +531,263 @@ def dequantize_to_f32(raw, dtype, ne):
         return [float(struct.unpack_from("<b", raw, i)[0]) for i in range(total)]
     if dtype == DTYPE_U8:
         return [float(raw[i]) for i in range(total)]
+    if dtype == DTYPE_MXFP4:
+        return dequantize_mxfp4(raw, total)
     raise ValueError(f"Unsupported dequantization dtype id {dtype}")
+
+_MXFP4_E2M1_LUT = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+_MXFP4_E2M1_POS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+
+def _e8m0_to_f32(e):
+    if e == 0:
+        return math.ldexp(1.0, -127)
+    if e == 255:
+        return float("nan")
+    return math.ldexp(1.0, e - 127)
+
+def _quant_e2m1_nib(val):
+    sign = 8 if math.copysign(1.0, val) < 0.0 and val != 0.0 else 0
+    mag = abs(val)
+    best_i = 0
+    best_d = abs(mag - _MXFP4_E2M1_POS[0])
+    for idx in range(1, 8):
+        d = abs(mag - _MXFP4_E2M1_POS[idx])
+        if d < best_d:
+            best_d = d
+            best_i = idx
+    return sign | best_i
+
+def quantize_mxfp4(vals, k_cols):
+    """Quantize FP32 weights into OCP MX v1.0 MXFP4 (17B/32-elem split-half E8M0+E2M1)."""
+    if k_cols % 32 != 0:
+        raise ValueError(f"MXFP4 requires k_cols % 32 == 0, got {k_cols}")
+    total = len(vals)
+    nb = total // 32
+    out = bytearray(nb * 17)
+    for b in range(nb):
+        base = b * 32
+        amax = 0.0
+        for i in range(32):
+            av = abs(vals[base + i])
+            if av > amax:
+                amax = av
+        ooff = b * 17
+        if amax == 0.0 or not math.isfinite(amax):
+            out[ooff] = 0
+            continue
+        # Tightest power-of-2 shared exponent so amax / 2^(e-127) <= 6.0
+        exp_val = math.ceil(math.log2(amax / 6.0))
+        e = max(1, min(254, int(exp_val) + 127))
+        inv_scale = math.ldexp(1.0, -(e - 127))
+        out[ooff] = e
+        for j in range(16):
+            q_lo = _quant_e2m1_nib(vals[base + j] * inv_scale)
+            q_hi = _quant_e2m1_nib(vals[base + j + 16] * inv_scale)
+            out[ooff + 1 + j] = (q_lo & 0x0F) | ((q_hi & 0x0F) << 4)
+    return bytes(out)
+
+def dequantize_mxfp4(raw, total):
+    """Dequantize OCP MX v1.0 MXFP4 (17B/32-elem split-half E8M0+E2M1) to FP32 list."""
+    nb = (total + 31) // 32
+    out = [0.0] * total
+    for b in range(nb):
+        off = b * 17
+        scale = _e8m0_to_f32(raw[off])
+        base = b * 32
+        for j in range(16):
+            byte = raw[off + 1 + j]
+            if base + j < total:
+                out[base + j] = _MXFP4_E2M1_LUT[byte & 0x0F] * scale
+            if base + j + 16 < total:
+                out[base + j + 16] = _MXFP4_E2M1_LUT[byte >> 4] * scale
+    return out
+
+def _splitmix64_next(state):
+    state = (state + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+    z = state
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+    return state, (z ^ (z >> 31)) & 0xFFFFFFFFFFFFFFFF
+
+def build_asml_lora_bytes(hp, rank=4, alpha=8.0, targets="wq,wv", seed=42,
+                          init_scale=0.02, include_sha256=True,
+                          peft_safetensors_path=None):
+    """Build a valid ASMIE LoRA ('.asml') container matching include/asmie/asmie_frontier.h."""
+    target_specs = (
+        ("wq",     LORA_TARGET_WQ,    "H",   "H"),
+        ("wk",     LORA_TARGET_WK,    "H",   "KV"),
+        ("wv",     LORA_TARGET_WV,    "H",   "KV"),
+        ("wo",     LORA_TARGET_WO,    "H",   "H"),
+        ("w_gate", LORA_TARGET_WGATE, "H",   "FFN"),
+        ("w_up",   LORA_TARGET_WUP,   "H",   "FFN"),
+        ("w_down", LORA_TARGET_WDOWN, "FFN", "H"),
+    )
+    alias_to_name = {
+        "wq": "wq", "q": "wq", "q_proj": "wq",
+        "wk": "wk", "k": "wk", "k_proj": "wk",
+        "wv": "wv", "v": "wv", "v_proj": "wv",
+        "wo": "wo", "o": "wo", "o_proj": "wo",
+        "w_gate": "w_gate", "gate": "w_gate", "gate_proj": "w_gate",
+        "w_up": "w_up", "up": "w_up", "up_proj": "w_up",
+        "w_down": "w_down", "down": "w_down", "down_proj": "w_down",
+    }
+
+    n_layers = int(hp.get("n_layers", 0))
+    hidden_size = int(hp.get("hidden_size", 0))
+    n_heads = int(hp.get("n_heads", 0))
+    n_kv_heads = int(hp.get("n_kv_heads", n_heads))
+    head_dim = int(hp.get("head_dim", (hidden_size // n_heads) if n_heads > 0 else 0))
+    kv_dim = n_kv_heads * head_dim
+    ffn_dim = int(hp.get("intermediate_size", 0))
+
+    if n_layers < 1 or hidden_size < 1 or kv_dim < 1 or ffn_dim < 1:
+        raise ValueError("Invalid base model geometry for .asml LoRA export")
+    if rank < 1 or rank > 1024:
+        raise ValueError(f"--lora-rank must be in [1, 1024], got {rank}")
+    if not math.isfinite(alpha) or alpha <= 0.0:
+        raise ValueError(f"--lora-alpha must be finite > 0, got {alpha}")
+
+    dim_lookup = {"H": hidden_size, "KV": kv_dim, "FFN": ffn_dim}
+
+    # Optional PEFT SafeTensors adapter import
+    peft_mats = {}
+    if peft_safetensors_path:
+        with open(peft_safetensors_path, "rb") as f:
+            sraw = f.read()
+        if len(sraw) < 16:
+            raise ValueError("PEFT SafeTensors file too small")
+        shdr_len = struct.unpack_from("<Q", sraw, 0)[0]
+        if shdr_len < 2 or shdr_len > len(sraw) - 8:
+            raise ValueError("Invalid PEFT SafeTensors header length")
+        shdr = json.loads(sraw[8 : 8 + shdr_len].decode("utf-8"))
+        sbase = 8 + shdr_len
+        sdmap = {"F32": DTYPE_F32, "F16": DTYPE_F16, "BF16": DTYPE_BF16}
+        proj_pat = re.compile(
+            r"(?:layers|blk|h)\.(\d+)\.(?:self_attn|attention|mlp|feed_forward)?\.?"
+            r"(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|down_proj|wq|wk|wv|wo|w1|w2|w3)\."
+            r"(lora_A|lora_B)(?:\.[^.]+)?\.weight$"
+        )
+        for name, info in shdr.items():
+            if name == "__metadata__":
+                continue
+            m = proj_pat.search(name)
+            if not m:
+                continue
+            lidx = int(m.group(1))
+            pname = m.group(2)
+            ab = m.group(3)
+            canon = alias_to_name.get(pname)
+            if not canon:
+                if pname == "w1":
+                    canon = "w_gate"
+                elif pname == "w3":
+                    canon = "w_up"
+                elif pname == "w2":
+                    canon = "w_down"
+                else:
+                    continue
+            dt = sdmap.get(info.get("dtype"))
+            if dt is None:
+                raise ValueError(f"Unsupported PEFT tensor dtype {info.get('dtype')!r} for {name!r}")
+            s0, s1 = int(info["data_offsets"][0]), int(info["data_offsets"][1])
+            shape = [int(x) for x in info["shape"]]
+            vals = dequantize_to_f32(sraw[sbase + s0 : sbase + s1], dt, list(reversed(shape)))
+            peft_mats[(lidx, canon, ab)] = (shape, vals)
+
+    # Determine target_mask
+    target_mask = 0
+    if peft_mats and targets == "auto":
+        for (_, canon, _) in peft_mats:
+            for tname, tbit, _, _ in target_specs:
+                if tname == canon:
+                    target_mask |= tbit
+    else:
+        for tok in str(targets).split(","):
+            tok_s = tok.strip().lower()
+            if not tok_s:
+                continue
+            canon = alias_to_name.get(tok_s)
+            if not canon:
+                raise ValueError(f"Unknown --lora-targets entry {tok!r}")
+            for tname, tbit, _, _ in target_specs:
+                if tname == canon:
+                    target_mask |= tbit
+    if target_mask == 0:
+        raise ValueError("LoRA target_mask is empty; specify e.g. --lora-targets wq,wv")
+
+    rng_state = (int(seed) ^ 0xA51E10CA2026) & 0xFFFFFFFFFFFFFFFF
+    payload = bytearray()
+
+    for lidx in range(n_layers):
+        for tname, tbit, in_key, out_key in target_specs:
+            if (target_mask & tbit) == 0:
+                continue
+            in_d = dim_lookup[in_key]
+            out_d = dim_lookup[out_key]
+            n_a = rank * in_d
+            n_b = out_d * rank
+
+            if (lidx, tname, "lora_A") in peft_mats:
+                _, a_vals = peft_mats[(lidx, tname, "lora_A")]
+                if len(a_vals) != n_a:
+                    raise ValueError(f"PEFT layer {lidx} {tname} lora_A size mismatch ({len(a_vals)} vs {n_a})")
+            else:
+                a_vals = []
+                for _ in range(n_a):
+                    rng_state, u = _splitmix64_next(rng_state)
+                    v = ((u >> 11) * (1.0 / (1 << 53)) * 2.0 - 1.0) * float(init_scale)
+                    a_vals.append(v)
+
+            if (lidx, tname, "lora_B") in peft_mats:
+                _, b_vals = peft_mats[(lidx, tname, "lora_B")]
+                if len(b_vals) != n_b:
+                    raise ValueError(f"PEFT layer {lidx} {tname} lora_B size mismatch ({len(b_vals)} vs {n_b})")
+            else:
+                b_vals = []
+                for _ in range(n_b):
+                    rng_state, u = _splitmix64_next(rng_state)
+                    v = ((u >> 11) * (1.0 / (1 << 53)) * 2.0 - 1.0) * float(init_scale)
+                    b_vals.append(v)
+
+            payload.extend(struct.pack(f"<{n_a}f", *a_vals))
+            payload.extend(struct.pack(f"<{n_b}f", *b_vals))
+
+    flags = LORA_FLAG_HAS_SHA256 if include_sha256 else 0
+    hdr = struct.pack(
+        "<IHHIIIfIIIIQ",
+        LORA_MAGIC,
+        LORA_VERSION,
+        0,
+        flags,
+        n_layers,
+        rank,
+        float(alpha),
+        hidden_size,
+        kv_dim,
+        ffn_dim,
+        target_mask,
+        len(payload),
+    )
+    assert len(hdr) == 48
+    prefix = hdr + bytes(payload)
+    if include_sha256:
+        digest = hashlib.sha256(prefix).digest()
+        blob = prefix + digest
+    else:
+        blob = prefix
+    return blob, {
+        "n_layers": n_layers,
+        "rank": rank,
+        "alpha": float(alpha),
+        "hidden_size": hidden_size,
+        "kv_dim": kv_dim,
+        "ffn_dim": ffn_dim,
+        "target_mask": target_mask,
+        "payload_bytes": len(payload),
+    }
 
 # ============================================================================
 # Canonical Tensor Name Mapper (Matches src/formats/format_dispatch.c)
@@ -1274,10 +1545,12 @@ def _read_config_json(path):
         j = json.load(f)
     arch_map = {
         "llama": ARCH_LLAMA, "mistral": ARCH_LLAMA, "qwen2": ARCH_QWEN2,
-        "gemma": ARCH_GEMMA, "gemma2": ARCH_GEMMA, "phi3": ARCH_PHI3,
-        "gpt2": ARCH_GPT2, "bitnet": ARCH_BITNET, "deepseek_v2": ARCH_DEEPSEEK_MLA,
+        "qwen3": ARCH_QWEN3_NEXT, "qwen3_moe": ARCH_QWEN3_NEXT, "qwen3_next": ARCH_QWEN3_NEXT,
+        "llama4": ARCH_LLAMA4, "gemma": ARCH_GEMMA, "gemma2": ARCH_GEMMA,
+        "gemma3": ARCH_GEMMA3, "phi3": ARCH_PHI3, "gpt2": ARCH_GPT2,
+        "bitnet": ARCH_BITNET, "deepseek_v2": ARCH_DEEPSEEK_MLA,
         "deepseek_v3": ARCH_DEEPSEEK_MLA, "mixtral": ARCH_MIXTRAL_MOE,
-        "mamba": ARCH_MAMBA, "rwkv": ARCH_RWKV,
+        "gpt_oss": ARCH_MIXTRAL_MOE, "mamba": ARCH_MAMBA, "rwkv": ARCH_RWKV,
     }
     hp = {
         "arch": arch_map.get(str(j.get("model_type", "llama")).lower(), ARCH_LLAMA),
@@ -1438,10 +1711,14 @@ def load_gguf_input(path):
         raise ValueError("GGUF general.architecture must be a string")
     arch_name = arch_raw.decode("utf-8")
     arch_map = {
-        "llama": ARCH_LLAMA, "qwen2": ARCH_QWEN2, "gemma": ARCH_GEMMA,
-        "gemma2": ARCH_GEMMA, "phi3": ARCH_PHI3, "gpt2": ARCH_GPT2,
+        "llama": ARCH_LLAMA, "qwen2": ARCH_QWEN2,
+        "qwen3": ARCH_QWEN3_NEXT, "qwen3moe": ARCH_QWEN3_NEXT,
+        "qwen3next": ARCH_QWEN3_NEXT, "qwen3_next": ARCH_QWEN3_NEXT,
+        "llama4": ARCH_LLAMA4, "gemma": ARCH_GEMMA, "gemma2": ARCH_GEMMA,
+        "gemma3": ARCH_GEMMA3, "phi3": ARCH_PHI3, "gpt2": ARCH_GPT2,
         "bitnet": ARCH_BITNET, "deepseek2": ARCH_DEEPSEEK_MLA,
-        "mixtral": ARCH_MIXTRAL_MOE, "mamba": ARCH_MAMBA, "rwkv": ARCH_RWKV,
+        "mixtral": ARCH_MIXTRAL_MOE, "gpt_oss": ARCH_MIXTRAL_MOE,
+        "mamba": ARCH_MAMBA, "rwkv": ARCH_RWKV,
     }
     hp = {
         "arch": arch_map.get(arch_name, ARCH_LLAMA),
@@ -1499,7 +1776,8 @@ def load_gguf_input(path):
         14: (DTYPE_Q6_K, 256, 210), 24: (DTYPE_I8, 1, 1), 25: (DTYPE_I16, 1, 2),
         26: (DTYPE_I32, 1, 4), 30: (DTYPE_BF16, 1, 2),
         34: (DTYPE_TQ1_0, 256, 54), 35: (DTYPE_TQ2_0, 256, 66),
-        36: (DTYPE_TQ1_58, 128, 34), 158: (DTYPE_TQ1_58, 128, 34),
+        36: (DTYPE_TQ1_58, 128, 34), 39: (DTYPE_MXFP4, 32, 17),
+        158: (DTYPE_TQ1_58, 128, 34),
     }
 
     tinfos = []
@@ -1971,6 +2249,7 @@ def convert_tensors(tensors, target_dtype, emb_dtype=None, tile_tq1_58=True):
     dt_map = {
         "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,
         "q4_0": DTYPE_Q4_0, "tq1_58": DTYPE_TQ1_58_TILE if tile_tq1_58 else DTYPE_TQ1_58,
+        "mxfp4": DTYPE_MXFP4,
     }
     want_dt = dt_map[target_dtype]
     want_emb_dt = dt_map[emb_dtype] if emb_dtype else (
@@ -1999,7 +2278,7 @@ def convert_tensors(tensors, target_dtype, emb_dtype=None, tile_tq1_58=True):
         m_dim = ne[1] if len(ne) >= 2 else 1
         if dst_dt in (DTYPE_TQ1_58_TILE, DTYPE_TQ1_58) and (k_dim % 128 != 0):
             dst_dt = DTYPE_Q4_0 if (k_dim % 32 == 0) else DTYPE_F16
-        elif dst_dt in (DTYPE_Q8_0, DTYPE_Q4_0) and (k_dim % 32 != 0):
+        elif dst_dt in (DTYPE_Q8_0, DTYPE_Q4_0, DTYPE_MXFP4) and (k_dim % 32 != 0):
             dst_dt = DTYPE_F16
 
         if t["dtype"] == dst_dt:
@@ -2018,6 +2297,8 @@ def convert_tensors(tensors, target_dtype, emb_dtype=None, tile_tq1_58=True):
             nt["data"] = quantize_q8_0(vals, k_dim)
         elif dst_dt == DTYPE_Q4_0:
             nt["data"] = quantize_q4_0(vals, k_dim)
+        elif dst_dt == DTYPE_MXFP4:
+            nt["data"] = quantize_mxfp4(vals, k_dim)
         elif dst_dt == DTYPE_TQ1_58:
             nt["data"] = quantize_tq1_58_rowmajor(vals, k_dim)
         elif dst_dt == DTYPE_TQ1_58_TILE:
@@ -2093,9 +2374,9 @@ def main():
     ap = argparse.ArgumentParser(description="ASMIE Zero-Dependency Universal Model Converter -> .asmie v1")
     ap.add_argument("input", help="Input model file (.gguf, .safetensors, .onnx, .bin, .asmie)")
     ap.add_argument("-o", "--output", default=None, help="Output .asmie (or .asmn with --export-nano) file path")
-    ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "q8_0", "q4_0", "tq1_58"],
+    ap.add_argument("--dtype", default="f32", choices=["f32", "f16", "q8_0", "q4_0", "tq1_58", "mxfp4"],
                     help="Target linear weight dtype (default: f32)")
-    ap.add_argument("--emb-dtype", default=None, choices=["f32", "f16", "q8_0", "q4_0"],
+    ap.add_argument("--emb-dtype", default=None, choices=["f32", "f16", "q8_0", "q4_0", "mxfp4"],
                     help="Optional override dtype for embeddings / lm_head")
     ap.add_argument("--no-tile", action="store_true",
                     help="Store TQ1_58 row-major (34B/128) instead of 16x128 LUT tiles (544B)")
@@ -2120,11 +2401,25 @@ def main():
                     help="Force tied lm_head/tok_emb in exported ASMN blob to save Flash")
     ap.add_argument("--emit-nano-header", default=None,
                     help="Emit a Harvard PROGMEM C99 header for the exported ASMN blob")
+    ap.add_argument("--export-lora", default=None,
+                    help="Export a hot-swappable ASMIE LoRA ('.asml') adapter matching the input model geometry")
+    ap.add_argument("--lora-rank", type=int, default=4,
+                    help="LoRA rank r for --export-lora (default: 4)")
+    ap.add_argument("--lora-alpha", type=float, default=8.0,
+                    help="LoRA alpha scaling for --export-lora (default: 8.0)")
+    ap.add_argument("--lora-targets", default="wq,wv",
+                    help="Comma-separated LoRA projections (wq,wk,wv,wo,w_gate,w_up,w_down or 'auto')")
+    ap.add_argument("--lora-seed", type=int, default=42,
+                    help="Deterministic PRNG seed for synthesized --export-lora weights")
+    ap.add_argument("--lora-scale", type=float, default=0.02,
+                    help="Weight magnitude scale for synthesized --export-lora weights")
+    ap.add_argument("--lora-safetensors", default=None,
+                    help="Optional PEFT adapter_model.safetensors to pack into --export-lora .asml")
     args = ap.parse_args()
 
     try:
-        if not args.output and not args.emit_nano_header:
-            raise ValueError("-o/--output is required unless emitting only --emit-nano-header")
+        if not args.output and not args.emit_nano_header and not args.export_lora:
+            raise ValueError("-o/--output is required unless emitting only --emit-nano-header or --export-lora")
         if args.export_nano and not args.output:
             raise ValueError("-o/--output is required when using --export-nano")
         if args.align < 4 or (args.align & (args.align - 1)) != 0 or args.align > 65536:
@@ -2150,6 +2445,30 @@ def main():
             raise ValueError(f"No recognized model tensors found in {args.input}")
 
         infer_missing_hparams(hp, tensors, vocab)
+
+        if args.export_lora:
+            lora_blob, lora_meta = build_asml_lora_bytes(
+                hp,
+                rank=args.lora_rank,
+                alpha=args.lora_alpha,
+                targets=args.lora_targets,
+                seed=args.lora_seed,
+                init_scale=args.lora_scale,
+                include_sha256=True,
+                peft_safetensors_path=args.lora_safetensors,
+            )
+            os.makedirs(os.path.dirname(os.path.abspath(args.export_lora)), exist_ok=True)
+            with open(args.export_lora, "wb") as f:
+                f.write(lora_blob)
+            lora_hex = lora_blob[-32:].hex()
+            print(
+                f"[asmie-convert] {args.input} ({fmt}) -> {args.export_lora} "
+                f"(ASML v1, {len(lora_blob)} bytes, layers={lora_meta['n_layers']}, "
+                f"rank={lora_meta['rank']}, alpha={lora_meta['alpha']}, "
+                f"target_mask=0x{lora_meta['target_mask']:02X}, sha256={lora_hex})"
+            )
+            if not args.output and not args.export_nano and not args.emit_nano_header:
+                return
 
         if args.export_nano or args.emit_nano_header:
             nano_blob, nano_meta = build_asmn_nano_bytes(
@@ -2183,7 +2502,8 @@ def main():
         conv_tensors = convert_tensors(tensors, args.dtype, args.emb_dtype, tile_tq1_58=not args.no_tile)
         dt_ids = {
             "f32": DTYPE_F32, "f16": DTYPE_F16, "q8_0": DTYPE_Q8_0,
-            "q4_0": DTYPE_Q4_0, "tq1_58": DTYPE_TQ1_58 if args.no_tile else DTYPE_TQ1_58_TILE,
+            "q4_0": DTYPE_Q4_0, "mxfp4": DTYPE_MXFP4,
+            "tq1_58": DTYPE_TQ1_58 if args.no_tile else DTYPE_TQ1_58_TILE,
         }
         hp["weight_dtype"] = dt_ids[args.dtype]
 

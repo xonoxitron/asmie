@@ -33,7 +33,7 @@ import urllib.request
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, ".."))
 CATALOG_PATH = os.path.join(TOOLS_DIR, "model_catalog.json")
-ASMIE_UP_VERSION = "0.3.0"
+ASMIE_UP_VERSION = "0.4.0"
 
 VALID_TIERS = (
     "nano-mcu",
@@ -51,6 +51,7 @@ VALID_USE_CASES = (
     "agent",
     "rag",
     "reasoning",
+    "vision",
 )
 
 TIER_ORDER = {t: idx for idx, t in enumerate(VALID_TIERS)}
@@ -400,13 +401,23 @@ def recommend_models(catalog, target="auto", use_case=None, ram_mb=None,
             else:
                 score -= 25.0
 
-        # Native BitNet 1.58-bit T-MAC LUT bonus on CPU edge/laptop
+        # Native BitNet 1.58-bit T-MAC LUT & OCP MXFP4 bonuses
         if m.get("quant") == "TQ1_58" and effective_tier in ("laptop-edge", "embedded-sbc"):
             score += 12.0
             reasons.append("native 1.58-bit T-MAC LUT")
+        if m.get("quant") == "MXFP4" and effective_tier in ("laptop-edge", "server-moe"):
+            score += 12.0
+            reasons.append("native OCP MXFP4 4-bit blocks")
         if m.get("quant") == "TQ2" and effective_tier == "nano-mcu":
             score += 20.0
             reasons.append("2-bit zero-float XIP")
+        m_feats = set(m.get("features") or [])
+        if "gated-deltanet" in m_feats:
+            score += 6.0
+            reasons.append("O(1) Gated DeltaNet recurrent state")
+        if "irope-nope" in m_feats:
+            score += 4.0
+            reasons.append("iRoPE interleaved NoPE long context")
 
         # Memory utilization sweet spot (avoid either over-tight or vastly under-sized)
         if effective_ram > 0 and m_ram > 0:
@@ -417,6 +428,14 @@ def recommend_models(catalog, target="auto", use_case=None, ram_mb=None,
             elif ratio <= 0.90:
                 score += 4.0
 
+        hints = []
+        if "turboquant-kv" in m_feats or int(m.get("context_length", 0)) >= 32768:
+            hints.append("TurboQuant 3-bit KV cuts long-context KV RAM ~5.3x (--kv-type turboquant)")
+        if m.get("quant") == "MXFP4":
+            hints.append("Native OCP MXFP4 (17B/32-elem E8M0+E2M1) weights with hardware AVX2/NEON dequant")
+        elif m.get("quant") == "TQ1_58":
+            hints.append("Native 1.58-bit T-MAC LUT kernels (zero float multiplies)")
+
         speed_val, speed_ref = pick_speed_estimate(m, effective_tier, isa_feats)
         scored.append({
             "score": round(score, 2),
@@ -424,6 +443,7 @@ def recommend_models(catalog, target="auto", use_case=None, ram_mb=None,
             "estimated_tok_s": speed_val,
             "speed_profile": speed_ref,
             "reasons": reasons,
+            "hints": hints,
         })
 
     scored.sort(key=lambda item: (-item["score"], item["model"]["ram_mb"]))
@@ -762,15 +782,15 @@ def cmd_catalog(args, catalog):
         return 0
 
     print(f"ASMIE Curated Model Catalog ({len(models)} models across {len(catalog['tiers'])} tiers):")
-    print(f"{'ID':<34} {'TIER':<20} {'PARAMS':<18} {'QUANT':<8} {'RAM':<10} {'USE CASES'}")
-    print("-" * 108)
+    print(f"{'ID':<34} {'TIER':<20} {'PARAMS':<23} {'QUANT':<8} {'RAM':<10} {'USE CASES'}")
+    print("-" * 116)
     for m in models:
         if m.get("sram_bytes", 0) > 0:
             ram_s = f"{m['sram_bytes']} B"
         else:
             ram_s = f"{m['ram_mb']} MB"
         uc = ",".join(m.get("use_cases", []))
-        print(f"{m['id']:<34} {m['tier']:<20} {m['params']:<18} {m['quant']:<8} {ram_s:<10} {uc}")
+        print(f"{m['id']:<34} {m['tier']:<20} {m['params']:<23} {m['quant']:<8} {ram_s:<10} {uc}")
     return 0
 
 
@@ -807,6 +827,8 @@ def cmd_recommend(args, catalog):
         print(f"  {rank}. {m['id']} [{m['quant']}, {m['params']}, {ram_s}] score={item['score']}")
         print(f"     Speed est : {spd}")
         print(f"     Why       : {', '.join(item['reasons']) or m['summary']}")
+        for h in item.get("hints") or []:
+            print(f"     Hint      : {h}")
         print(f"     Summary   : {m['summary']}")
         print(f"     Next step : ./scripts/asmie-up pull {m['id']}")
     return 0
@@ -887,6 +909,10 @@ def cmd_run(args, catalog):
         cmd.extend(["--verify-sha256", args.verify_sha256])
     if args.isa:
         cmd.extend(["--isa", args.isa])
+    if getattr(args, "kv_type", None):
+        cmd.extend(["--kv-type", args.kv_type])
+    if getattr(args, "lora", None):
+        cmd.extend(["--lora", args.lora])
     if args.json:
         cmd.append("--json")
 
@@ -1004,11 +1030,12 @@ def run_selftest():
             raise AssertionError(f"selftest failed: {label}")
         checks += 1
 
-    # 1. Validate catalog structure, 14 models, all 5 tiers, all 7 use-cases, zero em/en-dashes
+    # 1. Validate catalog structure, 18 models, all 5 tiers, all 8 use-cases, zero em/en-dashes
     raw_txt = open(CATALOG_PATH, "r", encoding="utf-8").read()
     assert_ok("\u2014" not in raw_txt and "\u2013" not in raw_txt, "catalog zero em/en-dashes")
     catalog = load_catalog()
-    assert_ok(len(catalog["models"]) == 14, f"catalog has 14 models (got {len(catalog['models'])})")
+    assert_ok(catalog.get("version") == ASMIE_UP_VERSION, f"catalog version {ASMIE_UP_VERSION}")
+    assert_ok(len(catalog["models"]) == 18, f"catalog has 18 models (got {len(catalog['models'])})")
     seen_tiers = {m["tier"] for m in catalog["models"]}
     assert_ok(set(VALID_TIERS).issubset(seen_tiers), "all 5 tiers represented")
     seen_ucs = set()
@@ -1019,7 +1046,15 @@ def run_selftest():
         assert_ok(m["ram_mb"] > 0 and m["disk_mb"] > 0, f"positive budgets {m['id']}")
         assert_ok(m["upstream_url"].startswith(("https://", "builtin://")), f"valid url {m['id']}")
         seen_ucs.update(m["use_cases"])
-    assert_ok(set(VALID_USE_CASES).issubset(seen_ucs), "all 7 use-cases represented")
+    assert_ok(set(VALID_USE_CASES).issubset(seen_ucs), "all 8 use-cases represented")
+    for frontier_id in (
+        "qwen3-0.6b-q4k",
+        "qwen3-next-80b-a3b-q4k",
+        "gemma-3-4b-q4k",
+        "llama-4-scout-17b-16e-q4k",
+        "gpt-oss-20b-mxfp4",
+    ):
+        assert_ok(frontier_id in seen_ids, f"frontier 2026 model present: {frontier_id}")
 
     # 2. Doctor probe
     host = probe_host()
@@ -1029,7 +1064,7 @@ def run_selftest():
         assert_ok(host["isa"]["backend"] != "unknown", "doctor parsed active_backend")
         assert_ok(len(host["isa"]["features"]) >= 1, "doctor parsed isa_features")
 
-    # 3. Recommendations across all 5 tiers
+    # 3. Recommendations across all 5 tiers + v0.4.0 TurboQuant/MXFP4/vision hints
     for tier in VALID_TIERS:
         rec = recommend_models(catalog, target=tier, top=3, host_info=host)
         assert_ok(len(rec["recommendations"]) >= 1, f"recommend for {tier}")
@@ -1039,6 +1074,12 @@ def run_selftest():
     assert_ok(rec_iot["recommendations"][0]["model"]["id"] == "asmie-mcu-micro-42k", "iot modem picks mcu-micro-42k")
     rec_reason = recommend_models(catalog, target="laptop-edge", use_case="reasoning", top=2, host_info=host)
     assert_ok("reasoning" in rec_reason["recommendations"][0]["model"]["use_cases"], "reasoning use-case match")
+    rec_vision = recommend_models(catalog, target="laptop-edge", use_case="vision", top=1, host_info=host)
+    assert_ok(rec_vision["recommendations"][0]["model"]["id"] == "gemma-3-4b-q4k", "vision picks gemma-3-4b-q4k")
+    assert_ok(any("TurboQuant" in h for h in rec_vision["recommendations"][0]["hints"]), "TurboQuant hint emitted")
+    rec_mxfp4 = recommend_models(catalog, target="server-moe", use_case="reasoning", ram_mb=16384, top=1, host_info=host)
+    assert_ok(rec_mxfp4["recommendations"][0]["model"]["id"] == "gpt-oss-20b-mxfp4", "16GB server reasoning picks gpt-oss-20b-mxfp4")
+    assert_ok(any("MXFP4" in h for h in rec_mxfp4["recommendations"][0]["hints"]), "MXFP4 hint emitted")
 
     # 4. Offline pull + SHA-256 + local GGUF -> .asmie conversion
     with tempfile.TemporaryDirectory(prefix="asmie_up_self_") as tmpd:
@@ -1169,7 +1210,7 @@ def build_parser():
     # recommend
     p_rec = sub.add_parser("recommend", help="Recommend best-fit models for host or target hardware")
     p_rec.add_argument("--target", default="auto", help="Target tier (auto, nano-mcu, cellular-iot-modem, embedded-sbc, laptop-edge, server-moe)")
-    p_rec.add_argument("--use-case", default=None, help="Target use-case (mcu, iot, chat, code, agent, rag, reasoning)")
+    p_rec.add_argument("--use-case", default=None, help="Target use-case (mcu, iot, chat, code, agent, rag, reasoning, vision)")
     p_rec.add_argument("--ram-mb", type=float, default=None, help="Override available RAM budget in MB")
     p_rec.add_argument("--max-disk-mb", type=float, default=None, help="Maximum storage footprint in MB")
     p_rec.add_argument("--top", type=int, default=3, help="Number of recommendations to display (default: 3)")
@@ -1180,7 +1221,7 @@ def build_parser():
     p_pull.add_argument("model", help="Catalog ID, demo-micro, nano-mcu, hf://owner/repo/file, https://..., or local path")
     p_pull.add_argument("--out-dir", default=None, help="Destination directory (default: ASMIE cache dir)")
     p_pull.add_argument("--convert-asmie", action="store_true", help="Convert model to native .asmie v1 format")
-    p_pull.add_argument("--dtype", choices=("f32", "f16", "q8_0", "q4_0", "tq1_58"), default="q4_0", help="Target dtype when converting (default: q4_0)")
+    p_pull.add_argument("--dtype", choices=("f32", "f16", "q8_0", "q4_0", "tq1_58", "mxfp4"), default="q4_0", help="Target dtype when converting (default: q4_0)")
     p_pull.add_argument("--sha256", action="store_true", help="Append trailing 32B SHA-256 digest (ASMIE_FILE_FLAG_HAS_SHA256)")
     p_pull.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
@@ -1195,6 +1236,8 @@ def build_parser():
     p_run.add_argument("--profile", action="store_true", help="Enable per-op cycle profiling")
     p_run.add_argument("--verify-sha256", default=None, help="Verify SHA-256 ('embedded' or 64-char hex)")
     p_run.add_argument("--isa", default=None, help="Explicit ISA override")
+    p_run.add_argument("--kv-type", choices=("f32", "f16", "i8", "turboquant"), default=None, help="KV cache format (e.g. turboquant for 3-bit FWHT)")
+    p_run.add_argument("--lora", default=None, help="Optional hot-swap .asml LoRA adapter path")
     p_run.add_argument("--cache-dir", default=None, help="Override cache directory")
     p_run.add_argument("--json", action="store_true", help="Emit structured JSON from asmie-cli")
 

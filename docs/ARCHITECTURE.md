@@ -77,6 +77,8 @@ Every header in `include/asmie/` includes ONLY ISO C99 freestanding standard hea
 | `asmie_model.h` | Universal `asmie_model_config_t` (Dense/GQA/MLA/MoE/Mamba/RWKV), layer weights, quantized sink-ring KV cache, zero-malloc tokenizer, sampler, speculative decoder, `asmie_ctx_t` | `asmie_platform.h`, `asmie_types.h`, `asmie_arena.h`, `asmie_kernels.h` |
 | `asmie_formats.h` | Format probe & unified loader (`GGUF`, `SafeTensors`, `ONNX`, `llama2.c`, `.asmie`), exact `.asmie` v1 XIP binary container structs & exporter | `asmie_platform.h`, `asmie_types.h`, `asmie_model.h` |
 | `asmie_nano.h` | Standalone zero-float pure-integer tiny-LLM engine ABI (`ASMN` 32B header, `TQ2`/`Q4` XIP Flash weights, `< 2 KB` SRAM, 8/16/32/64-bit AVR/RV32EC/Cortex-M0+ portable) | *(none; standalone `<stdint.h>/<stddef.h>/<stdbool.h>` only)* |
+| `asmie_frontier.h` | 2026 frontier primitives: FWHT & TurboQuant 3-bit KV, OCP MXFP4 quant/GEMV, Gated DeltaNet step, zero-malloc hot-swappable `.asml` LoRA, `ASPX` radix prefix snapshot/restore, N-gram speculative decode & embedding eval | `asmie_model.h` |
+| `asmie_multimodal.h` | Zero-dependency multimodal edge preprocessing: Whisper log-Mel spectrogram (FP32 & PCM16 radix-2 FFT), SigLIP/ViT RGB888 patch embedding, and cross-modal linear projector | `asmie_platform.h`, `asmie_types.h` |
 | `asmie.h` | Single-header user-facing umbrella & high-level streaming generation API | All headers above |
 
 ---
@@ -194,12 +196,20 @@ Every block struct is **naturally aligned with zero compiler padding** (safe eve
 - **Fail-Closed ISA Dispatch**: `asmie_cpu_check_isa()` and `asmie_kernels_init_checked()` validate requested ISA override masks against host CPUID/HWCAP before installing assembly kernels, rejecting unsupported bits with `ASMIE_ERR_UNSUPPORTED` rather than risking `SIGILL`.
 - **Cryptographic Integrity, Zeroization & Sandboxing**: Freestanding FIPS 180-4 SHA-256 (`asmie_sha256`, `asmie_io_sha256`, `asmie_sha256_hex`), RFC 2104 HMAC-SHA256 (`asmie_hmac_sha256`), constant-time compare (`asmie_ct_memeq`), compiler-barrier memory erasure (`asmie_secure_zero`, `asmie_ctx_zeroize`, `ASMIE_CTX_FLAG_ZEROIZE_ON_FREE`), and opt-in Linux `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*` + `seccomp-bpf` + `Landlock` confinement (`asmie_sandbox_lock`).
 - **Zero-Malloc Constrained Decoding & Per-Op Profiling**: Fixed-size freestanding RFC 8259 JSON / closed-set ENUM grammar FSM (`asmie_grammar_t`) + pre-sampling `asmie_logit_proc_cb` hook, plus opt-in `ASMIE_CTX_FLAG_PROFILE` per-op cycle/latency telemetry (`asmie_op_profile_t`, compiled out on Cortex-M for `0 B` MCU overhead).
-- **Chained ELF Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1` and `ASMIE_0.2` frozen and chains `ASMIE_0.3` (`} ASMIE_0.2;`) across all **87** public `ASMIE_API` entrypoints.
+- **Chained ELF Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1`, `ASMIE_0.2`, and `ASMIE_0.3` frozen and chains `ASMIE_0.4` (`} ASMIE_0.3;`) across all **114** public `ASMIE_API` entrypoints.
 
 ### 4.5 ASMIE-NANO Zero-Float Engine & Local Embeddings (`v0.3.0`)
 
 - **ASMIE-NANO (`include/asmie/asmie_nano.h`, `src/nano/asmie_nano.c`, `src/kernels/arm_mcu/arm_{cm0plus,cm4}_nano.S`)**: 100% pure integer fixed-point tiny-LLM engine with zero `float`/`double` types, zero `libgcc`/`libc`/`malloc`, Harvard Flash XIP reads (`ASMIE_NANO_FLASH_READ_U8`), 2-bit zero-multiply ternary weights (`TQ2`: 4 trits/byte) and 4-bit symmetric weights (`Q4`), running in **2,896-2,956 B Flash `.text` (< 3 KB)** and **1,528 B static SRAM (< 2 KB)** across ARM Cortex-M0+, Cortex-M3 (8 KB SRAM), Cortex-M4 DSP, AVR ATmega328P, WCH CH32V003 RV32EC, Nordic nRF9160 cellular modems, and ESP32-C3.
 - **Zero-Malloc Embeddings (`asmie_ctx_get_embedding`)**: Extracts the L2-normalized post-final-norm hidden state from `ctx->last_embedding` inside the static workspace arena (`0 B` added on Cortex-M via `#if !ASMIE_ARCH_ARM_CORTEX_M`) for local hybrid RAG vector search and OpenAI `/v1/embeddings` sidecars.
+
+### 4.6 2026 Frontier Layers, TurboQuant KV, OCP MXFP4, LoRA & Multimodal Edge (`v0.4.0`)
+
+- **OCP `MXFP4` Microscaling (`ASMIE_DTYPE_MXFP4 = 17`)**: 17-byte `asmie_block_mxfp4_t` (E8M0 shared exponent + 32 GGUF split-half E2M1 nibbles), accelerated by AVX2 `vpshufb` (`x86_64_frontier.S`) and AArch64 NEON `tbl` (`aarch64_frontier.S`), zero-copy GGUF `GGML_TYPE_MXFP4 (39)` compatible.
+- **TurboQuant 3-Bit KV Compression (`ASMIE_KV_TURBOQUANT = 5`, `ASMIE_CTX_FLAG_TURBOQUANT_KV`)**: Orthonormal randomized FWHT involution (`asmie_fwht_f32`) paired with 3-bit unit-Gaussian Lloyd-Max quantization (`2 + ((d*3 + 7)/8)` bytes, `10.24x` RAM compression vs FP32 at `d=128`).
+- **2026 Frontier Layer Primitives**: Qwen3-Next 3:1 Gated DeltaNet (`ASMIE_LAYER_GATED_DELTANET`, O(1) static-arena recurrent state via AVX2/NEON `asmie_deltanet_step_f32`), QK-Norm (`ASMIE_LAYER_FLAG_QK_NORM`), attention output sigmoid gating (`ASMIE_LAYER_FLAG_ATTN_OUT_GATE`), Llama-4 iRoPE/NoPE (`ASMIE_LAYER_FLAG_NOPE`), and Gemma-3 per-layer sliding window / local RoPE base, all guarded under `#if !ASMIE_ARCH_ARM_CORTEX_M` (`0 B` MCU delta).
+- **Hot-Swappable `.asml` LoRA, Radix Prefix `ASPX` & N-Gram Speculative**: Zero-malloc runtime adapter attach/detach across all 7 projections (`asmie_lora_*`, SHA-256 pinned), CRC32-verified KV+recurrent state snapshots (`asmie_ctx_prefix_*`), lossless training-free N-gram speculative generation (`asmie_generate_speculative_ngram`), and multimodal embedding injection (`asmie_eval_embedding`).
+- **Zero-Dep Multimodal Edge (`include/asmie/asmie_multimodal.h`)**: Self-contained freestanding C99 radix-2 FFT Whisper log-Mel spectrograms (FP32 & PCM16), SigLIP/ViT RGB888 patch embeddings, and cross-modal linear projection (`0` external libc/libm symbols in `PROFILE=portable`).
 
 ---
 

@@ -6,6 +6,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.0] - 2026 Frontier Architectures, ICLR 2026 TurboQuant KV, OCP MXFP4, Hot-Swap LoRA, Edge Multimodal & Live Roofline Proof
+
+### Added
+
+#### 2026 Frontier Architectures, Quantization & Zero-Malloc Runtime (`include/asmie/asmie_frontier.h`, `src/frontier/`, `src/kernels/`)
+- **10 Strictly Acyclic Freestanding C99 Headers & 114 Chained Symbols**: Added standalone freestanding headers `include/asmie/asmie_frontier.h` and `include/asmie/asmie_multimodal.h` (all 10 headers PASS 9/9 `make check-headers`) and appended 27 new `ASMIE_API` functions under chained `ASMIE_0.4` in `pkg/libasmie.map` (`114` total exported symbols: `59 + 17 + 11 + 27`, `0` leaks; `ASMIE_0.1..0.3` 100% ABI-frozen).
+- **ICLR 2026 TurboQuant / PolarQuant 3-Bit FWHT KV Cache**: Orthonormal Fast Walsh-Hadamard Transform (`asmie_fwht_f32` with hand-written AVX2/NEON kernels: `410 ns` / `2.19 GF/s` at `d=128`, `490 ns` / `4.18 GF/s` / `4.00x` at `d=256`) + 3-bit Lloyd-Max packing (`50 B` vs `512 B` FP32 at `d=128` = **`10.24x` KV RAM compression**, `0.9816-0.9858` score cosine on 6x outlier keys, `0.9961` live context cosine) wired into `forward.c` (`ASMIE_CTX_FLAG_TURBOQUANT_KV`, `--kv-type turboquant`).
+- **Qwen3-Next Gated DeltaNet (`O(1)` State) + Llama-4 iRoPE / Gemma-3 QK-Norm**: Hand-written AVX2+FMA (`x86_64_frontier.S`) & AArch64 NEON (`aarch64_frontier.S`) Gated DeltaNet recurrent step (**`17.43 GF/s` / `5.50x` vs GCC AutoVec** at `64x64` `16 KB` state; **`21.70 GF/s` / `15.3x` vs C99** at `128x128` `64 KB` state), plus `ASMIE_ARCH_QWEN3_NEXT`, `ASMIE_ARCH_LLAMA4`, `ASMIE_ARCH_GEMMA3`, `ASMIE_LAYER_GATED_DELTANET`, per-layer QK-Norm, NoPE, output gating, and sliding-window attention.
+- **OCP Microscaling `MXFP4` (`E2M1` + Shared `E8M0`)**: Native `ASMIE_DTYPE_MXFP4` (`17 B / 32 weights`, `7.53x` vs FP32) with AVX2 `vpshufb` LUT & AArch64 NEON `vtbl` kernels (**`14.75 GF/s` 1T / `8.31x` vs GCC**; **`49.89 GF/s` 6T / `5.58x` vs GCC**), GGUF/SafeTensors/ONNX/`.asmie` v1 integration, and `tools/convert_to_asmie.py --dtype mxfp4`.
+- **Zero-Malloc Hot-Swappable `.asml` LoRA Adapters**: Immutable base model sharing with `0.339 us/swap` attachment (`asmie_lora_load_file`, `asmie_ctx_attach_lora`/`detach_lora`), SHA-256 verification (`--lora`, `--lora-sha256`), `0.000e+00` bit-exact detached baseline recovery, and `tools/convert_to_asmie.py --export-lora`.
+- **Radix Prefix KV + Recurrent State Snapshots (`ASPX`) & Training-Free N-Gram Speculative Decoding**: CRC32-protected `asmie_ctx_prefix_save`/`restore` (`--prefix-save`/`--prefix-load`, **`3.87x` TTFT speedup**, `0.0e+00` bit-exact continuation) and single-pass `asmie_generate_speculative_ngram()` (`--spec-ngram`, `17/17` 100% accept, 0 extra KV RAM).
+
+#### 100% Offline Edge Multimodal (`include/asmie/asmie_multimodal.h`, `src/multimodal/asmie_multimodal.c`)
+- **Whisper 80-Bin Log-Mel Audio Frontend & SigLIP/ViT Vision Patch Embedder**: Zero-dependency freestanding radix-2 FFT / Hann window / Slaney Mel filterbank (`asmie_audio_mel_spectrogram_pcm16`), bilinear resize + patchify + 2D pos-embed + LayerNorm (`asmie_vision_patch_embed`), cross-modal linear projector (`asmie_linear_project_f32`), and direct embedding injection (`asmie_eval_embedding`).
+
+#### Live Physical Roofline Proof (`make bench-prove`), 6 New Examples (28 Total) & Full Polyglot `0.4.0` Sync
+- **Reproducible Roofline & Head-to-Head Proof (`benchmarks/bench_prove.py`, `make bench-prove`)**: Live STREAM Triad + Peak FMA calibration and 5-run median comparison against GCC `-O3 -march=native -ffast-math` and NumPy 2.0.2 / OpenBLAS: **`1.61x` (1T) / `2.39x` (6T) faster than OpenBLAS** on FP32 GEMM (`64.19 / 198.42 GF/s`, `84.0%` 1T Peak FMA), **`8.07x-10.07x` faster than GCC AutoVec** on BitNet `TQ1_58` (`331.03 GF/s`, cool peak **`692.46 GF/s`**), **`5.58x-8.91x`** on `MXFP4`/`Q4_0`/`DeltaNet`, plus synthetic **LLM-3B & LLM-7B** E2E benchmarks.
+- **Examples `23`..`28` (28 Total) & 18-Model 2026 Catalog**: Added Gated DeltaNet Hybrid (`23`), TurboQuant 3-Bit KV (`24`), Hot-Swap `.asml` LoRA (`25`), Radix Prefix + N-Gram Spec (`26`), Offline Voice Whisper Mel (`27`), Edge Vision SigLIP VLM (`28`), upgraded Sidecar (`22`) with `--kv-type turboquant` & `--lora`, and expanded `tools/model_catalog.json` to **18 curated 2026 models** (`--selftest` `98/98` PASS).
+- **All 6 Zero-Dep SDKs Synced to `v0.4.0` & 18-Gate Verification**: Synced Python (`0.4.0`), C++17/20 (`asmie.hpp`), Node/Bun (`13/13` incl. WASM32+WASM64), Go (`-race` `5/5`), and Rust (`#![no_std]`+`std` `5/5`). Verified **18/18 gates**: **7,893/7,893** native/ASan+UBSan+LSan/TSan/Valgrind checks across 8 C suites (`test_frontier` `923/923`), **6,135/6,135** live QEMU AArch64, **5,166/5,166** live QEMU ARMv7-A, **0 B** bare-metal MCU regression across all 6 QEMU ELFs (`Nano 2,896-2,956 B / 1,528 B SRAM`; `Full 19,304-24,388 B / 14,576 B SRAM`), **28/28** examples, **155/155** out-of-tree CMake targets (`8/8` CTest), and **10/10** E2E DX gates.
+
+---
+
 ## [0.3.0] - ASMIE-NANO (<3 KB Flash / <2 KB SRAM), Model Bootstrapper, OpenAI/Ollama Sidecar & Polyglot SDK Release
 
 ### Added

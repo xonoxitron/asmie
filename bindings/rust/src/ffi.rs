@@ -13,9 +13,9 @@ use core::ffi::{c_char, c_float, c_int, c_void};
 // ============================================================================
 
 pub const ASMIE_VERSION_MAJOR: u32 = 0;
-pub const ASMIE_VERSION_MINOR: u32 = 3;
+pub const ASMIE_VERSION_MINOR: u32 = 4;
 pub const ASMIE_VERSION_PATCH: u32 = 0;
-pub const ASMIE_VERSION_STRING: &str = "0.3.0";
+pub const ASMIE_VERSION_STRING: &str = "0.4.0";
 
 pub type asmie_status_t = i32;
 pub const ASMIE_OK: asmie_status_t = 0;
@@ -50,6 +50,38 @@ pub const ASMIE_DTYPE_I8: asmie_dtype_t = 13;
 pub const ASMIE_DTYPE_I16: asmie_dtype_t = 14;
 pub const ASMIE_DTYPE_I32: asmie_dtype_t = 15;
 pub const ASMIE_DTYPE_U8: asmie_dtype_t = 16;
+pub const ASMIE_DTYPE_MXFP4: asmie_dtype_t = 17;
+pub const ASMIE_DTYPE_COUNT: asmie_dtype_t = 18;
+pub const ASMIE_QK_MXFP4: usize = 32;
+
+// Frontier architecture, layer, and KV quantization constants (v0.4.0)
+pub const ASMIE_ARCH_QWEN3_NEXT: u32 = 12;
+pub const ASMIE_ARCH_LLAMA4: u32 = 13;
+pub const ASMIE_ARCH_GEMMA3: u32 = 14;
+
+pub const ASMIE_LAYER_GATED_DELTANET: u32 = 5;
+
+pub const ASMIE_LAYER_FLAG_NOPE: u32 = 1u32 << 0;
+pub const ASMIE_LAYER_FLAG_QK_NORM: u32 = 1u32 << 1;
+pub const ASMIE_LAYER_FLAG_ATTN_OUT_GATE: u32 = 1u32 << 2;
+pub const ASMIE_LAYER_FLAG_SLIDING_WINDOW: u32 = 1u32 << 3;
+
+pub const ASMIE_KV_TURBOQUANT: u32 = 5;
+
+pub const ASMIE_LORA_MAGIC: u32 = 0x4C4D_5341; // "ASML"
+pub const ASMIE_LORA_VERSION: u16 = 1;
+pub const ASMIE_LORA_FLAG_HAS_SHA256: u32 = 1u32 << 0;
+
+pub const ASMIE_LORA_TARGET_WQ: u32 = 1u32 << 0;
+pub const ASMIE_LORA_TARGET_WK: u32 = 1u32 << 1;
+pub const ASMIE_LORA_TARGET_WV: u32 = 1u32 << 2;
+pub const ASMIE_LORA_TARGET_WO: u32 = 1u32 << 3;
+pub const ASMIE_LORA_TARGET_WGATE: u32 = 1u32 << 4;
+pub const ASMIE_LORA_TARGET_WUP: u32 = 1u32 << 5;
+pub const ASMIE_LORA_TARGET_WDOWN: u32 = 1u32 << 6;
+
+pub const ASMIE_PREFIX_MAGIC: u32 = 0x5850_5341; // "ASPX"
+pub const ASMIE_PREFIX_VERSION: u16 = 1;
 
 pub type asmie_format_t = u32;
 pub const ASMIE_FMT_AUTO: asmie_format_t = 0;
@@ -99,6 +131,7 @@ pub const ASMIE_FILE_FLAG_HAS_SHA256: u32 = 1u32 << 4;
 // Context flags
 pub const ASMIE_CTX_FLAG_ZEROIZE_ON_FREE: u32 = 1u32 << 0;
 pub const ASMIE_CTX_FLAG_PROFILE: u32 = 1u32 << 1;
+pub const ASMIE_CTX_FLAG_TURBOQUANT_KV: u32 = 1u32 << 2;
 
 // Sandbox flags & layers
 pub const ASMIE_SANDBOX_ALLOW_STDOUT: u32 = 1u32 << 0;
@@ -573,6 +606,101 @@ pub struct asmie_ctx_t {
     pub op_profile: asmie_op_profile_t,
     pub last_embedding: *mut c_float,
     pub has_embedding: u32,
+    pub turboquant_seed: u32,
+    pub attached_lora: *const c_void,
+    pub deltanet_state: *mut c_float,
+    pub deltanet_state_floats: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct asmie_block_mxfp4_t {
+    pub e: u8,
+    pub qs: [u8; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_lora_file_hdr_t {
+    pub magic: u32,
+    pub version: u16,
+    pub reserved0: u16,
+    pub flags: u32,
+    pub n_layers: u32,
+    pub rank: u32,
+    pub alpha: c_float,
+    pub hidden_size: u32,
+    pub kv_dim: u32,
+    pub ffn_dim: u32,
+    pub target_mask: u32,
+    pub payload_bytes: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct asmie_lora_layer_t {
+    pub wq_a: *const c_float,
+    pub wq_b: *const c_float,
+    pub wk_a: *const c_float,
+    pub wk_b: *const c_float,
+    pub wv_a: *const c_float,
+    pub wv_b: *const c_float,
+    pub wo_a: *const c_float,
+    pub wo_b: *const c_float,
+    pub w_gate_a: *const c_float,
+    pub w_gate_b: *const c_float,
+    pub w_up_a: *const c_float,
+    pub w_up_b: *const c_float,
+    pub w_down_a: *const c_float,
+    pub w_down_b: *const c_float,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct asmie_lora_t {
+    pub n_layers: u32,
+    pub rank: u32,
+    pub alpha: c_float,
+    pub scale: c_float,
+    pub hidden_size: u32,
+    pub kv_dim: u32,
+    pub ffn_dim: u32,
+    pub layers: *mut asmie_lora_layer_t,
+    pub blob_alloc: *mut c_void,
+    pub blob_bytes: usize,
+    pub sha256: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_spec_stats_t {
+    pub total_drafted: u64,
+    pub total_accepted: u64,
+    pub verify_steps: u64,
+    pub total_generated: u64,
+    pub elapsed_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_mel_config_t {
+    pub sample_rate: u32,
+    pub n_fft: u32,
+    pub hop_length: u32,
+    pub n_mels: u32,
+    pub f_min: c_float,
+    pub f_max: c_float,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_vision_config_t {
+    pub width: u32,
+    pub height: u32,
+    pub patch_size: u32,
+    pub embed_dim: u32,
+    pub mean: [c_float; 3],
+    pub std: [c_float; 3],
 }
 
 #[repr(C)]
@@ -603,6 +731,12 @@ pub struct asmie_sandbox_status_t {
 
 // Compile-time layout assertions on 64-bit hosted targets matching GCC ABI
 const _: () = assert!(core::mem::size_of::<asmie_barrier_t>() == 128);
+const _: () = assert!(core::mem::size_of::<asmie_block_mxfp4_t>() == 17);
+const _: () = assert!(core::mem::size_of::<asmie_lora_file_hdr_t>() == 48);
+const _: () = assert!(core::mem::offset_of!(asmie_lora_file_hdr_t, payload_bytes) == 40);
+const _: () = assert!(core::mem::size_of::<asmie_spec_stats_t>() == 40);
+const _: () = assert!(core::mem::size_of::<asmie_mel_config_t>() == 24);
+const _: () = assert!(core::mem::size_of::<asmie_vision_config_t>() == 40);
 const _: () = assert!(core::mem::size_of::<asmie_model_config_t>() == 144);
 const _: () = assert!(core::mem::size_of::<asmie_cpu_info_t>() == 64);
 const _: () = assert!(core::mem::size_of::<asmie_op_profile_t>() == 200);
@@ -628,12 +762,22 @@ const _: () = {
     assert!(core::mem::size_of::<asmie_ctx_params_t>() == 80);
     assert!(core::mem::size_of::<asmie_kops_t>() == 472);
     assert!(core::mem::size_of::<asmie_kv_cache_t>() == 168);
-    assert!(core::mem::size_of::<asmie_ctx_t>() == 1176);
+    assert!(core::mem::size_of::<asmie_ctx_t>() == 1200);
     assert!(core::mem::offset_of!(asmie_ctx_t, kops) == 88);
     assert!(core::mem::offset_of!(asmie_ctx_t, perf) == 848);
     assert!(core::mem::offset_of!(asmie_ctx_t, op_profile) == 960);
     assert!(core::mem::offset_of!(asmie_ctx_t, last_embedding) == 1160);
     assert!(core::mem::offset_of!(asmie_ctx_t, has_embedding) == 1168);
+    assert!(core::mem::offset_of!(asmie_ctx_t, turboquant_seed) == 1172);
+    assert!(core::mem::offset_of!(asmie_ctx_t, attached_lora) == 1176);
+    assert!(core::mem::offset_of!(asmie_ctx_t, deltanet_state) == 1184);
+    assert!(core::mem::offset_of!(asmie_ctx_t, deltanet_state_floats) == 1192);
+    assert!(core::mem::size_of::<asmie_lora_layer_t>() == 112);
+    assert!(core::mem::size_of::<asmie_lora_t>() == 88);
+    assert!(core::mem::offset_of!(asmie_lora_t, layers) == 32);
+    assert!(core::mem::offset_of!(asmie_lora_t, blob_alloc) == 40);
+    assert!(core::mem::offset_of!(asmie_lora_t, blob_bytes) == 48);
+    assert!(core::mem::offset_of!(asmie_lora_t, sha256) == 56);
     assert!(core::mem::size_of::<asmie_gen_params_t>() == 96);
     assert!(core::mem::size_of::<asmie_sandbox_cfg_t>() == 24);
 };
@@ -815,4 +959,146 @@ extern "C" {
         seed: u32,
     ) -> u32;
     pub fn asmie_nano_backend_name() -> *const c_char;
+
+    // ASMIE v0.4.0 Frontier Primitives (`asmie_frontier.h`, 22 functions)
+    pub fn asmie_fwht_f32(x: *mut c_float, n: u32, seed: u64) -> asmie_status_t;
+    pub fn asmie_turboquant_packed_bytes(d: u32) -> u32;
+    pub fn asmie_turboquant_pack_3bit(
+        dst: *mut u8,
+        src_rotated: *const c_float,
+        d: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_turboquant_dot_3bit(
+        q_rotated: *const c_float,
+        k_packed: *const u8,
+        d: u32,
+    ) -> c_float;
+    pub fn asmie_turboquant_unpack_3bit(
+        dst_rotated: *mut c_float,
+        src_packed: *const u8,
+        d: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_quantize_row_mxfp4(dst_mxfp4: *mut c_void, src: *const c_float, n: usize);
+    pub fn asmie_dequantize_row_mxfp4(dst: *mut c_float, src_mxfp4: *const c_void, n: usize);
+    pub fn asmie_vec_dot_mxfp4_f32(
+        w_mxfp4: *const c_void,
+        x: *const c_float,
+        k: usize,
+    ) -> c_float;
+    pub fn asmie_gemv_mxfp4_f32(
+        y: *mut c_float,
+        w_mxfp4: *const c_void,
+        x: *const c_float,
+        m: usize,
+        k: usize,
+    );
+    pub fn asmie_deltanet_step_f32(
+        out: *mut c_float,
+        state: *mut c_float,
+        q: *const c_float,
+        k: *const c_float,
+        v: *const c_float,
+        gate: *const c_float,
+        alpha: c_float,
+        beta: c_float,
+        d_k: u32,
+        d_v: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_lora_init(
+        lora: *mut asmie_lora_t,
+        n_layers: u32,
+        rank: u32,
+        alpha: c_float,
+        hidden_size: u32,
+        kv_dim: u32,
+        ffn_dim: u32,
+        layers: *mut asmie_lora_layer_t,
+    ) -> asmie_status_t;
+    pub fn asmie_lora_export_file(
+        lora: *const asmie_lora_t,
+        path: *const c_char,
+        flags: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_lora_load_file(
+        lora: *mut asmie_lora_t,
+        path: *const c_char,
+        expected_sha256: *const u8,
+    ) -> asmie_status_t;
+    pub fn asmie_lora_free(lora: *mut asmie_lora_t);
+    pub fn asmie_ctx_attach_lora(
+        ctx: *mut asmie_ctx_t,
+        lora: *const asmie_lora_t,
+    ) -> asmie_status_t;
+    pub fn asmie_ctx_detach_lora(ctx: *mut asmie_ctx_t);
+    pub fn asmie_ctx_prefix_size(ctx: *const asmie_ctx_t) -> usize;
+    pub fn asmie_ctx_prefix_save(
+        ctx: *const asmie_ctx_t,
+        buf: *mut u8,
+        cap: usize,
+        out_bytes: *mut usize,
+    ) -> asmie_status_t;
+    pub fn asmie_ctx_prefix_restore(
+        ctx: *mut asmie_ctx_t,
+        buf: *const u8,
+        len: usize,
+    ) -> asmie_status_t;
+    pub fn asmie_generate_speculative_ngram(
+        ctx: *mut asmie_ctx_t,
+        prompt: *const i32,
+        n_prompt: usize,
+        max_new_tokens: u32,
+        ngram_len: u32,
+        draft_k: u32,
+        scfg: *const asmie_sampler_config_t,
+        cb: asmie_token_cb,
+        user_ctx: *mut c_void,
+        stats: *mut asmie_spec_stats_t,
+    ) -> asmie_status_t;
+    pub fn asmie_eval_embedding(
+        ctx: *mut asmie_ctx_t,
+        emb_vec: *const c_float,
+        dim: u32,
+        pos: u32,
+        logits_out: *mut c_float,
+    ) -> asmie_status_t;
+    pub fn asmie_frontier_backend_name() -> *const c_char;
+
+    // ASMIE v0.4.0 Multimodal Edge Preprocessing (`asmie_multimodal.h`, 5 functions)
+    pub fn asmie_audio_mel_frames(n_samples: usize, cfg: *const asmie_mel_config_t) -> u32;
+    pub fn asmie_audio_mel_spectrogram(
+        out_mel: *mut c_float,
+        out_floats: usize,
+        pcm_f32: *const c_float,
+        n_samples: usize,
+        cfg: *const asmie_mel_config_t,
+        out_frames: *mut u32,
+    ) -> asmie_status_t;
+    pub fn asmie_audio_mel_spectrogram_pcm16(
+        out_mel: *mut c_float,
+        out_floats: usize,
+        pcm16: *const i16,
+        n_samples: usize,
+        cfg: *const asmie_mel_config_t,
+        out_frames: *mut u32,
+    ) -> asmie_status_t;
+    pub fn asmie_vision_patch_embed(
+        out_patches: *mut c_float,
+        out_floats: usize,
+        rgb888: *const u8,
+        src_w: u32,
+        src_h: u32,
+        cfg: *const asmie_vision_config_t,
+        proj_w: *const c_float,
+        proj_b: *const c_float,
+        out_n_patches: *mut u32,
+    ) -> asmie_status_t;
+    pub fn asmie_linear_project_f32(
+        out: *mut c_float,
+        input: *const c_float,
+        weight: *const c_float,
+        bias: *const c_float,
+        n_tokens: u32,
+        in_dim: u32,
+        out_dim: u32,
+    ) -> asmie_status_t;
 }

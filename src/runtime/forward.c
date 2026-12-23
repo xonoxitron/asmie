@@ -45,6 +45,7 @@ enum {
     LBUF_MLA_KVB,        /* MLA expanded KV_B [n_heads * (qk_nope + v_head_dim)] */
     LBUF_SSM_WORK,       /* Mamba/RWKV SSM scratch */
     LBUF_NORM_TMP,       /* Non-F32 or Gemma (+1) norm weight temp [max(H, ffn_dim)] */
+    LBUF_DN_GATE,        /* Gated DeltaNet output gate [o_in_dim] + alpha/beta [2*n_heads] */
 #endif
     LBUF_COUNT
 };
@@ -78,6 +79,10 @@ typedef struct asmie_ctx_layout_s {
     uint32_t             has_moe;
     uint32_t             needs_norm_tmp;
     uint32_t             has_wqkv;
+    uint32_t             has_deltanet;
+    uint32_t             n_deltanet_layers;
+    uint32_t             has_frontier_attn;
+    uint32_t             has_attn_gate;
     float               *batch_x;         /* [B, H] */
     float               *batch_xb;        /* [B, max_proj] */
     float               *batch_q;         /* [B, q_dim] */
@@ -310,6 +315,21 @@ static void ctx_analyze_model(const asmie_model_t *model,
         if (lw->type == ASMIE_LAYER_MOE_ATTN || lw->type == ASMIE_LAYER_MLA_MOE) {
             lay->has_moe = 1U;
         }
+        if (lw->type == ASMIE_LAYER_GATED_DELTANET) {
+            lay->has_deltanet = 1U;
+            lay->n_deltanet_layers++;
+        }
+        if (lw->layer_flags != 0U || lw->layer_sliding_window > 0U ||
+            lw->layer_rope_freq_base > 0.0f ||
+            asmie_tensor_is_valid(&lw->q_norm_w) ||
+            asmie_tensor_is_valid(&lw->k_norm_w) ||
+            asmie_tensor_is_valid(&lw->wo_gate)) {
+            lay->has_frontier_attn = 1U;
+        }
+        if ((lw->layer_flags & ASMIE_LAYER_FLAG_ATTN_OUT_GATE) != 0U ||
+            asmie_tensor_is_valid(&lw->wo_gate)) {
+            lay->has_attn_gate = 1U;
+        }
         if (asmie_tensor_is_valid(&lw->wqkv)) {
             lay->has_wqkv = 1U;
         }
@@ -321,6 +341,9 @@ static void ctx_analyze_model(const asmie_model_t *model,
         inspect_norm_tensor(&lw->ffn_sub_norm_w, lay);
         inspect_norm_tensor(&lw->q_a_norm, lay);
         inspect_norm_tensor(&lw->kv_a_norm, lay);
+        inspect_norm_tensor(&lw->q_norm_w, lay);
+        inspect_norm_tensor(&lw->k_norm_w, lay);
+        inspect_norm_tensor(&lw->dn_norm_w, lay);
         inspect_tensor_dtype(&lw->wqkv, lay);
         inspect_tensor_dtype(&lw->wq_a, lay);
         inspect_tensor_dtype(&lw->wq_b, lay);
@@ -331,6 +354,10 @@ static void ctx_analyze_model(const asmie_model_t *model,
         inspect_tensor_dtype(&lw->ssm_x_proj, lay);
         inspect_tensor_dtype(&lw->ssm_dt_proj_w, lay);
         inspect_tensor_dtype(&lw->ssm_out_proj, lay);
+        inspect_tensor_dtype(&lw->wo_gate, lay);
+        inspect_tensor_dtype(&lw->dn_a_proj, lay);
+        inspect_tensor_dtype(&lw->dn_b_proj, lay);
+        inspect_tensor_dtype(&lw->dn_g_proj, lay);
         if (lw->experts && cfg->n_experts > 0U) {
             uint32_t e;
             for (e = 0U; e < cfg->n_experts; e++) {
@@ -379,7 +406,13 @@ static void ctx_analyze_model(const asmie_model_t *model,
     }
 
     if (has_any_gated_ffn) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        /* Keep LBUF_FFN_UP planned (aliases Q/K/V/ATTN_OUT) so hot-swappable
+         * runtime LoRA adapters on w_gate/w_up always work on any ctx. */
+        lay->needs_unfused_up = 1U;
+#else
         lay->needs_unfused_up = all_fused_swiglu ? 0U : 1U;
+#endif
     } else {
         lay->needs_unfused_up = 0U;
     }
@@ -439,6 +472,11 @@ static asmie_status_t ctx_build_liveness_plan(const asmie_model_config_t *cfg,
 
 #if !ASMIE_ARCH_ARM_CORTEX_M
     uint32_t norm_elems = (lay->ffn_dim > H) ? lay->ffn_dim : H;
+    if (lay->head_dim > norm_elems) norm_elems = lay->head_dim;
+    if (lay->v_head_dim > norm_elems) norm_elems = lay->v_head_dim;
+    if (lay->n_heads * lay->v_head_dim > norm_elems) {
+        norm_elems = lay->n_heads * lay->v_head_dim;
+    }
     if (lay->has_mla && cfg->q_lora_rank > norm_elems) norm_elems = cfg->q_lora_rank;
     if (lay->has_mla && cfg->kv_lora_rank > norm_elems) norm_elems = cfg->kv_lora_rank;
     lay->norm_tmp_stride = norm_elems;
@@ -541,6 +579,24 @@ static asmie_status_t ctx_build_liveness_plan(const asmie_model_config_t *cfg,
         lay->bufs[LBUF_NORM_TMP].first_op     = 0U; lay->bufs[LBUF_NORM_TMP].last_op   = 6U;
         lay->bufs[LBUF_NORM_TMP].size_bytes   = (size_t)norm_elems * mult * sizeof(float);
     }
+
+    if (lay->has_attn_gate) {
+        size_t o_bytes = (size_t)lay->n_heads * (size_t)lay->v_head_dim * sizeof(float);
+        if (o_bytes > lay->bufs[LBUF_Q].size_bytes) {
+            lay->bufs[LBUF_Q].size_bytes = o_bytes;
+        }
+    }
+
+    if (lay->has_deltanet) {
+        /* DeltaNet consumes Q, K, V, DN_GATE simultaneously while writing ATTN_OUT */
+        lay->bufs[LBUF_K].last_op           = 2U;
+        lay->bufs[LBUF_V].last_op           = 2U;
+        lay->bufs[LBUF_DN_GATE].first_op    = 1U;
+        lay->bufs[LBUF_DN_GATE].last_op     = 2U;
+        lay->bufs[LBUF_DN_GATE].size_bytes  =
+            ((size_t)lay->n_heads * (size_t)lay->v_head_dim + (size_t)lay->n_heads * 2U) *
+            sizeof(float);
+    }
 #endif
 
     asmie_status_t st = asmie_liveness_plan(lay->bufs, LBUF_COUNT,
@@ -552,6 +608,24 @@ static asmie_status_t ctx_build_liveness_plan(const asmie_model_config_t *cfg,
 }
 
 #if !ASMIE_ARCH_ARM_CORTEX_M
+static size_t ctx_calc_deltanet_floats(const asmie_ctx_layout_t *lay) {
+    if (!lay || lay->n_deltanet_layers == 0U ||
+        lay->n_heads == 0U || lay->head_dim == 0U || lay->v_head_dim == 0U) {
+        return 0U;
+    }
+    size_t max_sz = (~(size_t)0U) / sizeof(float);
+    size_t a = (size_t)lay->n_deltanet_layers;
+    size_t b = (size_t)lay->n_heads;
+    if (a > max_sz / b) return 0U;
+    size_t ab = a * b;
+    size_t c = (size_t)lay->head_dim;
+    if (ab > max_sz / c) return 0U;
+    size_t abc = ab * c;
+    size_t d = (size_t)lay->v_head_dim;
+    if (abc > max_sz / d) return 0U;
+    return abc * d;
+}
+
 static size_t ctx_calc_batch_bytes(const asmie_model_config_t *cfg,
                                    const asmie_ctx_layout_t *lay) {
     if (lay->max_batch_tokens <= 1U) {
@@ -692,6 +766,7 @@ asmie_status_t asmie_ctx_estimate_memory(const asmie_model_t *model,
     size_t emb_b     = 0U;
     size_t rope_b    = 0U;
     size_t batch_b   = 0U;
+    size_t dn_b      = 0U;
 #else
     size_t emb_b     = asmie_align_up((size_t)model->cfg.hidden_size * sizeof(float), align);
     size_t rope_b    = (lay.rope_table_len > 0U)
@@ -699,6 +774,12 @@ asmie_status_t asmie_ctx_estimate_memory(const asmie_model_t *model,
                                                   (size_t)(lay.rot_dim / 2U) * sizeof(float), align))
                            : 0U;
     size_t batch_b   = ctx_calc_batch_bytes(&model->cfg, &lay);
+    size_t dn_floats = ctx_calc_deltanet_floats(&lay);
+    if (lay.n_deltanet_layers > 0U &&
+        (dn_floats == 0U || dn_floats > (size_t)UINT32_MAX)) {
+        return ASMIE_ERR_OVERFLOW;
+    }
+    size_t dn_b      = (dn_floats > 0U) ? asmie_align_up(dn_floats * sizeof(float), align) : 0U;
 #endif
     size_t spec_b    = 0U;
     if (eff.spec.mode != ASMIE_SPEC_NONE) {
@@ -732,11 +813,11 @@ asmie_status_t asmie_ctx_estimate_memory(const asmie_model_t *model,
     size_t pad_slack = align * 8U;
 
     budget_out->activation_peak_bytes = lay.activation_peak_bytes;
-    budget_out->kv_cache_bytes        = kv_bytes;
+    budget_out->kv_cache_bytes        = kv_bytes + dn_b;
     budget_out->lut_scratch_bytes     = lay.act_quant_bytes;
     budget_out->stream_buf_bytes      = stream_b;
     budget_out->sampler_bytes         = sampler_b;
-    budget_out->total_ram_bytes       = lay_b + act_b + kv_bytes + logits_b +
+    budget_out->total_ram_bytes       = lay_b + act_b + kv_bytes + dn_b + logits_b +
                                         emb_b + rope_b + batch_b + stream_b + spec_b +
                                         sampler_b + draft_b + pad_slack;
     return ASMIE_OK;
@@ -862,6 +943,26 @@ asmie_status_t asmie_ctx_init_static(asmie_ctx_t *ctx,
     if (st != ASMIE_OK) {
         return st;
     }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    /* 4B. Frontier TurboQuant seed, LoRA slot, and Gated DeltaNet recurrent state */
+    ctx->turboquant_seed       = UINT32_C(0x54513342); /* "TQ3B" */
+    ctx->attached_lora         = NULL;
+    ctx->deltanet_state        = NULL;
+    ctx->deltanet_state_floats = 0U;
+    if (lay->n_deltanet_layers > 0U) {
+        size_t dn_floats = ctx_calc_deltanet_floats(lay);
+        if (dn_floats == 0U || dn_floats > (size_t)UINT32_MAX) {
+            return ASMIE_ERR_OVERFLOW;
+        }
+        ctx->deltanet_state = (float *)asmie_arena_calloc(
+            &ctx->workspace, dn_floats * sizeof(float), align);
+        if (!ctx->deltanet_state) {
+            return ASMIE_ERR_OOM;
+        }
+        ctx->deltanet_state_floats = (uint32_t)dn_floats;
+    }
+#endif
 
     /* 5. Optional precomputed RoPE cos/sin cache (skipped on tiny MCUs) */
 #if !ASMIE_MCU
@@ -1113,6 +1214,10 @@ void asmie_ctx_zeroize(asmie_ctx_t *ctx) {
                           (size_t)ctx->model->cfg.hidden_size * sizeof(float));
     }
     ctx->has_embedding = 0U;
+    if (ctx->deltanet_state && ctx->deltanet_state_floats > 0U) {
+        asmie_secure_zero(ctx->deltanet_state,
+                          (size_t)ctx->deltanet_state_floats * sizeof(float));
+    }
     asmie_secure_zero(&ctx->op_profile, sizeof(ctx->op_profile));
 #endif
     if (ctx->workspace.base && ctx->workspace.capacity > ctx->workspace.offset) {
@@ -1258,6 +1363,10 @@ void asmie_ctx_reset_kv(asmie_ctx_t *ctx) {
     ctx->spec.history_len = 0U;
 #if !ASMIE_ARCH_ARM_CORTEX_M
     ctx->has_embedding = 0U;
+    if (ctx->deltanet_state && ctx->deltanet_state_floats > 0U) {
+        asmie_fs_memzero(ctx->deltanet_state,
+                         (size_t)ctx->deltanet_state_floats * sizeof(float));
+    }
     {
         asmie_ctx_layout_t *lay = ctx_get_layout(ctx);
         if (lay && lay->draft_ctx) {
@@ -1370,6 +1479,9 @@ static void dequant_row_any(const asmie_kops_t *kops,
             for (i = 0U; i < n; i++) dst[i] = (float)p[i];
             break;
         }
+        case ASMIE_DTYPE_MXFP4:
+            asmie_dequantize_row_mxfp4(dst, src, n);
+            break;
         case ASMIE_DTYPE_TQ1_0: {
             const asmie_block_tq1_0_t *blks = (const asmie_block_tq1_0_t *)src;
             size_t nb = n / ASMIE_QK_TQ1_0;
@@ -1655,6 +1767,9 @@ static void matvec_worker(uint32_t tid, uint32_t n_threads,
             }
             break;
         }
+        case ASMIE_DTYPE_MXFP4:
+            asmie_gemv_mxfp4_f32(y, w, j->x_f32, rows, j->k);
+            break;
 #endif
         default:
             asmie_fs_memzero(y, rows * sizeof(float));
@@ -2127,8 +2242,73 @@ static int try_dispatch_fused_multi_matvec(asmie_ctx_t *ctx,
 #endif
 
 /* ============================================================================
- * 7. Parallel Multi-Head Online FlashAttention Worker
+ * 7. Parallel Multi-Head Online FlashAttention Worker & Frontier Helpers
  * ============================================================================ */
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+static float frontier_sigmoidf(float v) {
+    if (v < -88.0f) return 0.0f;
+    if (v >  88.0f) return 1.0f;
+    return 1.0f / (1.0f + asmie_fs_expf(-v));
+}
+
+static void apply_head_rmsnorm_unit(float *v, uint32_t d, float eps) {
+    if (!v || d == 0U) return;
+    float ss = 0.0f;
+    uint32_t i;
+    for (i = 0U; i < d; i++) {
+        ss += v[i] * v[i];
+    }
+    float inv = asmie_fs_rsqrtf(ss / (float)d + eps);
+    for (i = 0U; i < d; i++) {
+        v[i] *= inv;
+    }
+}
+
+static void lora_apply_delta(const asmie_ctx_t *ctx,
+                             float *y,
+                             const float *x,
+                             const float *A,
+                             const float *B,
+                             uint32_t out_dim,
+                             uint32_t in_dim) {
+    if (ASMIE_LIKELY(ctx->attached_lora == NULL) || !A || !B || !y || !x) {
+        return;
+    }
+    const asmie_lora_t *lora = (const asmie_lora_t *)ctx->attached_lora;
+    uint32_t rank  = lora->rank;
+    float    scale = lora->scale;
+    if (rank == 0U || scale == 0.0f) {
+        return;
+    }
+
+    uint32_t r0;
+    for (r0 = 0U; r0 < rank; r0 += 256U) {
+        float    h[256];
+        uint32_t r_chunk = rank - r0;
+        if (r_chunk > 256U) {
+            r_chunk = 256U;
+        }
+        uint32_t r, j, i;
+        for (r = 0U; r < r_chunk; r++) {
+            const float *a_row = A + (size_t)(r0 + r) * (size_t)in_dim;
+            float acc = 0.0f;
+            for (j = 0U; j < in_dim; j++) {
+                acc += a_row[j] * x[j];
+            }
+            h[r] = acc * scale;
+        }
+        for (i = 0U; i < out_dim; i++) {
+            const float *b_row = B + (size_t)i * (size_t)rank + (size_t)r0;
+            float acc = 0.0f;
+            for (r = 0U; r < r_chunk; r++) {
+                acc += b_row[r] * h[r];
+            }
+            y[i] += acc;
+        }
+    }
+}
+#endif
 
 typedef struct attn_job_s {
     const asmie_kops_t     *kops;
@@ -2142,6 +2322,11 @@ typedef struct attn_job_s {
     const float            *q;
     float                  *attn_out;
     float                  *single_scratch;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    uint32_t                sliding_window;
+    uint64_t                tq_seed;
+    int                     use_tq;
+#endif
 } attn_job_t;
 
 static void attn_head_worker(uint32_t tid, uint32_t n_threads,
@@ -2161,10 +2346,55 @@ static void attn_head_worker(uint32_t tid, uint32_t n_threads,
 
     for (h = start; h < end; h++) {
         uint32_t kv_h = (uint32_t)((h * (size_t)j->kv->n_kv_heads) / (size_t)j->n_heads);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (j->use_tq) {
+            asmie_kv_attn_head_tq(j->kv, j->layer_idx, kv_h,
+                                  j->kv_len, j->ring_head_eff,
+                                  j->sliding_window, j->tq_seed,
+                                  j->scale, j->softcap,
+                                  j->q + h * (size_t)j->kv->head_dim,
+                                  j->attn_out + h * (size_t)j->kv->v_head_dim);
+            continue;
+        }
+#endif
         asmie_attn_params_t ap;
         asmie_kv_fill_attn_params(j->kv, j->layer_idx, kv_h,
                                   j->kv_len, j->ring_head_eff,
                                   j->scale, j->softcap, scratch, &ap);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (j->sliding_window > 0U && ap.kv_len > j->sliding_window) {
+            uint32_t skip = ap.kv_len - j->sliding_window;
+            if (ap.ring_cap == 0U) {
+                ap.k_cache = (const uint8_t *)ap.k_cache +
+                             (size_t)skip * (size_t)ap.kv_stride_bytes;
+                ap.v_cache = (const uint8_t *)ap.v_cache +
+                             (size_t)skip * (size_t)ap.kv_stride_bytes;
+                if (ap.k_scales) ap.k_scales += skip;
+                if (ap.v_scales) ap.v_scales += skip;
+                ap.kv_len = j->sliding_window;
+            } else if (skip < ap.sink_len) {
+                ap.k_cache = (const uint8_t *)ap.k_cache +
+                             (size_t)skip * (size_t)ap.kv_stride_bytes;
+                ap.v_cache = (const uint8_t *)ap.v_cache +
+                             (size_t)skip * (size_t)ap.kv_stride_bytes;
+                if (ap.k_scales) ap.k_scales += skip;
+                if (ap.v_scales) ap.v_scales += skip;
+                ap.sink_len -= skip;
+                ap.kv_len    = j->sliding_window;
+            } else {
+                uint32_t ring_adv = skip - ap.sink_len;
+                ap.k_cache = (const uint8_t *)ap.k_cache +
+                             (size_t)ap.sink_len * (size_t)ap.kv_stride_bytes;
+                ap.v_cache = (const uint8_t *)ap.v_cache +
+                             (size_t)ap.sink_len * (size_t)ap.kv_stride_bytes;
+                if (ap.k_scales) ap.k_scales += ap.sink_len;
+                if (ap.v_scales) ap.v_scales += ap.sink_len;
+                ap.ring_start = (ap.ring_start + ring_adv) % ap.ring_cap;
+                ap.sink_len   = 0U;
+                ap.kv_len     = j->sliding_window;
+            }
+        }
+#endif
         j->kops->flash_attn_head_f32(
             j->attn_out + h * (size_t)j->kv->v_head_dim,
             j->q + h * (size_t)j->kv->head_dim,
@@ -2188,14 +2418,30 @@ static asmie_status_t run_dense_ffn(asmie_ctx_t *ctx,
                                     act_state_t *as_in,
                                     float *out_vec,
                                     uint32_t ffn_dim,
-                                    uint32_t hidden_size) {
+                                    uint32_t hidden_size
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                                    , const asmie_lora_layer_t *ll
+#endif
+                                    ) {
     const asmie_model_config_t *cfg = &ctx->model->cfg;
     float *ffn_h = (float *)lay_ptr(lay, LBUF_FFN_GATE);
     asmie_status_t st;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    const asmie_lora_t *lora = (const asmie_lora_t *)ctx->attached_lora;
+    int lora_ffn_ok = (ll != NULL && lora != NULL &&
+                       ffn_dim == lora->ffn_dim &&
+                       hidden_size == lora->hidden_size) ? 1 : 0;
+    int has_gate_lora = (lora_ffn_ok && ll->w_gate_a && ll->w_gate_b) ? 1 : 0;
+    int has_up_lora   = (lora_ffn_ok && ll->w_up_a   && ll->w_up_b)   ? 1 : 0;
+    int has_down_lora = (lora_ffn_ok && ll->w_down_a && ll->w_down_b) ? 1 : 0;
+#endif
 
     if (asmie_tensor_is_valid(w_gate)) {
         /* Try Fused Gate+Up SwiGLU fast path! */
         if (ctx->params.enable_fused_ops != 0U &&
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            !has_gate_lora && !has_up_lora &&
+#endif
             cfg->act_type == ASMIE_ACT_SWIGLU &&
             !asmie_tensor_is_valid(b_gate) &&
             !asmie_tensor_is_valid(b_up) &&
@@ -2275,6 +2521,16 @@ static asmie_status_t run_dense_ffn(asmie_ctx_t *ctx,
                 if (st != ASMIE_OK) return st;
                 add_bias_if_valid(ctx, ffn_up, b_up, (size_t)ffn_dim);
             }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (has_gate_lora) {
+                lora_apply_delta(ctx, ffn_h, as_in->x_f32,
+                                 ll->w_gate_a, ll->w_gate_b, ffn_dim, hidden_size);
+            }
+            if (has_up_lora) {
+                lora_apply_delta(ctx, ffn_up, as_in->x_f32,
+                                 ll->w_up_a, ll->w_up_b, ffn_dim, hidden_size);
+            }
+#endif
 
 #if ASMIE_ARCH_ARM_CORTEX_M
             ctx->kops.swiglu_f32(ffn_h, ffn_h, ffn_up, (size_t)ffn_dim);
@@ -2300,6 +2556,10 @@ static asmie_status_t run_dense_ffn(asmie_ctx_t *ctx,
         st = dispatch_matvec(ctx, ffn_h, w_up, as_in, (size_t)ffn_dim, (size_t)hidden_size);
         if (st != ASMIE_OK) return st;
         add_bias_if_valid(ctx, ffn_h, b_up, (size_t)ffn_dim);
+        if (has_up_lora) {
+            lora_apply_delta(ctx, ffn_h, as_in->x_f32,
+                             ll->w_up_a, ll->w_up_b, ffn_dim, hidden_size);
+        }
 
         if (cfg->act_type == ASMIE_ACT_GELU || cfg->act_type == ASMIE_ACT_GEGLU) {
             ctx->kops.gelu_f32(ffn_h, ffn_h, (size_t)ffn_dim);
@@ -2321,6 +2581,9 @@ static asmie_status_t run_dense_ffn(asmie_ctx_t *ctx,
 
     if (asmie_tensor_is_valid(sub_norm_w)) {
         if (ctx->params.enable_fused_ops != 0U &&
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            !has_down_lora &&
+#endif
             dtype_uses_q8_0_act(w_down->dtype, (size_t)ffn_dim) &&
             sub_norm_w->dtype == ASMIE_DTYPE_F32 &&
             sub_norm_w->data &&
@@ -2342,6 +2605,12 @@ static asmie_status_t run_dense_ffn(asmie_ctx_t *ctx,
     st = dispatch_matvec(ctx, out_vec, w_down, &as_down, (size_t)hidden_size, (size_t)ffn_dim);
     if (st != ASMIE_OK) return st;
     add_bias_if_valid(ctx, out_vec, b_down, (size_t)hidden_size);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (has_down_lora) {
+        lora_apply_delta(ctx, out_vec, ffn_h,
+                         ll->w_down_a, ll->w_down_b, hidden_size, ffn_dim);
+    }
+#endif
     return ASMIE_OK;
 }
 
@@ -2558,18 +2827,207 @@ static asmie_status_t run_ssm_layer(asmie_ctx_t *ctx,
 
     return ASMIE_OK;
 }
+
+static asmie_status_t run_deltanet_attn(asmie_ctx_t *ctx,
+                                        const asmie_ctx_layout_t *lay,
+                                        const asmie_layer_weights_t *lw,
+                                        uint32_t dn_idx,
+                                        act_state_t *as_attn,
+                                        const asmie_lora_layer_t *ll,
+                                        float *q_vec,
+                                        float *k_vec,
+                                        float *v_vec,
+                                        float *attn_out) {
+    const asmie_model_config_t *cfg = &ctx->model->cfg;
+    uint32_t H        = cfg->hidden_size;
+    uint32_t o_in_dim = lay->n_heads * lay->v_head_dim;
+    float   *dn_buf   = (float *)lay_ptr(lay, LBUF_DN_GATE);
+    if (!dn_buf || !ctx->deltanet_state) {
+        return ASMIE_ERR_STATE;
+    }
+
+    float *dn_gate  = dn_buf;
+    float *dn_alpha = dn_gate  + o_in_dim;
+    float *dn_beta  = dn_alpha + lay->n_heads;
+    asmie_status_t st;
+
+    /* 1. Project Q, K, V */
+    if (asmie_tensor_is_valid(&lw->wqkv)) {
+        uint32_t qkv_tot = lay->q_dim + lay->kv_dim + lay->v_dim;
+        float   *qkv_tmp = (float *)lay_ptr(lay, LBUF_QKV_TMP);
+        if (!qkv_tmp) return ASMIE_ERR_STATE;
+        st = dispatch_matvec(ctx, qkv_tmp, &lw->wqkv, as_attn, (size_t)qkv_tot, (size_t)H);
+        if (st != ASMIE_OK) return st;
+        add_bias_if_valid(ctx, qkv_tmp, &lw->bqkv, (size_t)qkv_tot);
+        asmie_fs_memcpy(q_vec, qkv_tmp, (size_t)lay->q_dim * sizeof(float));
+        asmie_fs_memcpy(k_vec, qkv_tmp + lay->q_dim, (size_t)lay->kv_dim * sizeof(float));
+        asmie_fs_memcpy(v_vec, qkv_tmp + lay->q_dim + lay->kv_dim, (size_t)lay->v_dim * sizeof(float));
+    } else {
+        st = dispatch_matvec(ctx, q_vec, &lw->wq, as_attn, (size_t)lay->q_dim, (size_t)H);
+        if (st != ASMIE_OK) return st;
+        add_bias_if_valid(ctx, q_vec, &lw->bq, (size_t)lay->q_dim);
+
+        st = dispatch_matvec(ctx, k_vec, &lw->wk, as_attn, (size_t)lay->kv_dim, (size_t)H);
+        if (st != ASMIE_OK) return st;
+        add_bias_if_valid(ctx, k_vec, &lw->bk, (size_t)lay->kv_dim);
+
+        st = dispatch_matvec(ctx, v_vec, &lw->wv, as_attn, (size_t)lay->v_dim, (size_t)H);
+        if (st != ASMIE_OK) return st;
+        add_bias_if_valid(ctx, v_vec, &lw->bv, (size_t)lay->v_dim);
+    }
+
+    if (ll && ctx->attached_lora) {
+        const asmie_lora_t *lora = (const asmie_lora_t *)ctx->attached_lora;
+        if (ll->wq_a && ll->wq_b && lay->q_dim == lora->hidden_size && H == lora->hidden_size) {
+            lora_apply_delta(ctx, q_vec, as_attn->x_f32, ll->wq_a, ll->wq_b, lay->q_dim, H);
+        }
+        if (ll->wk_a && ll->wk_b && lay->kv_dim == lora->kv_dim && H == lora->hidden_size) {
+            lora_apply_delta(ctx, k_vec, as_attn->x_f32, ll->wk_a, ll->wk_b, lay->kv_dim, H);
+        }
+        if (ll->wv_a && ll->wv_b && lay->v_dim == lora->kv_dim && H == lora->hidden_size) {
+            lora_apply_delta(ctx, v_vec, as_attn->x_f32, ll->wv_a, ll->wv_b, lay->v_dim, H);
+        }
+    }
+
+    /* 2. Per-head QK-Norm & unit-ball K stabilization for contractive DeltaNet recurrence */
+    uint32_t h;
+    asmie_norm_type_t qk_nt = (cfg->norm_type == ASMIE_NORM_RMS_GEMMA)
+                                  ? ASMIE_NORM_RMS_GEMMA
+                                  : ASMIE_NORM_RMS;
+    if (asmie_tensor_is_valid(&lw->q_norm_w)) {
+        for (h = 0U; h < lay->n_heads; h++) {
+            float *qh = q_vec + (size_t)h * (size_t)lay->head_dim;
+            apply_norm_f32(ctx, lay, qh, qh, &lw->q_norm_w, NULL,
+                           (size_t)lay->head_dim, qk_nt, lay->norm_eps);
+        }
+    } else if ((lw->layer_flags & ASMIE_LAYER_FLAG_QK_NORM) != 0U) {
+        for (h = 0U; h < lay->n_heads; h++) {
+            apply_head_rmsnorm_unit(q_vec + (size_t)h * (size_t)lay->head_dim,
+                                    lay->head_dim, lay->norm_eps);
+        }
+    }
+    if (asmie_tensor_is_valid(&lw->k_norm_w)) {
+        for (h = 0U; h < lay->n_kv_heads; h++) {
+            float *kh = k_vec + (size_t)h * (size_t)lay->head_dim;
+            apply_norm_f32(ctx, lay, kh, kh, &lw->k_norm_w, NULL,
+                           (size_t)lay->head_dim, qk_nt, lay->norm_eps);
+        }
+    } else if ((lw->layer_flags & ASMIE_LAYER_FLAG_QK_NORM) != 0U) {
+        for (h = 0U; h < lay->n_kv_heads; h++) {
+            apply_head_rmsnorm_unit(k_vec + (size_t)h * (size_t)lay->head_dim,
+                                    lay->head_dim, lay->norm_eps);
+        }
+    }
+    for (h = 0U; h < lay->n_kv_heads; h++) {
+        float *kh = k_vec + (size_t)h * (size_t)lay->head_dim;
+        float ss = 0.0f;
+        uint32_t d;
+        for (d = 0U; d < lay->head_dim; d++) {
+            ss += kh[d] * kh[d];
+        }
+        if (ss > 1.0f) {
+            float inv = asmie_fs_rsqrtf(ss);
+            for (d = 0U; d < lay->head_dim; d++) {
+                kh[d] *= inv;
+            }
+        }
+    }
+
+    /* 3. Per-head decay alpha, update rate beta, and optional SiLU output gate */
+    if (asmie_tensor_is_valid(&lw->dn_a_proj)) {
+        st = dispatch_matvec(ctx, dn_alpha, &lw->dn_a_proj, as_attn,
+                             (size_t)lay->n_heads, (size_t)H);
+        if (st != ASMIE_OK) return st;
+        for (h = 0U; h < lay->n_heads; h++) {
+            dn_alpha[h] = frontier_sigmoidf(dn_alpha[h]);
+        }
+    } else {
+        for (h = 0U; h < lay->n_heads; h++) {
+            dn_alpha[h] = 0.95f;
+        }
+    }
+
+    if (asmie_tensor_is_valid(&lw->dn_b_proj)) {
+        st = dispatch_matvec(ctx, dn_beta, &lw->dn_b_proj, as_attn,
+                             (size_t)lay->n_heads, (size_t)H);
+        if (st != ASMIE_OK) return st;
+        for (h = 0U; h < lay->n_heads; h++) {
+            dn_beta[h] = frontier_sigmoidf(dn_beta[h]);
+        }
+    } else {
+        for (h = 0U; h < lay->n_heads; h++) {
+            dn_beta[h] = 0.5f;
+        }
+    }
+
+    int has_dn_gate = asmie_tensor_is_valid(&lw->dn_g_proj) ? 1 : 0;
+    if (has_dn_gate) {
+        st = dispatch_matvec(ctx, dn_gate, &lw->dn_g_proj, as_attn,
+                             (size_t)o_in_dim, (size_t)H);
+        if (st != ASMIE_OK) return st;
+    }
+
+    /* 4. Linear-time recurrent DeltaNet step per head */
+    size_t head_state_sz = (size_t)lay->head_dim * (size_t)lay->v_head_dim;
+    size_t layer_off     = (size_t)dn_idx * (size_t)lay->n_heads * head_state_sz;
+    if (layer_off + (size_t)lay->n_heads * head_state_sz > (size_t)ctx->deltanet_state_floats) {
+        return ASMIE_ERR_BOUNDS;
+    }
+    float *layer_state = ctx->deltanet_state + layer_off;
+
+    for (h = 0U; h < lay->n_heads; h++) {
+        uint32_t kv_h = (uint32_t)(((size_t)h * (size_t)lay->n_kv_heads) / (size_t)lay->n_heads);
+        const float *qh = q_vec + (size_t)h * (size_t)lay->head_dim;
+        const float *kh = k_vec + (size_t)kv_h * (size_t)lay->head_dim;
+        const float *vh = v_vec + (size_t)kv_h * (size_t)lay->v_head_dim;
+        const float *gh = has_dn_gate ? (dn_gate + (size_t)h * (size_t)lay->v_head_dim) : NULL;
+        float *oh = attn_out + (size_t)h * (size_t)lay->v_head_dim;
+        float *sh = layer_state + (size_t)h * head_state_sz;
+        st = asmie_deltanet_step_f32(oh, sh, qh, kh, vh, gh,
+                                     dn_alpha[h], dn_beta[h],
+                                     lay->head_dim, lay->v_head_dim);
+        if (st != ASMIE_OK) return st;
+    }
+
+    /* 5. Optional DeltaNet output norm (per-head or full) */
+    if (asmie_tensor_is_valid(&lw->dn_norm_w)) {
+        if (lw->dn_norm_w.ne[0] == lay->v_head_dim) {
+            for (h = 0U; h < lay->n_heads; h++) {
+                float *oh = attn_out + (size_t)h * (size_t)lay->v_head_dim;
+                apply_norm_f32(ctx, lay, oh, oh, &lw->dn_norm_w, NULL,
+                               (size_t)lay->v_head_dim, qk_nt, lay->norm_eps);
+            }
+        } else {
+            apply_norm_f32(ctx, lay, attn_out, attn_out, &lw->dn_norm_w, NULL,
+                           (size_t)o_in_dim, qk_nt, lay->norm_eps);
+        }
+    }
+
+    return ASMIE_OK;
+}
 #endif /* !ASMIE_ARCH_ARM_CORTEX_M */
 
 /* ============================================================================
  * 9. Single-Token Forward Engine (`asmie_forward_token_range` & `asmie_eval_token`)
  * ============================================================================ */
 
+#if ASMIE_ARCH_ARM_CORTEX_M
 asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                                          int32_t token_id,
                                          uint32_t pos,
                                          uint32_t n_layers_limit,
                                          int compute_logits,
-                                         float **logits_out) {
+                                         float **logits_out)
+#else
+static asmie_status_t forward_token_internal(asmie_ctx_t *ctx,
+                                             int32_t token_id,
+                                             const float *ext_emb,
+                                             uint32_t pos,
+                                             uint32_t n_layers_limit,
+                                             int compute_logits,
+                                             float **logits_out)
+#endif
+{
     if (!ctx || !ctx->model) {
         return ASMIE_ERR_INVALID_ARG;
     }
@@ -2579,9 +3037,15 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
     if (!lay) {
         return ASMIE_ERR_STATE;
     }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (!ext_emb && (token_id < 0 || (uint32_t)token_id >= cfg->vocab_size)) {
+        return ASMIE_ERR_BOUNDS;
+    }
+#else
     if (token_id < 0 || (uint32_t)token_id >= cfg->vocab_size) {
         return ASMIE_ERR_BOUNDS;
     }
+#endif
 
     uint32_t n_layers = cfg->n_layers;
     if (n_layers_limit < n_layers) {
@@ -2600,19 +3064,29 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
     prof_stamp_t ps = prof_begin(prof);
 #endif
 
-    /* 1. Token embedding lookup (+ Gemma sqrt(H) scaling + optional GPT-2 pos emb) */
-    asmie_status_t st = embed_lookup_row(ctx, &model->tok_emb, (uint32_t)token_id, x, H);
-    if (st != ASMIE_OK) {
-        return st;
+    /* 1. Token embedding lookup (or external multimodal embedding copy) */
+    asmie_status_t st = ASMIE_OK;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    if (ext_emb) {
+        asmie_fs_memcpy(x, ext_emb, (size_t)H * sizeof(float));
+    } else
+#endif
+    {
+        st = embed_lookup_row(ctx, &model->tok_emb, (uint32_t)token_id, x, H);
+        if (st != ASMIE_OK) {
+            return st;
+        }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if ((cfg->flags & ASMIE_MODEL_FLAG_SCALE_EMB) != 0U) {
+            float sc = asmie_fs_sqrtf((float)H);
+            uint32_t i;
+            for (i = 0U; i < H; i++) {
+                x[i] *= sc;
+            }
+        }
+#endif
     }
 #if !ASMIE_ARCH_ARM_CORTEX_M
-    if ((cfg->flags & ASMIE_MODEL_FLAG_SCALE_EMB) != 0U) {
-        float sc = asmie_fs_sqrtf((float)H);
-        uint32_t i;
-        for (i = 0U; i < H; i++) {
-            x[i] *= sc;
-        }
-    }
     if (asmie_tensor_is_valid(&model->pos_emb) && model->pos_emb.ne[1] > 0U) {
         uint32_t pos_clamped = (pos < model->pos_emb.ne[1]) ? pos : (model->pos_emb.ne[1] - 1U);
         st = embed_lookup_row(ctx, &model->pos_emb, pos_clamped, xb, H);
@@ -2641,6 +3115,7 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
     const float *rope_cos_row = NULL;
     const float *rope_sin_row = NULL;
 #if !ASMIE_ARCH_ARM_CORTEX_M
+    float cs_buf_base = 0.0f;
     if (cfg->rope_mode != ASMIE_ROPE_NONE && lay->rot_dim >= 2U) {
         uint32_t half = lay->rot_dim / 2U;
         if (ctx->rope_cos && ctx->rope_sin && pos < lay->rope_table_len) {
@@ -2653,17 +3128,28 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                                      lay->rope_freq_base, lay->rope_freq_scale);
                 rope_cos_row = cs_buf;
                 rope_sin_row = cs_buf + half;
+                cs_buf_base  = lay->rope_freq_base;
             }
         }
     }
+    const asmie_lora_t *attached_lora = (const asmie_lora_t *)ctx->attached_lora;
+    int use_tq = ((ctx->params.flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U) ? 1 : 0;
+    uint32_t dn_idx = 0U;
 #endif
 
-    /* 2. Execute Transformer / MoE / MLA / SSM layers */
+    /* 2. Execute Transformer / MoE / MLA / SSM / Gated DeltaNet layers */
     uint32_t l;
     for (l = 0U; l < n_layers; l++) {
         const asmie_layer_weights_t *lw = &model->layers[l];
 
 #if !ASMIE_ARCH_ARM_CORTEX_M
+        const asmie_lora_layer_t *ll =
+            (attached_lora && attached_lora->layers && l < attached_lora->n_layers)
+                ? &attached_lora->layers[l]
+                : NULL;
+        int is_deltanet = (lw->type == ASMIE_LAYER_GATED_DELTANET) ? 1 : 0;
+        int has_wo_gate = asmie_tensor_is_valid(&lw->wo_gate) ? 1 : 0;
+
         /* Advise OS page cache for out-of-core layer streaming */
         if (model->io.advise && lw->io_layer_bytes > 0U) {
             (void)model->io.advise(model->io.ctx, lw->io_layer_offset,
@@ -2681,7 +3167,7 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
         }
 #endif
 
-        /* ---- 2A. Attention Sub-Layer ---- */
+        /* ---- 2A. Attention / Gated DeltaNet Sub-Layer ---- */
         act_state_t as_attn;
         as_attn.x_f32      = xb;
         as_attn.q_buf      = lay_ptr(lay, LBUF_ACT_QUANT);
@@ -2694,6 +3180,9 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
             (ctx->params.enable_fused_ops != 0U) &&
 #if !ASMIE_ARCH_ARM_CORTEX_M
             !lay->has_mla &&
+            !is_deltanet &&
+            !has_wo_gate &&
+            (ll == NULL) &&
 #endif
             (cfg->norm_type == ASMIE_NORM_RMS || cfg->norm_type == ASMIE_NORM_SUBLN) &&
             asmie_tensor_is_valid(&lw->attn_norm_w) &&
@@ -2730,10 +3219,21 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
         prof_end(prof, &ctx->op_profile.norm, ps);
 #endif
 
-        float *q_vec = (float *)lay_ptr(lay, LBUF_Q);
-        float *k_vec = (float *)lay_ptr(lay, LBUF_K);
-        float *v_vec = (float *)lay_ptr(lay, LBUF_V);
+        float *q_vec    = (float *)lay_ptr(lay, LBUF_Q);
+        float *k_vec    = (float *)lay_ptr(lay, LBUF_K);
+        float *v_vec    = (float *)lay_ptr(lay, LBUF_V);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        float *attn_out = (float *)lay_ptr(lay, LBUF_ATTN_OUT);
+        uint32_t o_in_dim = lay->n_heads * lay->v_head_dim;
 
+        if (is_deltanet) {
+            ps = prof_begin(prof);
+            st = run_deltanet_attn(ctx, lay, lw, dn_idx, &as_attn, ll,
+                                   q_vec, k_vec, v_vec, attn_out);
+            dn_idx++;
+            if (st != ASMIE_OK) return st;
+        } else {
+#endif
 #if !ASMIE_ARCH_ARM_CORTEX_M
         if (lay->has_mla && asmie_tensor_is_valid(&lw->wkv_a) &&
             asmie_tensor_is_valid(&lw->wkv_b)) {
@@ -2792,7 +3292,8 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
             prof_end(prof, &ctx->op_profile.qkv, ps);
 
             /* Decoupled RoPE on rotary suffix of Q heads and shared k_rope */
-            if (cfg->rope_mode != ASMIE_ROPE_NONE && qk_rope >= 2U) {
+            if (cfg->rope_mode != ASMIE_ROPE_NONE && qk_rope >= 2U &&
+                (lw->layer_flags & ASMIE_LAYER_FLAG_NOPE) == 0U) {
                 ps = prof_begin(prof);
                 asmie_rope_params_t rp;
                 rp.cos_row     = rope_cos_row;
@@ -2803,7 +3304,9 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                 rp.head_stride = qk_hd;
                 rp.mode        = (cfg->rope_mode == ASMIE_ROPE_NEOX) ? 1U : 0U;
                 rp.pos         = pos;
-                rp.freq_base   = lay->rope_freq_base;
+                rp.freq_base   = (lw->layer_rope_freq_base > 0.0f)
+                                     ? lw->layer_rope_freq_base
+                                     : lay->rope_freq_base;
                 rp.freq_scale  = lay->rope_freq_scale;
                 ctx->kops.rope_f32(q_vec + qk_nope, &rp);
 
@@ -2887,24 +3390,110 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                 }
             }
 #if !ASMIE_ARCH_ARM_CORTEX_M
+            if (ll && attached_lora) {
+                if (ll->wq_a && ll->wq_b &&
+                    lay->q_dim == attached_lora->hidden_size && H == attached_lora->hidden_size) {
+                    lora_apply_delta(ctx, q_vec, xb, ll->wq_a, ll->wq_b, lay->q_dim, H);
+                }
+                if (ll->wk_a && ll->wk_b &&
+                    lay->kv_dim == attached_lora->kv_dim && H == attached_lora->hidden_size) {
+                    lora_apply_delta(ctx, k_vec, xb, ll->wk_a, ll->wk_b, lay->kv_dim, H);
+                }
+                if (ll->wv_a && ll->wv_b &&
+                    lay->v_dim == attached_lora->kv_dim && H == attached_lora->hidden_size) {
+                    lora_apply_delta(ctx, v_vec, xb, ll->wv_a, ll->wv_b, lay->v_dim, H);
+                }
+            }
             prof_end(prof, &ctx->op_profile.qkv, ps);
+
+            /* Per-head QK-Norm BEFORE RoPE (Qwen3 / Gemma-3) */
+            if ((lw->layer_flags & ASMIE_LAYER_FLAG_QK_NORM) != 0U ||
+                asmie_tensor_is_valid(&lw->q_norm_w) ||
+                asmie_tensor_is_valid(&lw->k_norm_w)) {
+                ps = prof_begin(prof);
+                asmie_norm_type_t qk_nt = (cfg->norm_type == ASMIE_NORM_RMS_GEMMA)
+                                              ? ASMIE_NORM_RMS_GEMMA
+                                              : ASMIE_NORM_RMS;
+                uint32_t h;
+                if (asmie_tensor_is_valid(&lw->q_norm_w)) {
+                    for (h = 0U; h < lay->n_heads; h++) {
+                        float *qh = q_vec + (size_t)h * (size_t)lay->head_dim;
+                        apply_norm_f32(ctx, lay, qh, qh, &lw->q_norm_w, NULL,
+                                       (size_t)lay->head_dim, qk_nt, lay->norm_eps);
+                    }
+                } else if ((lw->layer_flags & ASMIE_LAYER_FLAG_QK_NORM) != 0U) {
+                    for (h = 0U; h < lay->n_heads; h++) {
+                        apply_head_rmsnorm_unit(q_vec + (size_t)h * (size_t)lay->head_dim,
+                                                lay->head_dim, lay->norm_eps);
+                    }
+                }
+                if (asmie_tensor_is_valid(&lw->k_norm_w)) {
+                    for (h = 0U; h < lay->n_kv_heads; h++) {
+                        float *kh = k_vec + (size_t)h * (size_t)lay->head_dim;
+                        apply_norm_f32(ctx, lay, kh, kh, &lw->k_norm_w, NULL,
+                                       (size_t)lay->head_dim, qk_nt, lay->norm_eps);
+                    }
+                } else if ((lw->layer_flags & ASMIE_LAYER_FLAG_QK_NORM) != 0U) {
+                    for (h = 0U; h < lay->n_kv_heads; h++) {
+                        apply_head_rmsnorm_unit(k_vec + (size_t)h * (size_t)lay->head_dim,
+                                                lay->head_dim, lay->norm_eps);
+                    }
+                }
+                prof_end(prof, &ctx->op_profile.norm, ps);
+            }
 #endif
 
-            /* Apply RoPE to Q and K */
-            if (cfg->rope_mode != ASMIE_ROPE_NONE && lay->rot_dim >= 2U) {
+            /* Apply RoPE to Q and K (skipped on Llama-4 iRoPE NoPE layers!) */
+            if (cfg->rope_mode != ASMIE_ROPE_NONE && lay->rot_dim >= 2U
 #if !ASMIE_ARCH_ARM_CORTEX_M
+                && (lw->layer_flags & ASMIE_LAYER_FLAG_NOPE) == 0U
+#endif
+                ) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                const float *eff_cos = rope_cos_row;
+                const float *eff_sin = rope_sin_row;
+                float eff_rope_base  = lay->rope_freq_base;
                 ps = prof_begin(prof);
+                if (lw->layer_rope_freq_base > 0.0f) {
+                    eff_rope_base = lw->layer_rope_freq_base;
+                }
+                if (eff_rope_base != lay->rope_freq_base ||
+                    (eff_cos == NULL || (ctx->rope_cos == NULL && cs_buf_base != eff_rope_base))) {
+                    uint32_t half = lay->rot_dim / 2U;
+                    if (eff_rope_base == lay->rope_freq_base &&
+                        ctx->rope_cos && ctx->rope_sin && pos < lay->rope_table_len) {
+                        eff_cos = ctx->rope_cos + (size_t)pos * (size_t)half;
+                        eff_sin = ctx->rope_sin + (size_t)pos * (size_t)half;
+                    } else {
+                        float *cs_buf = (float *)lay_ptr(lay, LBUF_ROPE_CS);
+                        if (cs_buf) {
+                            if (cs_buf_base != eff_rope_base) {
+                                ctx_compute_rope_row(cs_buf, cs_buf + half, pos, lay->rot_dim,
+                                                     eff_rope_base, lay->rope_freq_scale);
+                                cs_buf_base = eff_rope_base;
+                            }
+                            eff_cos = cs_buf;
+                            eff_sin = cs_buf + half;
+                        }
+                    }
+                }
 #endif
                 asmie_rope_params_t rp;
+#if ASMIE_ARCH_ARM_CORTEX_M
                 rp.cos_row     = rope_cos_row;
                 rp.sin_row     = rope_sin_row;
+                rp.freq_base   = lay->rope_freq_base;
+#else
+                rp.cos_row     = eff_cos;
+                rp.sin_row     = eff_sin;
+                rp.freq_base   = eff_rope_base;
+#endif
                 rp.n_heads     = lay->n_heads;
                 rp.head_dim    = lay->head_dim;
                 rp.rot_dim     = lay->rot_dim;
                 rp.head_stride = lay->head_dim;
                 rp.mode        = (cfg->rope_mode == ASMIE_ROPE_NEOX) ? 1U : 0U;
                 rp.pos         = pos;
-                rp.freq_base   = lay->rope_freq_base;
                 rp.freq_scale  = lay->rope_freq_scale;
                 ctx->kops.rope_f32(q_vec, &rp);
 
@@ -2916,17 +3505,27 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
             }
         }
 
-        /* Append K, V into quantized / sink-ring KV cache */
+        /* Append K, V into quantized / sink-ring / TurboQuant 3-bit KV cache */
 #if !ASMIE_ARCH_ARM_CORTEX_M
         ps = prof_begin(prof);
 #endif
         if (uses_kv) {
-            st = asmie_kv_write_layer(&ctx->kv, &ctx->kops, l, phys_slot, k_vec, v_vec);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            if (use_tq) {
+                st = asmie_kv_write_layer_tq(&ctx->kv, l, phys_slot,
+                                             (uint64_t)ctx->turboquant_seed, k_vec, v_vec);
+            } else
+#endif
+            {
+                st = asmie_kv_write_layer(&ctx->kv, &ctx->kops, l, phys_slot, k_vec, v_vec);
+            }
             if (st != ASMIE_OK) return st;
         }
 
         /* Online-Tiled FlashAttention across query heads (O(v_head_dim) working SRAM!) */
+#if ASMIE_ARCH_ARM_CORTEX_M
         float *attn_out = (float *)lay_ptr(lay, LBUF_ATTN_OUT);
+#endif
         if (uses_kv) {
             attn_job_t aj;
             aj.kops           = &ctx->kops;
@@ -2940,6 +3539,24 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
             aj.q              = q_vec;
             aj.attn_out       = attn_out;
             aj.single_scratch = (float *)lay_ptr(lay, LBUF_ATTN_SCRATCH);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            {
+                uint32_t eff_win = 0U;
+                if (lw->layer_sliding_window > 0U) {
+                    eff_win = lw->layer_sliding_window;
+                } else if ((lw->layer_flags & ASMIE_LAYER_FLAG_SLIDING_WINDOW) != 0U &&
+                           cfg->sliding_window > 0U) {
+                    eff_win = cfg->sliding_window;
+                } else if (cfg->sliding_window > 0U &&
+                           cfg->arch != ASMIE_ARCH_GEMMA3 &&
+                           cfg->arch != ASMIE_ARCH_LLAMA4) {
+                    eff_win = cfg->sliding_window;
+                }
+                aj.sliding_window = eff_win;
+                aj.tq_seed        = (uint64_t)ctx->turboquant_seed;
+                aj.use_tq         = use_tq;
+            }
+#endif
 
 #if !ASMIE_NO_THREADS
             if (ctx->tp && lay->n_heads >= 2U) {
@@ -2950,9 +3567,34 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                 attn_head_worker(0U, 1U, 0U, (size_t)lay->n_heads, &aj);
             }
         }
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        } /* end standard/MLA attention vs Gated DeltaNet */
+#endif
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        /* Optional attention output sigmoid gate (wo_gate * xb -> attn_out *= sigmoid(gate)) */
+        if (has_wo_gate) {
+            act_state_t as_gate;
+            as_gate.x_f32      = xb;
+            as_gate.q_buf      = lay_ptr(lay, LBUF_ACT_QUANT);
+            as_gate.has_q8_0   = 0;
+            as_gate.has_q8_k   = 0;
+            as_gate.has_tq_lut = 0;
+            /* LBUF_Q is dead after attention and sized >= o_in_dim when lay->has_attn_gate */
+            st = dispatch_matvec(ctx, q_vec, &lw->wo_gate, &as_gate,
+                                 (size_t)o_in_dim, (size_t)H);
+            if (st != ASMIE_OK) return st;
+            uint32_t gi;
+            for (gi = 0U; gi < o_in_dim; gi++) {
+                attn_out[gi] *= frontier_sigmoidf(q_vec[gi]);
+            }
+        }
+#endif
 
         /* Optional BitNet SubLN before Wo */
+#if ASMIE_ARCH_ARM_CORTEX_M
         uint32_t o_in_dim = lay->n_heads * lay->v_head_dim;
+#endif
         act_state_t as_o;
         as_o.x_f32      = attn_out;
         as_o.q_buf      = lay_ptr(lay, LBUF_ACT_QUANT);
@@ -2962,6 +3604,9 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
 
         if (asmie_tensor_is_valid(&lw->attn_sub_norm_w)) {
             if (ctx->params.enable_fused_ops != 0U &&
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                !(ll && ll->wo_a && ll->wo_b) &&
+#endif
                 dtype_uses_q8_0_act(lw->wo.dtype, (size_t)o_in_dim) &&
                 lw->attn_sub_norm_w.dtype == ASMIE_DTYPE_F32 &&
                 lw->attn_sub_norm_w.data &&
@@ -2984,6 +3629,12 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
         st = dispatch_matvec(ctx, xb, &lw->wo, &as_o, (size_t)H, (size_t)o_in_dim);
         if (st != ASMIE_OK) return st;
         add_bias_if_valid(ctx, xb, &lw->bo, (size_t)H);
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        if (ll && attached_lora && ll->wo_a && ll->wo_b &&
+            H == attached_lora->hidden_size && o_in_dim == attached_lora->hidden_size) {
+            lora_apply_delta(ctx, xb, attn_out, ll->wo_a, ll->wo_b, H, o_in_dim);
+        }
+#endif
         ctx->kops.vec_add_f32(x, x, xb, (size_t)H);
 #if !ASMIE_ARCH_ARM_CORTEX_M
         prof_end(prof, &ctx->op_profile.attn, ps);
@@ -3006,6 +3657,9 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
 
         int can_fuse_ffn_norm =
             !is_moe_layer &&
+#if !ASMIE_ARCH_ARM_CORTEX_M
+            (ll == NULL) &&
+#endif
             (ctx->params.enable_fused_ops != 0U) &&
             (cfg->norm_type == ASMIE_NORM_RMS || cfg->norm_type == ASMIE_NORM_SUBLN) &&
             asmie_tensor_is_valid(&lw->ffn_norm_w) &&
@@ -3098,7 +3752,7 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                 as_ex.has_tq_lut = 0;
                 st = run_dense_ffn(ctx, lay, &ex->w_gate, &ex->w_up, &ex->w_down,
                                    NULL, NULL, NULL, NULL,
-                                   &as_ex, exp_out, exp_ffn, H);
+                                   &as_ex, exp_out, exp_ffn, H, NULL);
                 if (st != ASMIE_OK) return st;
                 ctx->kops.vec_fma_scale_f32(moe_acc, exp_out, (size_t)H, top_val[ki]);
             }
@@ -3117,7 +3771,7 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                     as_ex.has_tq_lut = 0;
                     st = run_dense_ffn(ctx, lay, &ex->w_gate, &ex->w_up, &ex->w_down,
                                        NULL, NULL, NULL, NULL,
-                                       &as_ex, exp_out, sh_ffn, H);
+                                       &as_ex, exp_out, sh_ffn, H, NULL);
                     if (st != ASMIE_OK) return st;
                     ctx->kops.vec_add_f32(moe_acc, moe_acc, exp_out, (size_t)H);
                 }
@@ -3134,7 +3788,11 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
                                &lw->ffn_sub_norm_w,
                                &as_ffn, ffn_out,
                                (cfg->intermediate_size > 0U) ? cfg->intermediate_size : lay->ffn_dim,
-                               H);
+                               H
+#if !ASMIE_ARCH_ARM_CORTEX_M
+                               , ll
+#endif
+                               );
             if (st != ASMIE_OK) return st;
             ctx->kops.vec_add_f32(x, x, ffn_out, (size_t)H);
         }
@@ -3239,6 +3897,31 @@ asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
 
     return ASMIE_OK;
 }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+asmie_status_t asmie_forward_token_range(asmie_ctx_t *ctx,
+                                         int32_t token_id,
+                                         uint32_t pos,
+                                         uint32_t n_layers_limit,
+                                         int compute_logits,
+                                         float **logits_out) {
+    return forward_token_internal(ctx, token_id, NULL, pos,
+                                  n_layers_limit, compute_logits, logits_out);
+}
+
+asmie_status_t asmie_forward_hidden_range(asmie_ctx_t *ctx,
+                                          const float *emb_vec,
+                                          uint32_t pos,
+                                          uint32_t n_layers_limit,
+                                          int compute_logits,
+                                          float **logits_out) {
+    if (!emb_vec) {
+        return ASMIE_ERR_INVALID_ARG;
+    }
+    return forward_token_internal(ctx, 0, emb_vec, pos,
+                                  n_layers_limit, compute_logits, logits_out);
+}
+#endif
 
 asmie_status_t asmie_eval_token(asmie_ctx_t *ctx,
                                 int32_t token_id,
@@ -3477,7 +4160,13 @@ static int can_use_batch_prefill(const asmie_ctx_t *ctx,
     if (lay->max_batch_tokens <= 1U || !lay->batch_x) {
         return 0;
     }
-    if (lay->has_mla || lay->has_moe || lay->has_ssm) {
+    if (lay->has_mla || lay->has_moe || lay->has_ssm ||
+        lay->has_deltanet || lay->has_frontier_attn) {
+        return 0;
+    }
+    if (ctx->attached_lora != NULL ||
+        (ctx->params.flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U ||
+        cfg->sliding_window > 0U) {
         return 0;
     }
     if ((cfg->flags & ASMIE_MODEL_FLAG_STREAM_LAYERS) != 0U) {
@@ -3712,6 +4401,9 @@ asmie_status_t asmie_eval_batch(asmie_ctx_t *ctx,
                     aj.q              = qt;
                     aj.attn_out       = ot;
                     aj.single_scratch = (float *)lay_ptr(lay, LBUF_ATTN_SCRATCH);
+                    aj.sliding_window = 0U;
+                    aj.tq_seed        = 0U;
+                    aj.use_tq         = 0;
 #if !ASMIE_NO_THREADS
                     if (ctx->tp && lay->n_heads >= 2U) {
                         asmie_parallel_for(ctx->tp, (size_t)lay->n_heads, 1U, attn_head_worker, &aj);

@@ -1,18 +1,18 @@
-# ASMIE v0.3.0 Examples Suite: Mainstream & Production Use Cases
+# ASMIE v0.4.0 Examples Suite: Mainstream & Frontier Production Use Cases
 
-A comprehensive, **100% auto-testable**, zero-external-dependency suite of **22 production-grade examples** spanning the entire compute spectrum: **sub-2 KB SRAM / sub-3 KB Flash Nano-MCUs** (`ASMIE-NANO`), **Cellular IoT NB-IoT/LTE-M/RedCap AT-command modems**, **deterministic FreeRTOS/Zephyr CAN-FD/BLE/Modbus industrial edge nodes**, **multi-turn agentic ReAct tool-calling with hash-chained cryptographic receipts**, **offline hybrid RAG (Int8 vectors + BM25 + RRF)**, **multi-tenant adapter routing with zeroization barriers**, **edge-to-cloud hybrid speculative escalation**, **drop-in OpenAI + Ollama + Kubernetes sidecar**, standalone assembly tensor kernels, hardened OpenAI HTTP/SSE & MCP stdio servers, 671B+ out-of-core streaming, concurrent C++17/20 workers, zero-pip Python agents, and browser/Node.js WebAssembly SIMD128 (WASM32 + WASM64 Memory64).
+A comprehensive, **100% auto-testable**, zero-external-dependency suite of **28 production-grade examples** spanning the entire compute and 2026 frontier spectrum: **sub-2 KB SRAM / sub-3 KB Flash Nano-MCUs** (`ASMIE-NANO`), **Cellular IoT NB-IoT/LTE-M/RedCap AT-command modems**, **deterministic FreeRTOS/Zephyr CAN-FD/BLE/Modbus industrial edge nodes**, **Qwen3-Next 3:1 Gated DeltaNet hybrids & OCP MXFP4**, **ICLR 2026 TurboQuant / PolarQuant 3-bit FWHT KV compression**, **zero-malloc hot-swappable `.asml` LoRA serving**, **Radix prefix `ASPX` caching + training-free N-gram speculative decoding**, **100% offline Whisper Mel audio-to-LLM & SigLIP/ViT vision-language edge inspectors**, **multi-turn agentic ReAct tool-calling**, **offline hybrid RAG (Int8 vectors + BM25 + RRF)**, **multi-tenant adapter routing**, **edge-to-cloud hybrid speculative escalation**, **drop-in OpenAI + Ollama + Kubernetes sidecar**, standalone assembly tensor kernels, hardened OpenAI HTTP/SSE & MCP stdio servers, 671B+ out-of-core streaming, concurrent C++17/20 workers, zero-pip Python agents, and browser/Node.js WebAssembly SIMD128 (WASM32 + WASM64 Memory64).
 
 Every C99 and C++17/20 example compiles cleanly with `-Wall -Wextra -Werror -pedantic -Wshadow` (and brutal GCC `-fanalyzer` + `cppcheck --max-configs=1`), runs leak-free under Valgrind, ASan, UBSan, and TSan, and supports `--help` plus non-interactive / `--selftest` flags.
 
 ---
 
-## Quick Build & Run All 22 Examples
+## Quick Build & Run All 28 Examples
 
 ```bash
-# 1. Build libasmie.a, libasmie.so, and all C/C++ examples (01-10, 13-21)
+# 1. Build libasmie.a, libasmie.so, and all C/C++ examples (01-10, 13-21, 23-28)
 make examples
 
-# 2. Generate temporary 5-format micro-LLM test suite & run ALL 22 examples automatically
+# 2. Generate temporary 5-format micro-LLM test suite & run ALL 28 examples automatically
 make test-examples
 ```
 
@@ -24,7 +24,7 @@ python3 tools/gen_test_models.py --out-dir /tmp/asmie_models
 
 ---
 
-## Complete Examples Catalog (22 Use Cases)
+## Complete Examples Catalog (28 Use Cases)
 
 | # | Use Case | Directory & File | Language | Key ASMIE Features Demonstrated | Quick Run Command |
 | :-: | :--- | :--- | :--- | :--- | :--- |
@@ -49,7 +49,13 @@ python3 tools/gen_test_models.py --out-dir /tmp/asmie_models
 | **19** | **Local Hybrid RAG (Int8 Vec + BM25 + RRF)** | [`19_local_rag_hybrid_search/local_rag.c`](19_local_rag_hybrid_search/local_rag.c) | C99 | 100% offline hybrid search & generation: real L2-normalized dense embeddings via `asmie_ctx_get_embedding()`, symmetric Int8 vector quantization (4x RAM compression), Okapi BM25 lexical scoring, Reciprocal Rank Fusion (k=60), and grounded cited generation | `./build/native/examples/local_rag --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
 | **20** | **Multi-Tenant Adapter Router & Zeroization** | [`20_multi_tenant_router/multi_tenant_router.c`](20_multi_tenant_router/multi_tenant_router.c) | C99 | Zero-copy shared immutable `const asmie_model_t *` across 4 domains (`code`, `legal`, `medical`, `iot`), per-tenant KV isolation, custom `asmie_logit_proc_cb` domain adapters, and forensic `asmie_ctx_zeroize()` barrier proving 0 leaked bytes across tenants | `./build/native/examples/multi_tenant_router --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
 | **21** | **Edge-to-Cloud Hybrid Speculative + HMAC** | [`21_edge_cloud_hybrid/edge_cloud_hybrid.c`](21_edge_cloud_hybrid/edge_cloud_hybrid.c) | C99 | Shannon entropy & logit-margin local triage handling routine queries 100% offline in `< 5 ms`, escalating uncertain queries with speculative draft tokens + constant-time verified HMAC-SHA256 receipts & lossless cloud batch verification | `./build/native/examples/edge_cloud_hybrid --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
-| **22** | **OpenAI + Ollama + Kubernetes Sidecar** | [`22_ollama_openai_sidecar/asmie_sidecar.py`](22_ollama_openai_sidecar/asmie_sidecar.py) | Python 3 (stdlib) | Zero-pip unified HTTP/1.1 production sidecar serving OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), Ollama (`/api/tags`, `/api/generate`, `/api/chat`, `/api/show`, `/api/version`), and K8s/Ops (`/healthz`, `/readyz`, `/metrics` Prometheus) | `python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
+| **22** | **OpenAI + Ollama + Kubernetes Sidecar** | [`22_ollama_openai_sidecar/asmie_sidecar.py`](22_ollama_openai_sidecar/asmie_sidecar.py) | Python 3 (stdlib) | Zero-pip unified HTTP/1.1 production sidecar serving OpenAI (`/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`), Ollama (`/api/tags`, `/api/generate`, `/api/chat`, `/api/show`, `/api/version`), and K8s/Ops (`/healthz`, `/readyz`, `/metrics` Prometheus) with `--kv-type turboquant` & `--lora` support | `python3 examples/22_ollama_openai_sidecar/asmie_sidecar.py --model /tmp/asmie_models/tiny_llama_f32.asmie --selftest` |
+| **23** | **Qwen3-Next 3:1 Gated DeltaNet & MXFP4** | [`23_gated_deltanet_hybrid/deltanet_hybrid.c`](23_gated_deltanet_hybrid/deltanet_hybrid.c) | C99 | Live 3:1 Gated DeltaNet (`ASMIE_LAYER_GATED_DELTANET`) + QK-Norm/NoPE/Output-Gate/Sliding-Window Attention hybrid (`ASMIE_ARCH_QWEN3_NEXT`), OCP MXFP4 (17 B / 32 weights) GEMV verification, O(1) recurrent state memory audit, AVX2/NEON vs portable parity & zeroization | `./build/native/examples/deltanet_hybrid --selftest` |
+| **24** | **ICLR 2026 TurboQuant 3-Bit KV Cache** | [`24_turboquant_kv_longctx/turboquant_kv.c`](24_turboquant_kv_longctx/turboquant_kv.c) | C99 | Orthonormal FWHT (`asmie_fwht_f32`) norm/inner-product/involution audit, 3-bit Lloyd-Max KV packing (`10.24x` compression at `d=128`), and end-to-end FP32 vs I8 vs TurboQuant 3-bit (`ASMIE_CTX_FLAG_TURBOQUANT_KV`) memory, cosine fidelity & throughput table | `./build/native/examples/turboquant_kv --selftest` |
+| **25** | **Hot-Swappable `.asml` LoRA Serving** | [`25_hot_swap_lora_serving/lora_hotswap.c`](25_hot_swap_lora_serving/lora_hotswap.c) | C99 | Zero-malloc runtime `.asml` LoRA adapter export/load with SHA-256 pinning & 1-byte tamper rejection, sub-microsecond hot-swapping across 3 tenants on ONE frozen base model, `0.000e+00` bit-identical detached baseline recovery & dimension guards | `./build/native/examples/lora_hotswap --selftest` |
+| **26** | **Radix Prefix Cache (`ASPX`) & N-Gram Spec** | [`26_radix_prefix_cache_ngram/prefix_ngram_fast.c`](26_radix_prefix_cache_ngram/prefix_ngram_fast.c) | C99 | Zero-malloc `ASPX` KV + recurrent state snapshot/restore (`asmie_ctx_prefix_save`/`restore`) with CRC32 tamper rejection & `0.000e+00` bit-exact prefill skip, paired with training-free `asmie_generate_speculative_ngram()` lossless speculative decoding | `./build/native/examples/prefix_ngram_fast --selftest` |
+| **27** | **Offline Voice / Whisper Mel Audio-to-LLM** | [`27_offline_voice_whisper_edge/voice_mel_edge.c`](27_offline_voice_whisper_edge/voice_mel_edge.c) | C99 | 100% offline audio pipeline (0 external DSP libs): 16 kHz PCM16 -> 80-bin Whisper Log-Mel spectrogram (`asmie_audio_mel_spectrogram_pcm16`), cross-modal projector (`asmie_linear_project_f32`), direct `asmie_eval_embedding()`, and constrained JSON/ENUM voice intent | `./build/native/examples/voice_mel_edge --selftest` |
+| **28** | **Offline Edge Vision Inspector (SigLIP VLM)** | [`28_edge_vision_siglip_vlm/vision_vlm_edge.c`](28_edge_vision_siglip_vlm/vision_vlm_edge.c) | C99 | 100% offline VLM industrial PCB inspector (0 OpenCV/PNG deps): RGB888 -> `asmie_vision_patch_embed()` (bilinear resize, SigLIP norm, patchify, 2D pos-embed, LayerNorm), `asmie_linear_project_f32()`, direct `asmie_eval_embedding()`, and constrained JSON/ENUM inspection verdict | `./build/native/examples/vision_vlm_edge --selftest` |
 
 ---
 
@@ -69,6 +75,26 @@ gcc -std=c99 -O3 -Wall -Wextra -Werror -pedantic -Wshadow \
 g++ -std=c++20 -O3 -Wall -Wextra -Werror -pedantic -Wshadow \
     -Iinclude -Ibindings/cpp examples/10_cpp_raii_concurrent/concurrent_workers.cpp \
     build/native/libasmie.a -lm -lpthread -o concurrent_workers
+```
+
+### Frontier 2026 Examples (`Examples 23-28`)
+
+```bash
+# Qwen3-Next 3:1 Gated DeltaNet Hybrid + OCP MXFP4
+./build/native/examples/deltanet_hybrid --selftest
+
+# ICLR 2026 TurboQuant 3-Bit FWHT KV-Cache Compression (FP32 vs I8 vs 3-bit)
+./build/native/examples/turboquant_kv --selftest
+
+# Zero-Malloc Runtime Hot-Swappable .asml LoRA Serving (3 tenants on 1 base model)
+./build/native/examples/lora_hotswap --selftest
+
+# Radix Prefix ASPX Snapshot/Restore + Training-Free N-Gram Speculative Decoding
+./build/native/examples/prefix_ngram_fast --selftest
+
+# 100% Offline Audio-to-LLM (Whisper Mel) & Vision-Language (SigLIP) Edge Pipelines
+./build/native/examples/voice_mel_edge --selftest
+./build/native/examples/vision_vlm_edge --selftest
 ```
 
 ### Cellular IoT Modem AT-Command Interactive Session (`Example 15`)

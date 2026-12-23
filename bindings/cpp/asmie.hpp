@@ -1,5 +1,5 @@
 /*
- * ASMIE - Assembly Inference Engine (v0.3.0)
+ * ASMIE - Assembly Inference Engine (v0.4.0)
  * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17/C++20 RAII Wrapper
  *
  * Usage:
@@ -199,6 +199,7 @@ inline asmie_sandbox_status_t sandbox_lock(const SandboxConfig &cfg = SandboxCon
 
 /* Forward declarations */
 class Model;
+class Lora;
 
 /* ============================================================================
  * 2. Zero-Malloc Constrained Decoding Grammar (JSON / ENUM FSM)
@@ -326,6 +327,11 @@ public:
     ContextParams &profile(bool enabled = true) noexcept {
         if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_PROFILE; }
         else         { raw_.flags &= ~ASMIE_CTX_FLAG_PROFILE; }
+        return *this;
+    }
+    ContextParams &turboquant_kv(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_TURBOQUANT_KV; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_TURBOQUANT_KV; }
         return *this;
     }
     ContextParams &speculative_mode(asmie_spec_mode_t mode, uint32_t draft_k = 4U) noexcept {
@@ -755,6 +761,86 @@ public:
         return collected;
     }
 
+    inline void attach_lora(const Lora &lora);
+
+    void detach_lora() {
+        ensure_valid();
+        asmie_ctx_detach_lora(ctx_);
+    }
+
+    size_t prefix_size() const {
+        ensure_valid();
+        return asmie_ctx_prefix_size(ctx_);
+    }
+
+    std::vector<uint8_t> prefix_save() const {
+        ensure_valid();
+        const size_t cap = asmie_ctx_prefix_size(ctx_);
+        if (cap == 0U) {
+            throw Error(ASMIE_ERR_STATE, "asmie_ctx_prefix_size returned 0");
+        }
+        std::vector<uint8_t> buf(cap);
+        size_t written = 0U;
+        check_status(asmie_ctx_prefix_save(ctx_, buf.data(), buf.size(), &written),
+                     "asmie_ctx_prefix_save");
+        buf.resize(written);
+        return buf;
+    }
+
+    void prefix_restore(const std::vector<uint8_t> &blob) {
+        ensure_valid();
+        check_status(asmie_ctx_prefix_restore(ctx_, blob.data(), blob.size()),
+                     "asmie_ctx_prefix_restore");
+    }
+
+    std::vector<float> eval_embedding(const std::vector<float> &emb_vec, uint32_t pos) {
+        ensure_valid();
+        if (emb_vec.empty() || emb_vec.size() > UINT32_MAX) {
+            throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Context::eval_embedding: invalid dim");
+        }
+        const uint32_t vocab = ctx_->model ? ctx_->model->cfg.vocab_size : 0U;
+        std::vector<float> logits(vocab);
+        check_status(asmie_eval_embedding(ctx_,
+                                          emb_vec.data(),
+                                          static_cast<uint32_t>(emb_vec.size()),
+                                          pos,
+                                          logits.data()),
+                     "asmie_eval_embedding");
+        return logits;
+    }
+
+    asmie_spec_stats_t generate_speculative_ngram(
+        const std::vector<int32_t> &prompt_tokens,
+        uint32_t max_new_tokens,
+        uint32_t ngram_len = 3U,
+        uint32_t draft_k = 4U,
+        const GenParams &params = GenParams(),
+        TokenCallback on_token = {}) {
+        ensure_valid();
+        asmie_spec_stats_t stats{};
+        CallbackBridge bridge{on_token ? &on_token : nullptr, nullptr, nullptr};
+        const asmie_token_cb cb = on_token ? &Context::trampoline : nullptr;
+        void *cb_ctx = on_token ? static_cast<void *>(&bridge) : nullptr;
+        const int32_t dummy_tok = 0;
+        const int32_t *prompt_ptr = prompt_tokens.empty() ? &dummy_tok : prompt_tokens.data();
+        const asmie_status_t st = asmie_generate_speculative_ngram(
+            ctx_,
+            prompt_ptr,
+            prompt_tokens.size(),
+            max_new_tokens,
+            ngram_len,
+            draft_k,
+            &params.raw().sampler,
+            cb,
+            cb_ctx,
+            &stats);
+        if (bridge.exc) {
+            std::rethrow_exception(bridge.exc);
+        }
+        check_status(st, "asmie_generate_speculative_ngram");
+        return stats;
+    }
+
 private:
     struct CallbackBridge {
         TokenCallback     *user_cb;
@@ -1024,6 +1110,273 @@ private:
     asmie_nano_ctx_t     ctx_{};
     bool                 valid_ = false;
 };
+
+/* ============================================================================
+ * 7. ASMIE v0.4.0 Frontier & Multimodal Edge Wrappers
+ * ============================================================================ */
+
+inline std::string_view frontier_backend_name() noexcept {
+    const char *s = asmie_frontier_backend_name();
+    return s ? std::string_view(s) : std::string_view("unknown");
+}
+
+inline void fwht_inplace(std::vector<float> &x, uint64_t seed = 0U) {
+    if (x.empty() || x.size() > UINT32_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::fwht_inplace: invalid length");
+    }
+    check_status(asmie_fwht_f32(x.data(), static_cast<uint32_t>(x.size()), seed),
+                 "asmie_fwht_f32");
+}
+
+inline uint32_t turboquant_packed_bytes(uint32_t d) noexcept {
+    return asmie_turboquant_packed_bytes(d);
+}
+
+inline std::vector<uint8_t> turboquant_pack_3bit(const std::vector<float> &src_rotated) {
+    if (src_rotated.empty() || src_rotated.size() > UINT32_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::turboquant_pack_3bit: invalid dim");
+    }
+    const uint32_t d = static_cast<uint32_t>(src_rotated.size());
+    std::vector<uint8_t> dst(asmie_turboquant_packed_bytes(d));
+    check_status(asmie_turboquant_pack_3bit(dst.data(), src_rotated.data(), d),
+                 "asmie_turboquant_pack_3bit");
+    return dst;
+}
+
+inline float turboquant_dot_3bit(const std::vector<float> &q_rotated,
+                                 const std::vector<uint8_t> &k_packed) {
+    if (q_rotated.empty() || q_rotated.size() > UINT32_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::turboquant_dot_3bit: invalid dim");
+    }
+    return asmie_turboquant_dot_3bit(q_rotated.data(),
+                                     k_packed.data(),
+                                     static_cast<uint32_t>(q_rotated.size()));
+}
+
+inline std::vector<float> turboquant_unpack_3bit(const std::vector<uint8_t> &src_packed,
+                                                 uint32_t d) {
+    std::vector<float> dst(d);
+    check_status(asmie_turboquant_unpack_3bit(dst.data(), src_packed.data(), d),
+                 "asmie_turboquant_unpack_3bit");
+    return dst;
+}
+
+inline std::vector<uint8_t> quantize_row_mxfp4(const std::vector<float> &src) {
+    const size_t n_blocks = (src.size() + ASMIE_QK_MXFP4 - 1U) / ASMIE_QK_MXFP4;
+    std::vector<uint8_t> dst(n_blocks * sizeof(asmie_block_mxfp4_t));
+    asmie_quantize_row_mxfp4(dst.data(), src.data(), src.size());
+    return dst;
+}
+
+inline std::vector<float> dequantize_row_mxfp4(const std::vector<uint8_t> &src_mxfp4, size_t n) {
+    std::vector<float> dst(n);
+    asmie_dequantize_row_mxfp4(dst.data(), src_mxfp4.data(), n);
+    return dst;
+}
+
+inline float vec_dot_mxfp4_f32(const std::vector<uint8_t> &w_mxfp4,
+                               const std::vector<float> &x) noexcept {
+    return asmie_vec_dot_mxfp4_f32(w_mxfp4.data(), x.data(), x.size());
+}
+
+inline std::vector<float> gemv_mxfp4_f32(const std::vector<uint8_t> &w_mxfp4,
+                                         const std::vector<float> &x,
+                                         size_t m) {
+    std::vector<float> y(m);
+    asmie_gemv_mxfp4_f32(y.data(), w_mxfp4.data(), x.data(), m, x.size());
+    return y;
+}
+
+inline std::vector<float> deltanet_step(std::vector<float> &state,
+                                        const std::vector<float> &q,
+                                        const std::vector<float> &k,
+                                        const std::vector<float> &v,
+                                        float alpha,
+                                        float beta,
+                                        uint32_t d_k,
+                                        uint32_t d_v,
+                                        const std::vector<float> *gate = nullptr) {
+    std::vector<float> out(d_v);
+    check_status(asmie_deltanet_step_f32(out.data(),
+                                         state.data(),
+                                         q.data(),
+                                         k.data(),
+                                         v.data(),
+                                         gate ? gate->data() : nullptr,
+                                         alpha,
+                                         beta,
+                                         d_k,
+                                         d_v),
+                 "asmie_deltanet_step_f32");
+    return out;
+}
+
+class Lora {
+public:
+    Lora() = default;
+    ~Lora() { reset(); }
+
+    Lora(const Lora &) = delete;
+    Lora &operator=(const Lora &) = delete;
+
+    Lora(Lora &&other) noexcept : lora_(std::move(other.lora_)), loaded_(other.loaded_) {
+        other.loaded_ = false;
+    }
+
+    Lora &operator=(Lora &&other) noexcept {
+        if (this != &other) {
+            reset();
+            lora_         = std::move(other.lora_);
+            loaded_       = other.loaded_;
+            other.loaded_ = false;
+        }
+        return *this;
+    }
+
+#if !ASMIE_FREESTANDING
+    static Lora load_file(const std::string &path,
+                          const std::array<uint8_t, 32> *expected_sha256 = nullptr) {
+        Lora l;
+        l.lora_ = std::make_unique<asmie_lora_t>();
+        check_status(asmie_lora_load_file(l.lora_.get(),
+                                          path.c_str(),
+                                          expected_sha256 ? expected_sha256->data() : nullptr),
+                     "asmie_lora_load_file");
+        l.loaded_ = true;
+        return l;
+    }
+
+    void export_file(const std::string &path,
+                     uint32_t flags = ASMIE_LORA_FLAG_HAS_SHA256) const {
+        ensure_loaded();
+        check_status(asmie_lora_export_file(lora_.get(), path.c_str(), flags),
+                     "asmie_lora_export_file");
+    }
+#endif
+
+    void reset() noexcept {
+        if (loaded_ && lora_) {
+            asmie_lora_free(lora_.get());
+        }
+        lora_.reset();
+        loaded_ = false;
+    }
+
+    explicit operator bool() const noexcept { return loaded_ && static_cast<bool>(lora_); }
+    const asmie_lora_t *raw() const noexcept { return lora_.get(); }
+    uint32_t rank() const { ensure_loaded(); return lora_->rank; }
+    uint32_t n_layers() const { ensure_loaded(); return lora_->n_layers; }
+
+private:
+    void ensure_loaded() const {
+        if (!loaded_ || !lora_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::Lora is not loaded");
+        }
+    }
+
+    std::unique_ptr<asmie_lora_t> lora_;
+    bool                          loaded_ = false;
+};
+
+inline void Context::attach_lora(const Lora &lora) {
+    ensure_valid();
+    if (!lora) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::Context::attach_lora: adapter not loaded");
+    }
+    check_status(asmie_ctx_attach_lora(ctx_, lora.raw()), "asmie_ctx_attach_lora");
+}
+
+inline uint32_t audio_mel_frames(size_t n_samples, const asmie_mel_config_t &cfg) noexcept {
+    return asmie_audio_mel_frames(n_samples, &cfg);
+}
+
+inline std::vector<float> audio_mel_spectrogram(const std::vector<float> &pcm_f32,
+                                                const asmie_mel_config_t &cfg,
+                                                uint32_t *out_frames = nullptr) {
+    const uint32_t frames = asmie_audio_mel_frames(pcm_f32.size(), &cfg);
+    if (frames == 0U) {
+        if (out_frames) { *out_frames = 0U; }
+        return {};
+    }
+    std::vector<float> out(static_cast<size_t>(frames) * cfg.n_mels);
+    uint32_t written = 0U;
+    check_status(asmie_audio_mel_spectrogram(out.data(),
+                                             out.size(),
+                                             pcm_f32.data(),
+                                             pcm_f32.size(),
+                                             &cfg,
+                                             &written),
+                 "asmie_audio_mel_spectrogram");
+    if (out_frames) { *out_frames = written; }
+    out.resize(static_cast<size_t>(written) * cfg.n_mels);
+    return out;
+}
+
+inline std::vector<float> audio_mel_spectrogram_pcm16(const std::vector<int16_t> &pcm16,
+                                                      const asmie_mel_config_t &cfg,
+                                                      uint32_t *out_frames = nullptr) {
+    const uint32_t frames = asmie_audio_mel_frames(pcm16.size(), &cfg);
+    if (frames == 0U) {
+        if (out_frames) { *out_frames = 0U; }
+        return {};
+    }
+    std::vector<float> out(static_cast<size_t>(frames) * cfg.n_mels);
+    uint32_t written = 0U;
+    check_status(asmie_audio_mel_spectrogram_pcm16(out.data(),
+                                                   out.size(),
+                                                   pcm16.data(),
+                                                   pcm16.size(),
+                                                   &cfg,
+                                                   &written),
+                 "asmie_audio_mel_spectrogram_pcm16");
+    if (out_frames) { *out_frames = written; }
+    out.resize(static_cast<size_t>(written) * cfg.n_mels);
+    return out;
+}
+
+inline std::vector<float> vision_patch_embed(const std::vector<uint8_t> &rgb888,
+                                             uint32_t src_w,
+                                             uint32_t src_h,
+                                             const asmie_vision_config_t &cfg,
+                                             const std::vector<float> &proj_w,
+                                             const std::vector<float> *proj_b = nullptr,
+                                             uint32_t *out_n_patches = nullptr) {
+    const uint32_t n_patches =
+        (cfg.patch_size > 0U) ? ((cfg.width / cfg.patch_size) * (cfg.height / cfg.patch_size)) : 0U;
+    std::vector<float> out(static_cast<size_t>(n_patches) * cfg.embed_dim);
+    uint32_t written = 0U;
+    check_status(asmie_vision_patch_embed(out.data(),
+                                          out.size(),
+                                          rgb888.data(),
+                                          src_w,
+                                          src_h,
+                                          &cfg,
+                                          proj_w.data(),
+                                          proj_b ? proj_b->data() : nullptr,
+                                          &written),
+                 "asmie_vision_patch_embed");
+    if (out_n_patches) { *out_n_patches = written; }
+    out.resize(static_cast<size_t>(written) * cfg.embed_dim);
+    return out;
+}
+
+inline std::vector<float> linear_project(const std::vector<float> &in,
+                                         const std::vector<float> &weight,
+                                         uint32_t n_tokens,
+                                         uint32_t in_dim,
+                                         uint32_t out_dim,
+                                         const std::vector<float> *bias = nullptr) {
+    std::vector<float> out(static_cast<size_t>(n_tokens) * out_dim);
+    check_status(asmie_linear_project_f32(out.data(),
+                                          in.data(),
+                                          weight.data(),
+                                          bias ? bias->data() : nullptr,
+                                          n_tokens,
+                                          in_dim,
+                                          out_dim),
+                 "asmie_linear_project_f32");
+    return out;
+}
 
 } /* namespace asmie */
 

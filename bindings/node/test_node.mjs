@@ -19,15 +19,31 @@ import {
   AsmieClient,
   AsmieError,
   VERSION,
+  audioMelFrames,
+  audioMelSpectrogram,
+  audioMelSpectrogramPcm16,
   buildTq158Lut,
+  deltanetStepF32,
+  dequantizeRowMxfp4,
   f16ToF32,
   f32ToF16,
+  frontierBackendName,
+  fwhtF32,
+  gemvMxfp4F32,
+  linearProjectF32,
   loadWasmKernels,
+  quantizeRowMxfp4,
   quantizeRowQ4_0,
   quantizeRowQ8_0,
   resolveCliPath,
   supportsWasm64,
   supportsWasmSimd128,
+  turboquantDot3Bit,
+  turboquantPack3Bit,
+  turboquantPackedBytes,
+  turboquantUnpack3Bit,
+  vecDotMxfp4F32,
+  visionPatchEmbed,
 } from "./asmie.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -471,6 +487,199 @@ async function runTests() {
       assert.equal(nb.tokens, 16);
       assert.ok(nb.gemv_calls > 0);
       assert.match(nb.token_hash, /^0x[0-9A-F]{8}$/);
+    });
+
+    await check("v0.4.0 Frontier primitives: FWHT, TurboQuant 3-bit, OCP MXFP4, Gated DeltaNet", async () => {
+      assert.ok(frontierBackendName().includes("frontier"));
+      const rng = makeRng(20260400);
+
+      // 1. FWHT orthonormal involution
+      const d = 128;
+      const orig = new Float32Array(d);
+      for (let i = 0; i < d; i++) orig[i] = rng() * 2.0;
+      const rot = orig.slice();
+      fwhtF32(rot, 0xa51e0400n);
+      let n0 = 0;
+      let n1 = 0;
+      for (let i = 0; i < d; i++) {
+        n0 += orig[i] * orig[i];
+        n1 += rot[i] * rot[i];
+      }
+      assert.ok(Math.abs(n0 - n1) < 1e-3, `FWHT norm drift: ${n0} vs ${n1}`);
+      const inv = rot.slice();
+      fwhtF32(inv, 0xa51e0400n);
+      assert.ok(maxAbsDiff(inv, orig) < 1e-4, `FWHT involution err=${maxAbsDiff(inv, orig)}`);
+
+      // 2. TurboQuant 3-bit packing (>10x compression vs FP32) + dot fidelity
+      assert.equal(turboquantPackedBytes(d), 2 + Math.floor((d * 3 + 7) / 8));
+      const kOrig = new Float32Array(d);
+      const qOrig = new Float32Array(d);
+      for (let i = 0; i < d; i++) {
+        kOrig[i] = rng();
+        qOrig[i] = rng();
+      }
+      const kRot = fwhtF32(kOrig.slice(), 0x1234n);
+      const qRot = fwhtF32(qOrig.slice(), 0x1234n);
+      const packed = turboquantPack3Bit(kRot);
+      assert.equal(packed.byteLength, 50); // 512 B FP32 -> 50 B (10.24x compression!)
+      const unpacked = turboquantUnpack3Bit(packed, d);
+      const dotTq = turboquantDot3Bit(qRot, packed, d);
+      let dotUnpack = 0;
+      let dotExact = 0;
+      for (let i = 0; i < d; i++) {
+        dotUnpack += qRot[i] * unpacked[i];
+        dotExact += qOrig[i] * kOrig[i];
+      }
+      assert.ok(Math.abs(dotTq - dotUnpack) < 1e-4, `TQ dot vs unpack err=${Math.abs(dotTq - dotUnpack)}`);
+      assert.ok(Math.abs(dotTq - dotExact) < 2.5, `TQ dot vs exact=${dotTq} vs ${dotExact}`);
+
+      // 3. OCP MXFP4 quantize/dequantize + vecDot + GEMV
+      const m = 8;
+      const k = 64;
+      const wF32 = new Float32Array(m * k);
+      const xF32 = new Float32Array(k);
+      for (let i = 0; i < m * k; i++) wF32[i] = rng() * 3.0;
+      for (let i = 0; i < k; i++) xF32[i] = rng();
+      const rowBytes = (k / 32) * 17;
+      const wMx = new Uint8Array(m * rowBytes);
+      const wDeq = new Float32Array(m * k);
+      for (let r = 0; r < m; r++) {
+        const qb = quantizeRowMxfp4(wF32.subarray(r * k, (r + 1) * k));
+        wMx.set(qb, r * rowBytes);
+        wDeq.set(dequantizeRowMxfp4(qb, k), r * k);
+      }
+      const dotRow0 = vecDotMxfp4F32(wMx.subarray(0, rowBytes), xF32, k);
+      let refRow0 = 0;
+      for (let c = 0; c < k; c++) refRow0 += wDeq[c] * xF32[c];
+      assert.ok(Math.abs(dotRow0 - refRow0) < 1e-4);
+      const yMx = gemvMxfp4F32(wMx, xF32, m, k);
+      assert.ok(Math.abs(yMx[0] - dotRow0) < 1e-5);
+
+      // 4. Gated DeltaNet recurrent step
+      const dK = 16;
+      const dV = 16;
+      const state = new Float32Array(dK * dV);
+      const q = new Float32Array(dK).fill(0.25);
+      const kv = new Float32Array(dK).fill(0.5);
+      const vv = new Float32Array(dV).fill(1.0);
+      const gate = new Float32Array(dV).fill(1.5);
+      const dnOut = deltanetStepF32(state, q, kv, vv, gate, 0.9, 0.5, dK, dV);
+      assert.equal(dnOut.length, dV);
+      assert.ok(dnOut.every((v) => Number.isFinite(v) && v > 0));
+    });
+
+    await check("v0.4.0 Multimodal primitives: Audio Mel + Vision Patch Embed + Projector", async () => {
+      // 1. Whisper 80-bin Log-Mel Spectrogram (F32 & PCM16)
+      const melCfg = { sampleRate: 16000, nFft: 256, hopLength: 160, nMels: 40 };
+      const nSamples = 1600;
+      const framesExp = audioMelFrames(nSamples, melCfg);
+      assert.equal(framesExp, 9);
+      const pcmF32 = new Float32Array(nSamples);
+      const pcm16 = new Int16Array(nSamples);
+      for (let i = 0; i < nSamples; i++) {
+        const s = 0.5 * Math.sin((2.0 * Math.PI * 440.0 * i) / 16000.0);
+        pcm16[i] = Math.round(s * 32767);
+        pcmF32[i] = pcm16[i] / 32768.0;
+      }
+      const mel1 = audioMelSpectrogram(pcmF32, melCfg);
+      const mel2 = audioMelSpectrogramPcm16(pcm16, melCfg);
+      assert.equal(mel1.frames, framesExp);
+      assert.equal(mel1.data.length, framesExp * 40);
+      assert.ok(maxAbsDiff(mel1.data, mel2.data) < 1e-5);
+
+      // 2. Vision RGB888 patch embedding + cross-modal linear projector
+      const visCfg = { width: 16, height: 16, patchSize: 8, embedDim: 16 };
+      const rgb = new Uint8Array(24 * 24 * 3);
+      for (let i = 0; i < rgb.length; i++) rgb[i] = (i * 37) & 0xff;
+      const projW = new Float32Array(16 * (8 * 8 * 3)).fill(0.01);
+      const vis = visionPatchEmbed(rgb, 24, 24, visCfg, projW, null);
+      assert.equal(vis.nPatches, 4);
+      assert.equal(vis.data.length, 64);
+      assert.ok(vis.data.every((v) => Number.isFinite(v)));
+
+      const xProjW = new Float32Array(8 * 16).fill(0.05);
+      const xProjB = new Float32Array(8).fill(0.1);
+      const projected = linearProjectF32(vis.data, xProjW, xProjB, vis.nPatches, 16, 8);
+      assert.equal(projected.length, 32);
+      assert.ok(projected.every((v) => Number.isFinite(v)));
+    });
+
+    await check("v0.4.0 CLI frontier modes: --kv-type turboquant, --spec-ngram, --prefix-save/load, --lora", async () => {
+      const ref = await client.generate({
+        model: f32Model,
+        prompt: "Hi Hi Hi",
+        maxTokens: 10,
+        temperature: 0,
+        seed: 42,
+      });
+
+      const tq = await client.generate({
+        model: f32Model,
+        prompt: "Hi Hi Hi",
+        maxTokens: 10,
+        temperature: 0,
+        seed: 42,
+        turboquantKv: true,
+      });
+      assert.equal(tq.tokens_generated, 10);
+      assert.equal(tq.kv_type, "turboquant");
+
+      const ng = await client.specNgram({
+        model: f32Model,
+        prompt: "Hi Hi Hi",
+        maxTokens: 10,
+        temperature: 0,
+        seed: 42,
+      });
+      assert.equal(ng.output, ref.output);
+
+      const prefixPath = path.join(tmpDir, "prefix.aspx");
+      const saved = await client.prefixSave({
+        model: f32Model,
+        prompt: "Hi",
+        prefixSave: prefixPath,
+        maxTokens: 0,
+        temperature: 0,
+        seed: 42,
+      });
+      assert.ok(fs.existsSync(prefixPath) && fs.statSync(prefixPath).size > 0);
+      assert.ok((saved.prefix_saved_bytes ?? 0) > 0);
+      const restored = await client.prefixRestore({
+        model: f32Model,
+        prompt: "Hi",
+        prefixLoad: prefixPath,
+        maxTokens: 6,
+        temperature: 0,
+        seed: 42,
+      });
+      assert.ok(restored.tokens_generated > 0);
+
+      // Export a real .asml LoRA adapter via tools/convert_to_asmie.py and test --lora + --lora-sha256
+      const loraPath = path.join(tmpDir, "adapter.asml");
+      execFileSync(
+        "python3",
+        [
+          path.join(REPO_ROOT, "tools/convert_to_asmie.py"),
+          f32Model,
+          "--export-lora",
+          loraPath,
+          "--lora-rank",
+          "4",
+          "--lora-alpha",
+          "8.0",
+        ],
+        { stdio: "pipe" }
+      );
+      const loraRes = await client.lora({
+        model: f32Model,
+        lora: loraPath,
+        prompt: "Hi",
+        maxTokens: 8,
+        temperature: 0,
+        seed: 42,
+      });
+      assert.equal(loraRes.lora_attached, true);
+      assert.equal(loraRes.tokens_generated, 8);
     });
 
     console.log(`\n[DONE] ASMIE Node/Bun SDK (${runtimeLabel}): ${passed} test suites PASSED!`);

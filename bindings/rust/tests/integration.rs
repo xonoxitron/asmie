@@ -7,9 +7,13 @@ use std::thread;
 use asmie::ffi;
 use asmie::nano;
 use asmie::{
-    check_isa, cpu_info, ct_memeq, detect_isa, hmac_sha256, isa_name, secure_zero, sha256_hex,
-    version, AlignedSram, Context, ContextParams, GenParams, Grammar, LoadOptions, Model,
-    NanoContext, NanoError, NanoModel, OwnedNanoContext, OwnedNanoModel, Status,
+    audio_mel_frames, audio_mel_spectrogram, audio_mel_spectrogram_pcm16, check_isa, cpu_info,
+    ct_memeq, deltanet_step_f32, dequantize_row_mxfp4, detect_isa, frontier_backend_name,
+    fwht_f32, gemv_mxfp4_f32, hmac_sha256, isa_name, linear_project_f32, quantize_row_mxfp4,
+    secure_zero, sha256_hex, turboquant_dot_3bit, turboquant_pack_3bit, turboquant_packed_bytes,
+    turboquant_unpack_3bit, vec_dot_mxfp4_f32, version, vision_patch_embed, AlignedSram, Context,
+    ContextParams, GenParams, Grammar, LoadOptions, Lora, LoraLayerMatrices, MelConfig, Model,
+    NanoContext, NanoError, NanoModel, OwnedNanoContext, OwnedNanoModel, Status, VisionConfig,
 };
 
 struct TempDir(PathBuf);
@@ -58,7 +62,7 @@ fn gen_test_models(dir: &Path) -> PathBuf {
 
 #[test]
 fn test_platform_isa_and_crypto() {
-    assert_eq!(version(), "0.3.0");
+    assert_eq!(version(), "0.4.0");
     let isa = detect_isa();
     assert_ne!(isa & ffi::ASMIE_ISA_PORTABLE, 0);
     assert!(check_isa(ffi::ASMIE_ISA_PORTABLE).is_ok());
@@ -327,4 +331,233 @@ fn test_nano_zero_float_2kb_sram_and_drop_zeroization() {
     let mut owned_ctx = OwnedNanoContext::new(&owned_model).expect("OwnedNanoContext::new");
     let first_owned = owned_ctx.forward_argmax(1).expect("owned forward_argmax");
     assert_eq!(first_owned, seq[0]);
+}
+
+#[test]
+fn test_frontier_primitives_and_multimodal() {
+    assert!(!frontier_backend_name().is_empty());
+
+    // 1. FWHT orthonormal involution
+    let d = 128usize;
+    let orig: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.37 + 0.1).sin()).collect();
+    let mut rot = orig.clone();
+    fwht_f32(&mut rot, 0xA51E_0400).expect("fwht forward");
+    let mut inv = rot.clone();
+    fwht_f32(&mut inv, 0xA51E_0400).expect("fwht inverse");
+    for (a, b) in inv.iter().zip(orig.iter()) {
+        assert!((a - b).abs() < 1e-4, "fwht involution diff: {a} vs {b}");
+    }
+
+    // 2. TurboQuant 3-bit packing (>10x compression vs FP32) + dot + unpack
+    assert_eq!(turboquant_packed_bytes(d as u32), 50);
+    let packed = turboquant_pack_3bit(&rot).expect("turboquant_pack_3bit");
+    assert_eq!(packed.len(), 50);
+    let unpacked = turboquant_unpack_3bit(&packed, d).expect("turboquant_unpack_3bit");
+    let dot_tq = turboquant_dot_3bit(&rot, &packed);
+    let dot_unpack: f32 = rot.iter().zip(unpacked.iter()).map(|(a, b)| a * b).sum();
+    assert!(
+        (dot_tq - dot_unpack).abs() < 1e-3,
+        "turboquant dot diff: {dot_tq} vs {dot_unpack}"
+    );
+
+    // 3. OCP MXFP4 quantize / dequantize / vec_dot / gemv
+    let m = 8usize;
+    let k = 64usize;
+    let w_f32: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.19).cos() * 2.5).collect();
+    let x_f32: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.23).sin()).collect();
+    let row_bytes = (k / 32) * 17;
+    let mut w_mx = Vec::with_capacity(m * row_bytes);
+    let mut w_deq = Vec::with_capacity(m * k);
+    for r in 0..m {
+        let qb = quantize_row_mxfp4(&w_f32[r * k..(r + 1) * k]).expect("quantize_row_mxfp4");
+        let dq = dequantize_row_mxfp4(&qb, k).expect("dequantize_row_mxfp4");
+        w_mx.extend_from_slice(&qb);
+        w_deq.extend_from_slice(&dq);
+    }
+    let dot0 = vec_dot_mxfp4_f32(&w_mx[..row_bytes], &x_f32);
+    let ref0: f32 = w_deq[..k].iter().zip(x_f32.iter()).map(|(a, b)| a * b).sum();
+    assert!((dot0 - ref0).abs() < 1e-3, "mxfp4 dot diff: {dot0} vs {ref0}");
+    let y_mx = gemv_mxfp4_f32(&w_mx, &x_f32, m).expect("gemv_mxfp4_f32");
+    assert_eq!(y_mx.len(), m);
+    assert!((y_mx[0] - dot0).abs() < 1e-4);
+
+    // 4. Gated DeltaNet recurrent step
+    let d_k = 16usize;
+    let d_v = 16usize;
+    let mut state = vec![0.0f32; d_k * d_v];
+    let q = vec![0.25f32; d_k];
+    let kv = vec![0.5f32; d_k];
+    let vv = vec![1.0f32; d_v];
+    let gate = vec![1.5f32; d_v];
+    let dn_out =
+        deltanet_step_f32(&mut state, &q, &kv, &vv, Some(&gate), 0.9, 0.5).expect("deltanet");
+    assert_eq!(dn_out.len(), d_v);
+    assert!(dn_out.iter().all(|v| v.is_finite() && *v > 0.0));
+
+    // 5. Multimodal Audio Mel (F32 + PCM16) + Vision Patch Embed + Linear Projector
+    let mel_cfg = MelConfig {
+        sample_rate: 16000,
+        n_fft: 256,
+        hop_length: 160,
+        n_mels: 40,
+        f_min: 0.0,
+        f_max: 0.0,
+    };
+    let n_samples = 1600usize;
+    let exp_frames = audio_mel_frames(n_samples, &mel_cfg);
+    assert!(exp_frames > 0);
+    let pcm16: Vec<i16> = (0..n_samples)
+        .map(|i| {
+            let s = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16000.0).sin();
+            (s * 32767.0) as i16
+        })
+        .collect();
+    let pcm_f32: Vec<f32> = pcm16.iter().map(|&s| (s as f32) / 32768.0).collect();
+    let (mel1, f1) = audio_mel_spectrogram(&pcm_f32, &mel_cfg).expect("mel f32");
+    let (mel2, f2) = audio_mel_spectrogram_pcm16(&pcm16, &mel_cfg).expect("mel pcm16");
+    assert_eq!(f1, exp_frames);
+    assert_eq!(f2, exp_frames);
+    for (a, b) in mel1.iter().zip(mel2.iter()) {
+        assert!((a - b).abs() < 1e-5, "mel f32 vs pcm16 diff: {a} vs {b}");
+    }
+
+    let vis_cfg = VisionConfig {
+        width: 16,
+        height: 16,
+        patch_size: 8,
+        embed_dim: 16,
+        mean: [0.5, 0.5, 0.5],
+        std: [0.5, 0.5, 0.5],
+    };
+    let rgb: Vec<u8> = (0..24 * 24 * 3).map(|i| ((i * 37) & 0xff) as u8).collect();
+    let proj_w = vec![0.01f32; 16 * (8 * 8 * 3)];
+    let (patches, n_patches) =
+        vision_patch_embed(&rgb, 24, 24, &vis_cfg, &proj_w, None).expect("vision_patch_embed");
+    assert_eq!(n_patches, 4);
+    assert_eq!(patches.len(), 64);
+
+    let x_w = vec![0.05f32; 8 * 16];
+    let x_b = vec![0.1f32; 8];
+    let projected =
+        linear_project_f32(&patches, &x_w, Some(&x_b), n_patches, 16, 8).expect("linear_project");
+    assert_eq!(projected.len(), 32);
+    assert!(projected.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_frontier_runtime_lora_prefix_spec_ngram_and_eval_embedding() {
+    let tmp = TempDir::new("asmie_rust_v04");
+    let models = gen_test_models(tmp.path());
+    let model_path = models.join("tiny_llama_f32.asmie");
+
+    let m = Model::load_file(&model_path, &LoadOptions::new()).expect("load f32 model");
+    let cfg = *m.config();
+    let mut ctx = Context::new(&m, &ContextParams::new().n_threads(1)).expect("create ctx");
+
+    // 1. Hot-swappable LoRA (.asml export/load/SHA-256 verify/scoped with_lora)
+    let rank = 4u32;
+    let kv_dim = if cfg.n_kv_heads * cfg.head_dim > 0 {
+        cfg.n_kv_heads * cfg.head_dim
+    } else {
+        cfg.hidden_size
+    };
+    let mut layers = Vec::with_capacity(cfg.n_layers as usize);
+    for l in 0..cfg.n_layers {
+        let a: Vec<f32> = (0..(rank * cfg.hidden_size) as usize)
+            .map(|i| 0.05 * ((i % 7) as f32 - 3.0))
+            .collect();
+        let b: Vec<f32> = (0..(cfg.hidden_size * rank) as usize)
+            .map(|i| 0.05 * (((i + l as usize) % 5) as f32 - 2.0))
+            .collect();
+        layers.push(LoraLayerMatrices {
+            wq_a: Some(a.clone()),
+            wq_b: Some(b.clone()),
+            wo_a: Some(a),
+            wo_b: Some(b),
+            ..Default::default()
+        });
+    }
+    let lora = Lora::new(
+        rank,
+        8.0,
+        cfg.hidden_size,
+        kv_dim,
+        cfg.intermediate_size,
+        layers,
+    )
+    .expect("Lora::new");
+    let lora_path = tmp.path().join("adapter.asml");
+    lora.export_file(&lora_path, ffi::ASMIE_LORA_FLAG_HAS_SHA256)
+        .expect("Lora::export_file");
+    let loaded = Lora::load_file(&lora_path, None).expect("Lora::load_file");
+    assert_eq!(loaded.rank(), rank);
+    let digest = loaded.sha256();
+    let _verified = Lora::load_file(&lora_path, Some(&digest)).expect("Lora::load_file pinned");
+
+    let toks = m.tokenize("Hi", true).expect("tokenize");
+    let base_logits = ctx.eval_token(toks[0], 0).expect("eval base");
+    ctx.reset_kv();
+    let lora_logits = ctx
+        .with_lora(&loaded, |c| c.eval_token(toks[0], 0).expect("eval lora"))
+        .expect("with_lora");
+    let max_diff = base_logits
+        .iter()
+        .zip(lora_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_diff > 1e-6, "LoRA must alter logits, max_diff={max_diff}");
+
+    // 2. Radix Prefix Save / Restore bit-exact replay + CRC32 tamper rejection
+    ctx.reset_kv();
+    let _ = ctx.eval_batch(&toks, 0).expect("eval_batch");
+    let snap = ctx.prefix_save().expect("prefix_save");
+    assert!(!snap.is_empty());
+    let next_ref = ctx
+        .eval_token(*toks.last().unwrap(), toks.len() as u32)
+        .expect("eval next ref");
+
+    ctx.reset_kv();
+    ctx.prefix_restore(&snap).expect("prefix_restore");
+    let next_restored = ctx
+        .eval_token(*toks.last().unwrap(), toks.len() as u32)
+        .expect("eval next restored");
+    assert_eq!(next_ref, next_restored);
+
+    let mut bad_snap = snap.clone();
+    let last_idx = bad_snap.len() - 1;
+    bad_snap[last_idx] ^= 0xFF;
+    assert!(ctx.prefix_restore(&bad_snap).is_err());
+
+    // 3. Training-free N-gram speculative decoding exact greedy parity
+    let prompt_toks = m.tokenize("Hi Hi Hi", true).expect("tokenize ngram");
+    ctx.reset_kv();
+    let ref_text = ctx
+        .generate_text(
+            "Hi Hi Hi",
+            &GenParams::new().max_new_tokens(10).temperature(0.0).seed(42),
+            None,
+        )
+        .expect("ref gen");
+    ctx.reset_kv();
+    let (spec_text, stats) = ctx
+        .generate_speculative_ngram(
+            &prompt_toks,
+            10,
+            2,
+            4,
+            &GenParams::new().temperature(0.0).seed(42),
+            |_, _| true,
+        )
+        .expect("speculative ngram");
+    assert_eq!(spec_text, ref_text);
+    assert!(stats.total_generated > 0 && stats.verify_steps > 0);
+
+    // 4. Multimodal eval_embedding + TurboQuant 3-bit KV context
+    let mut tq_ctx = Context::new(&m, &ContextParams::new().n_threads(1).turboquant_kv(true))
+        .expect("create TurboQuant KV ctx");
+    let emb_vec: Vec<f32> = (0..cfg.hidden_size as usize)
+        .map(|i| 0.1 * ((i % 5) as f32 - 2.0))
+        .collect();
+    let emb_logits = tq_ctx.eval_embedding(&emb_vec, 0).expect("eval_embedding");
+    assert_eq!(emb_logits.len(), cfg.vocab_size as usize);
 }

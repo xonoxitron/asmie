@@ -90,24 +90,28 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native examples
 
-      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1/0.2/0.3 symbol visibility
+      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1/0.2/0.3/0.4 symbol visibility
         run: |
           set -euo pipefail
           SHLIB="build/native/libasmie.so"
           CLI="build/native/asmie-cli"
 
           echo "=== Checking $SHLIB ==="
-          readelf -lW "$SHLIB" | grep -q "GNU_RELRO"
-          readelf -dW "$SHLIB" | grep -qE "BIND_NOW|NOW"
-          readelf -lW "$SHLIB" | awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }'
-          ! readelf -dW "$SHLIB" | grep -q "TEXTREL"
-          readelf -n "$SHLIB" | grep -qE "x86 feature:.*IBT.*SHSTK"
+          SHLIB_PHDR=$(readelf -lW "$SHLIB")
+          SHLIB_DYN=$(readelf -dW "$SHLIB")
+          SHLIB_NOTE=$(readelf -n "$SHLIB")
+          grep -q "GNU_RELRO" <<< "$SHLIB_PHDR"
+          grep -qE "BIND_NOW|NOW" <<< "$SHLIB_DYN"
+          awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }' <<< "$SHLIB_PHDR"
+          ! grep -q "TEXTREL" <<< "$SHLIB_DYN"
+          grep -qE "x86 feature:.*IBT.*SHSTK" <<< "$SHLIB_NOTE"
 
-          # Verify chained ASMIE_0.1 + ASMIE_0.2 + ASMIE_0.3 symbol version tags & zero non-ASMIE_API leaks
-          nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.1$'
-          nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.2$'
-          nm -D --defined-only "$SHLIB" | grep -qE ' A ASMIE_0\.3$'
-          LEAKS=$(nm -D --defined-only "$SHLIB" | awk '$2 != "A" {print $3}' | grep -Ev '^asmie_|^_' || true)
+          # Verify chained ASMIE_0.1..0.4 symbol version tags (114 symbols) & zero non-ASMIE_API leaks
+          NM_OUT=$(nm -D --defined-only "$SHLIB")
+          for ver in 0.1 0.2 0.3 0.4; do
+            grep -qE " A ASMIE_${ver//./\\.}$" <<< "$NM_OUT"
+          done
+          LEAKS=$(awk '$2 != "A" {print $3}' <<< "$NM_OUT" | grep -Ev '^asmie_|^_' || true)
           if [ -n "$LEAKS" ]; then
             echo "ERROR: Unexpected exported symbols in $SHLIB:"
             echo "$LEAKS"
@@ -115,15 +119,19 @@ jobs:
           fi
 
           echo "=== Checking $CLI ==="
-          readelf -h "$CLI" | grep -qE "Type:[[:space:]]+DYN"
-          readelf -lW "$CLI" | grep -q "GNU_RELRO"
-          readelf -dW "$CLI" | grep -qE "BIND_NOW|NOW"
-          readelf -lW "$CLI" | awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }'
-          ! readelf -dW "$CLI" | grep -q "TEXTREL"
-          readelf -n "$CLI" | grep -qE "x86 feature:.*IBT.*SHSTK"
-          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1/0.2/0.3 symbol visibility checks PASSED!"
+          CLI_HDR=$(readelf -h "$CLI")
+          CLI_PHDR=$(readelf -lW "$CLI")
+          CLI_DYN=$(readelf -dW "$CLI")
+          CLI_NOTE=$(readelf -n "$CLI")
+          grep -qE "Type:[[:space:]]+DYN" <<< "$CLI_HDR"
+          grep -q "GNU_RELRO" <<< "$CLI_PHDR"
+          grep -qE "BIND_NOW|NOW" <<< "$CLI_DYN"
+          awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }' <<< "$CLI_PHDR"
+          ! grep -q "TEXTREL" <<< "$CLI_DYN"
+          grep -qE "x86 feature:.*IBT.*SHSTK" <<< "$CLI_NOTE"
+          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1..0.4 symbol visibility checks PASSED!"
 
-      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, nano, fuzzers, parity & CLI
+      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, nano, frontier, fuzzers, parity & CLI
         run: |
           set -euo pipefail
           make PROFILE=native test
@@ -139,10 +147,13 @@ jobs:
           if [ -x build/native/tests/test_nano ]; then
             $VG build/native/tests/test_nano
           fi
+          if [ -x build/native/tests/test_frontier ]; then
+            $VG build/native/tests/test_frontier
+          fi
           $VG build/native/asmie-cli --host-features --json
           $VG build/native/asmie-cli --nano-bench --json
 
-      - name: Verify OpenAI HTTP/SSE, MCP stdio, Nano-MCU, RAG, Multi-Tenant & Hybrid Edge-Cloud security gates
+      - name: Verify OpenAI HTTP/SSE, MCP, Nano-MCU, RAG, Multi-Tenant, Hybrid, LoRA, TurboQuant & Multimodal gates
         run: |
           set -euo pipefail
           TMPD=$(mktemp -d)
@@ -159,7 +170,9 @@ jobs:
           if [ -x build/native/examples/structured_json ]; then
             $VG build/native/examples/structured_json --model "$TMPD/tiny_llama_f32.asmie"
           fi
-          for ex in modem_at_llm nano_mcu_edge rtos_edge_node agent_tool_calling; do
+          for ex in modem_at_llm nano_mcu_edge rtos_edge_node agent_tool_calling \
+                    deltanet_hybrid turboquant_kv lora_hotswap prefix_ngram_fast \
+                    voice_mel_edge vision_vlm_edge; do
             if [ -x "build/native/examples/$ex" ]; then
               $VG "build/native/examples/$ex" --selftest
             fi

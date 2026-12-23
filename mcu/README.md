@@ -1,8 +1,8 @@
 # ASMIE Bare-Metal Microcontroller (MCU) & ASMIE-NANO Firmware
 
-> **Zero OS. Zero libc. Zero `malloc`. Real multi-layer Transformer LLM inference straight out of Flash XIP across two bare-metal tiers:**
-> - **ASMIE-NANO (Zero-Float Integer Engine, `v0.3.0`)**: **`2,896-2,956 B` (`< 3 KB`) Flash `.text`**, **`1,528 B` (`< 2 KB`) total SRAM**, **`0 B` `libgcc`**, **`0` floats**, **`2,416 B` XIP `ASMN` model**, live-verified bit-exact (`hash=0x3031887E`) across QEMU **Cortex-M0+ (`microbit`)**, **8 KB SRAM Cortex-M3 (`lm3s811evb`)**, **Cortex-M4 DSP (`mps2-an386`)**, and x86-64 host simulation!
-> - **ASMIE Full-Float MCU Engine**: **`19,304 B` (`18.85 KB`) Cortex-M4F** / **`24,388 B` (`23.82 KB`) Cortex-M0+** Flash `.text`, **`14,576 B` (`< 16 KB`) total SRAM**, **`42,480 B` XIP `.asmie` v1 model** with StreamingLLM sink-ring INT8 KV cache, live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4, Cortex-M4F, and 16 KB SRAM BBC `microbit`!
+> **Zero OS. Zero libc. Zero `malloc`. Real multi-layer Transformer LLM inference straight out of Flash XIP across two bare-metal tiers (`ASMIE v0.4.0`, verified `0 B` `.text` and SRAM regression across all 6 ELFs):**
+> - **ASMIE-NANO (Zero-Float Integer Engine, `v0.4.0`)**: **`2,896-2,956 B` (`< 3 KB`) Flash `.text`**, **`1,528 B` (`< 2 KB`) total SRAM**, **`0 B` `libgcc`**, **`0` floats**, **`2,416 B` XIP `ASMN` model**, live-verified bit-exact (`hash=0x3031887E`) across QEMU **Cortex-M0+ (`microbit`)**, **8 KB SRAM Cortex-M3 (`lm3s811evb`)**, **Cortex-M4 DSP (`mps2-an386`)**, and x86-64 host simulation!
+> - **ASMIE Full-Float MCU Engine (`v0.4.0`)**: **`19,304 B` (`18.85 KB`) Cortex-M4F** / **`24,388 B` (`23.82 KB`) Cortex-M0+** Flash `.text`, **`14,576 B` (`< 16 KB`) total SRAM**, **`42,480 B` XIP `.asmie` v1 model** with StreamingLLM sink-ring INT8 KV cache, live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4, Cortex-M4F, and 16 KB SRAM BBC `microbit`!
 
 ---
 
@@ -18,7 +18,7 @@ Measured on `build/mcu/asmie_nano_cm0plus.elf`, `build/mcu/asmie_nano_cm3_8k.elf
 | **Total ELF `.text` (Flash)** | **`2,956 B` (`2.89 KB`)** | **`2,896 B` (`2.83 KB`)** | **`2,952 B` (`2.88 KB`)** | **`< 3,072 B` PASS** |
 | **Engine `.rodata` (Flash)** | `232 B` | `184 B` | `180 B` | 65B sin + 16B exp2 LUT |
 | **XIP Model (`.rodata.asmie_model`)** | `2,416 B` (`2.36 KB`) | `2,416 B` (`2.36 KB`) | `2,416 B` (`2.36 KB`) | **0 B weight RAM (XIP)** |
-| **Total Flash Image (`.bin`)** | **`5,668 B` (`5.54 KB`)** | **`5,560 B` (`5.43 KB`)** | **`5,612 B` (`5.48 KB`)** | Fits in 8-16 KB Flash! |
+| **Total Flash Image (`.bin`)** | **`5,672 B` (`5.54 KB`)** | **`5,560 B` (`5.43 KB`)** | **`5,620 B` (`5.49 KB`)** | Fits in 8-16 KB Flash! |
 | **Static SRAM `.data`** | **`0 B`** | **`0 B`** | **`0 B`** | Zero init copy |
 | **Static SRAM `.bss`** | **`1,528 B` (`1.49 KB`)** | **`1,528 B` (`1.49 KB`)** | **`1,528 B` (`1.49 KB`)** | **`< 2,048 B` PASS** |
 | **Free SRAM Headroom (on 2 KB MCU)** | `520 B` (of 2 KB) | `6,664 B` (of 8 KB LM3S811) | `64,008 B` (of 64 KB) | Link-time `ASSERT` |
@@ -49,9 +49,9 @@ Measured on `build/mcu/asmie_cm4f.elf`, `build/mcu/asmie_cm4.elf`, and `build/mc
 | **Active ASMIE Backend** | `arm-cortex-m4f-dsp` (`0x07000000`) | `arm-cortex-m4-dsp` (`0x03000000`) | `arm-cortex-m0plus-thumb1` (`0x01000000`) | Auto-detected |
 | **`.isr_vector` (Flash)** | `64 B` | `64 B` | `64 B` | Vector table @ `0x08000000` |
 | **Engine `.text` (Flash)** | **`19,304 B` (`18.85 KB`)** | **`21,032 B` (`20.54 KB`)** | **`24,388 B` (`23.82 KB`)** *(incl. 4.0 KB `libgcc` soft-float)* | **`< 24 KB` PASS** |
-| **Engine `.rodata` (Flash)** | `720 B` | `716 B` | `888 B` | Constants & UART strings |
+| **Engine `.rodata` (Flash)** | `744 B` | `740 B` | `916 B` | Constants & UART strings |
 | **XIP Model (`.rodata.asmie_model`)** | `42,480 B` (`41.48 KB`) | `42,480 B` (`41.48 KB`) | `42,480 B` (`41.48 KB`) | **0 B weight RAM (Flash XIP)** |
-| **Total Flash Image (`.bin`)** | `62,568 B` (`61.10 KB`) | `64,292 B` (`62.79 KB`) | `67,820 B` (`66.23 KB`) | Fits in 128-256 KB Flash |
+| **Total Flash Image (`.bin`)** | `62,600 B` (`61.13 KB`) | `64,324 B` (`62.82 KB`) | `67,860 B` (`66.27 KB`) | Fits in 128-256 KB Flash |
 | **Static SRAM `.data` / `.bss`** | **`0 B` / `14,576 B` (`14.23 KB`)** | **`0 B` / `14,576 B` (`14.23 KB`)** | **`0 B` / `14,576 B` (`14.23 KB`)** | **`< 16 KB` PASS** |
 | **Runtime Arena Peak (32-bit MCU)** | **`7,152 B` (`6.98 KB`)** / `7,680 B` | **`7,152 B` (`6.98 KB`)** / `7,680 B` | **`7,152 B` (`6.98 KB`)** / `7,680 B` | Static-liveness aliased |
 | **Live QEMU Bit-Exact Hash** | `0x055A04D5` (`mps2-an386`) | `0x055A04D5` (`mps2-an386`) | `0x055A04D5` (`microbit` 16 KB) | **3/3 PASS** |

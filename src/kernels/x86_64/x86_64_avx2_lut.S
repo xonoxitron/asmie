@@ -292,84 +292,214 @@ ASMIE_FUNC_END asmie_vec_dot_tq1_58_lut_avx2
 /* ============================================================================
  * 3. void asmie_gemv_tq1_58_lut_avx2(float *y, const void *w_tiles, const void *lut,
  *                                    size_t m, size_t k)
- *    Flagship 16-row x 128-col T-MAC register-LUT GEMV:
- *      14-insn inner loop (vpshufb + vpunpck + vpmaddubsw(ones_u8) + vpaddw),
- *      ZERO multipliers, ZERO cross-lane extracts inside loop!
- *    Safely handles non-multiple-of-16 tail rows without OOB stores.
+ *    Flagship 64-row (4-strip lockstep) T-MAC register-LUT GEMV:
+ *      - Loads each 64B LUT chunk ONCE across 4 x 16-row strips (4x LUT reuse!)
+ *      - Keeps all 8 x i16 accumulators (64 rows) in ymm0..ymm7 with ZERO spills
+ *        in the 16-group inner loop; accumulates FP32 tile totals on 32B-aligned
+ *        L1d-hot stack once per 8,192 MACs (16,384 FLOPs)!
+ *      - Clean 1-strip (16-row) and partial (<16-row) tails with zero OOB stores.
  * ============================================================================ */
+.macro _ASMIE_TQ_STRIP_BODY w_reg, acc_lo, acc_hi
+    vmovdqu     ymm12, ymmword ptr [\w_reg + ASMIE_OFF_TQ1_58_TILE_QS + r10]
+    vpand       ymm13, ymm12, ymm8
+    vpsrlw      ymm14, ymm12, 4
+    vpand       ymm14, ymm14, ymm8
+    vpshufb     ymm13, ymm10, ymm13
+    vpshufb     ymm14, ymm11, ymm14
+    vpunpcklbw  ymm12, ymm13, ymm14
+    vpunpckhbw  ymm15, ymm13, ymm14
+    vpmaddubsw  ymm12, ymm9,  ymm12
+    vpmaddubsw  ymm15, ymm9,  ymm15
+    vpaddw      \acc_lo, \acc_lo, ymm12
+    vpaddw      \acc_hi, \acc_hi, ymm15
+.endm
+
+.macro _ASMIE_TQ_COLLAPSE_TO_STK w_reg, lo_y, lo_x, hi_y, hi_x, stk_off
+    vextracti128 xmm12, \lo_y, 1
+    vpaddw      xmm12, \lo_x, xmm12
+    vpmovsxwd   ymm12, xmm12
+    vcvtdq2ps   ymm12, ymm12
+    vcvtph2ps   ymm13, xmmword ptr [\w_reg + ASMIE_OFF_TQ1_58_TILE_D +  0]
+    vmulps      ymm13, ymm13, ymm10
+    vmovups     ymm14, ymmword ptr [rsp + (\stk_off) +  0]
+    vfmadd231ps ymm14, ymm12, ymm13
+    vmovups     ymmword ptr [rsp + (\stk_off) +  0], ymm14
+
+    vextracti128 xmm12, \hi_y, 1
+    vpaddw      xmm12, \hi_x, xmm12
+    vpmovsxwd   ymm12, xmm12
+    vcvtdq2ps   ymm12, ymm12
+    vcvtph2ps   ymm13, xmmword ptr [\w_reg + ASMIE_OFF_TQ1_58_TILE_D + 16]
+    vmulps      ymm13, ymm13, ymm10
+    vmovups     ymm14, ymmword ptr [rsp + (\stk_off) + 32]
+    vfmadd231ps ymm14, ymm12, ymm13
+    vmovups     ymmword ptr [rsp + (\stk_off) + 32], ymm14
+.endm
+
 ASMIE_FUNC_HIDDEN asmie_gemv_tq1_58_lut_avx2
-    /* Local 64B buffer for partial tail tile (<16 rows) safe store */
-    ASMIE_X64_PROLOGUE 5, 2, 9, 1, 64       /* rbx, rbp; xmm0..xmm14 */
+    /* Local 256B buffer (16B aligned):
+     *   [rsp +   0..255] : 64 FP32 accumulators (4 strips x 16 rows) in 4-strip loop,
+     *                      also reused as 64B tail scratch buffer for partial <16 rows.
+     */
+    ASMIE_X64_PROLOGUE 5, 4, 10, 1, 256     /* rbx,rbp,r12,r13; xmm6..xmm15 */
 
     test        rcx, rcx
     jz          ASMIE_L(gv_tq_done)
 
     mov         r9, r8
-    shr         r9, 7                       /* nb = k / 128 */
-    vmovdqa     ymm4, ymmword ptr [rip + ASMIE_L(lut_mask_0f)]
-    vmovdqa     ymm5, ymmword ptr [rip + ASMIE_L(lut_ones_u8)]
+    shr         r9, 7                       /* r9 = nb = k / 128 */
+    test        r9, r9
+    jnz         ASMIE_L(gv_tq_nb_nz)
 
+    /* k < 128: zero y[0..m-1] cleanly */
+    xor         rax, rax
+ASMIE_L(gv_tq_zero_lp):
+    mov         dword ptr [rdi + rax*4], 0
+    inc         rax
+    cmp         rax, rcx
+    jb          ASMIE_L(gv_tq_zero_lp)
+    jmp         ASMIE_L(gv_tq_done)
+
+ASMIE_L(gv_tq_nb_nz):
+    mov         rbp, rdx                    /* rbp = lut_base */
+    imul        r8,  r9, ASMIE_SIZEOF_TILE_TQ1_58 /* r8 = strip_bytes = nb * 544 */
+
+    vmovdqa     ymm8, ymmword ptr [rip + ASMIE_L(lut_mask_0f)]
+    vmovdqa     ymm9, ymmword ptr [rip + ASMIE_L(lut_ones_u8)]
+
+    cmp         rcx, 64
+    jb          ASMIE_L(gv_tq_s1_chk)
+
+    /* ======== 4-STRIP (64-ROW) LOCKSTEP MAIN LOOP (4x LUT REUSE!) ======== */
 ASMIE_ALIGN_LOOP
-ASMIE_L(gv_tq_strip):
-    vxorps      ymm0, ymm0, ymm0            /* FP32 acc rows 0..7 */
-    vxorps      ymm1, ymm1, ymm1            /* FP32 acc rows 8..15 */
+ASMIE_L(gv_tq_s4_strip):
+    lea         rdx, [rsi + r8]             /* strip 1 */
+    lea         r12, [rdx + r8]             /* strip 2 */
+    lea         r13, [r12 + r8]             /* strip 3 */
 
-    mov         r8,  rdx                    /* r_lut = lut_base */
+    vxorps      ymm0, ymm0, ymm0
+    vmovups     ymmword ptr [rsp +   0], ymm0
+    vmovups     ymmword ptr [rsp +  32], ymm0
+    vmovups     ymmword ptr [rsp +  64], ymm0
+    vmovups     ymmword ptr [rsp +  96], ymm0
+    vmovups     ymmword ptr [rsp + 128], ymm0
+    vmovups     ymmword ptr [rsp + 160], ymm0
+    vmovups     ymmword ptr [rsp + 192], ymm0
+    vmovups     ymmword ptr [rsp + 224], ymm0
+
+    mov         rax, rbp                    /* lut_cur */
     mov         rbx, r9                     /* b_rem = nb */
-    test        rbx, rbx
-    jz          ASMIE_L(gv_tq_strip_store)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gv_tq_kblk):
+ASMIE_L(gv_tq_s4_kblk):
     prefetcht0  [rsi + ASMIE_SIZEOF_TILE_TQ1_58]
     prefetcht0  [rsi + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
-    prefetcht0  [rsi + 2 * ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [rdx + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [rdx + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
+    prefetcht0  [r12 + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [r12 + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
+    prefetcht0  [r13 + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [r13 + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
 
-    vpxor       ymm2, ymm2, ymm2            /* i16 acc rows 0..7  (lo=even, hi=odd) */
-    vpxor       ymm3, ymm3, ymm3            /* i16 acc rows 8..15 (lo=even, hi=odd) */
-    xor         r10d, r10d                  /* g_w_off: 0..512 step 64 (2x unrolled!) */
-    xor         r11d, r11d                  /* g_l_off: 0..1024 step 128 */
+    vpxor       ymm0, ymm0, ymm0            /* strip 0 i16 rows 0..7 */
+    vpxor       ymm1, ymm1, ymm1            /* strip 0 i16 rows 8..15 */
+    vpxor       ymm2, ymm2, ymm2            /* strip 1 i16 rows 0..7 */
+    vpxor       ymm3, ymm3, ymm3            /* strip 1 i16 rows 8..15 */
+    vpxor       ymm4, ymm4, ymm4            /* strip 2 i16 rows 0..7 */
+    vpxor       ymm5, ymm5, ymm5            /* strip 2 i16 rows 8..15 */
+    vpxor       ymm6, ymm6, ymm6            /* strip 3 i16 rows 0..7 */
+    vpxor       ymm7, ymm7, ymm7            /* strip 3 i16 rows 8..15 */
+
+    xor         r10d, r10d                  /* g_w_off: 0..512 step 32 */
+    xor         r11d, r11d                  /* g_l_off: 0..1024 step 64 */
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(gv_tq_g16):
-    /* ---- 2x unrolled 14-insn T-MAC inner loop = 256 ternary MACs/iter! ---- */
-    vmovdqu     ymm6,  ymmword ptr [rsi + ASMIE_OFF_TQ1_58_TILE_QS + r10 + 0]
-    vpand       ymm7,  ymm6, ymm4
-    vpsrlw      ymm8,  ymm6, 4
-    vpand       ymm8,  ymm8, ymm4
-    vmovdqu     ymm9,  ymmword ptr [r8 + r11 +  0]
-    vmovdqu     ymm10, ymmword ptr [r8 + r11 + 32]
-    vpshufb     ymm9,  ymm9,  ymm7
-    vpshufb     ymm10, ymm10, ymm8
-    vpunpcklbw  ymm11, ymm9,  ymm10
-    vpunpckhbw  ymm12, ymm9,  ymm10
-    vpmaddubsw  ymm11, ymm5,  ymm11
-    vpmaddubsw  ymm12, ymm5,  ymm12
-    vpaddw      ymm2,  ymm2,  ymm11
-    vpaddw      ymm3,  ymm3,  ymm12
+ASMIE_L(gv_tq_s4_g16):
+    /* Load 64B LUT ONCE and reuse across ALL 4 strips (64 output rows)! */
+    vmovdqu     ymm10, ymmword ptr [rax + r11 +  0]
+    vmovdqu     ymm11, ymmword ptr [rax + r11 + 32]
 
-    vmovdqu     ymm6,  ymmword ptr [rsi + ASMIE_OFF_TQ1_58_TILE_QS + r10 + 32]
-    vpand       ymm7,  ymm6, ymm4
-    vpsrlw      ymm8,  ymm6, 4
-    vpand       ymm8,  ymm8, ymm4
-    vmovdqu     ymm9,  ymmword ptr [r8 + r11 + 64]
-    vmovdqu     ymm10, ymmword ptr [r8 + r11 + 96]
-    vpshufb     ymm9,  ymm9,  ymm7
-    vpshufb     ymm10, ymm10, ymm8
-    vpunpcklbw  ymm11, ymm9,  ymm10
-    vpunpckhbw  ymm12, ymm9,  ymm10
-    vpmaddubsw  ymm11, ymm5,  ymm11
-    vpmaddubsw  ymm12, ymm5,  ymm12
-    vpaddw      ymm2,  ymm2,  ymm11
-    vpaddw      ymm3,  ymm3,  ymm12
+    _ASMIE_TQ_STRIP_BODY rsi, ymm0, ymm1
+    _ASMIE_TQ_STRIP_BODY rdx, ymm2, ymm3
+    _ASMIE_TQ_STRIP_BODY r12, ymm4, ymm5
+    _ASMIE_TQ_STRIP_BODY r13, ymm6, ymm7
 
-    add         r10, 64
-    add         r11, 128
+    add         r10, 32
+    add         r11, 64
     cmp         r10, 512
-    jb          ASMIE_L(gv_tq_g16)
+    jb          ASMIE_L(gv_tq_s4_g16)
 
-    /* Collapse lo/hi 128b lanes -> 16 exact i16 sums (<= 8064) -> FP32 FMA */
-    vbroadcastss ymm13, dword ptr [r8 + ASMIE_OFF_TQ1_58_LUT_D]
+    /* Collapse 4 strips' exact i16 sums -> FP32 accumulators on L1d-hot stack */
+    vbroadcastss ymm10, dword ptr [rax + ASMIE_OFF_TQ1_58_LUT_D]
+    _ASMIE_TQ_COLLAPSE_TO_STK rsi, ymm0, xmm0, ymm1, xmm1,   0
+    _ASMIE_TQ_COLLAPSE_TO_STK rdx, ymm2, xmm2, ymm3, xmm3,  64
+    _ASMIE_TQ_COLLAPSE_TO_STK r12, ymm4, xmm4, ymm5, xmm5, 128
+    _ASMIE_TQ_COLLAPSE_TO_STK r13, ymm6, xmm6, ymm7, xmm7, 192
+
+    add         rsi, ASMIE_SIZEOF_TILE_TQ1_58
+    add         rdx, ASMIE_SIZEOF_TILE_TQ1_58
+    add         r12, ASMIE_SIZEOF_TILE_TQ1_58
+    add         r13, ASMIE_SIZEOF_TILE_TQ1_58
+    add         rax, ASMIE_SIZEOF_LUT_TQ1_58
+    dec         rbx
+    jnz         ASMIE_L(gv_tq_s4_kblk)
+
+    /* Write out 64 FP32 outputs */
+    vmovups     ymm0, ymmword ptr [rsp +   0]
+    vmovups     ymm1, ymmword ptr [rsp +  32]
+    vmovups     ymm2, ymmword ptr [rsp +  64]
+    vmovups     ymm3, ymmword ptr [rsp +  96]
+    vmovups     ymm4, ymmword ptr [rsp + 128]
+    vmovups     ymm5, ymmword ptr [rsp + 160]
+    vmovups     ymm6, ymmword ptr [rsp + 192]
+    vmovups     ymm7, ymmword ptr [rsp + 224]
+    vmovups     ymmword ptr [rdi +   0], ymm0
+    vmovups     ymmword ptr [rdi +  32], ymm1
+    vmovups     ymmword ptr [rdi +  64], ymm2
+    vmovups     ymmword ptr [rdi +  96], ymm3
+    vmovups     ymmword ptr [rdi + 128], ymm4
+    vmovups     ymmword ptr [rdi + 160], ymm5
+    vmovups     ymmword ptr [rdi + 192], ymm6
+    vmovups     ymmword ptr [rdi + 224], ymm7
+
+    add         rdi, 256
+    mov         rsi, r13                    /* r13 already advanced to strip 4 start! */
+    sub         rcx, 64
+    cmp         rcx, 64
+    jae         ASMIE_L(gv_tq_s4_strip)
+
+    /* ======== 1-STRIP TAIL (1..63 ROWS) ======== */
+ASMIE_L(gv_tq_s1_chk):
+    test        rcx, rcx
+    jz          ASMIE_L(gv_tq_done)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(gv_tq_s1_strip):
+    vxorps      ymm0, ymm0, ymm0
+    vxorps      ymm1, ymm1, ymm1
+
+    mov         rax, rbp                    /* lut_cur */
+    mov         rbx, r9                     /* b_rem = nb */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(gv_tq_s1_kblk):
+    vpxor       ymm2, ymm2, ymm2
+    vpxor       ymm3, ymm3, ymm3
+    xor         r10d, r10d
+    xor         r11d, r11d
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(gv_tq_s1_g16):
+    vmovdqu     ymm10, ymmword ptr [rax + r11 +  0]
+    vmovdqu     ymm11, ymmword ptr [rax + r11 + 32]
+    _ASMIE_TQ_STRIP_BODY rsi, ymm2, ymm3
+
+    add         r10, 32
+    add         r11, 64
+    cmp         r10, 512
+    jb          ASMIE_L(gv_tq_s1_g16)
+
+    vbroadcastss ymm13, dword ptr [rax + ASMIE_OFF_TQ1_58_LUT_D]
 
     vextracti128 xmm11, ymm2, 1
     vpaddw      xmm11, xmm2, xmm11
@@ -388,11 +518,10 @@ ASMIE_L(gv_tq_g16):
     vfmadd231ps ymm1,  ymm11, ymm12
 
     add         rsi, ASMIE_SIZEOF_TILE_TQ1_58
-    add         r8,  ASMIE_SIZEOF_LUT_TQ1_58
+    add         rax, ASMIE_SIZEOF_LUT_TQ1_58
     dec         rbx
-    jnz         ASMIE_L(gv_tq_kblk)
+    jnz         ASMIE_L(gv_tq_s1_kblk)
 
-ASMIE_L(gv_tq_strip_store):
     cmp         rcx, 16
     jb          ASMIE_L(gv_tq_tail_store)
 
@@ -400,7 +529,7 @@ ASMIE_L(gv_tq_strip_store):
     vmovups     ymmword ptr [rdi + 32], ymm1
     add         rdi, 64
     sub         rcx, 16
-    jnz         ASMIE_L(gv_tq_strip)
+    jnz         ASMIE_L(gv_tq_s1_strip)
     jmp         ASMIE_L(gv_tq_done)
 
 ASMIE_L(gv_tq_tail_store):
@@ -408,36 +537,151 @@ ASMIE_L(gv_tq_tail_store):
     vmovups     ymmword ptr [rsp + 32], ymm1
     xor         rax, rax
 ASMIE_L(gv_tq_tail_cp):
-    mov         ebp, dword ptr [rsp + rax*4]
-    mov         dword ptr [rdi + rax*4], ebp
+    mov         edx, dword ptr [rsp + rax*4]
+    mov         dword ptr [rdi + rax*4], edx
     inc         rax
     cmp         rax, rcx
     jb          ASMIE_L(gv_tq_tail_cp)
 
 ASMIE_L(gv_tq_done):
-    ASMIE_X64_EPILOGUE 2, 9, 1, 64
+    ASMIE_X64_EPILOGUE 4, 10, 1, 256
 ASMIE_FUNC_END asmie_gemv_tq1_58_lut_avx2
 
 /* ============================================================================
  * 4. void asmie_fused_gate_up_swiglu_tq1_58_avx2(float *out,
  *         const void *w_gate_tiles, const void *w_up_tiles,
  *         const void *lut, size_t m, size_t k)
- *    Lockstep 16-row T-MAC fusion: loads each 64B LUT chunk ONCE for BOTH
- *    w_gate and w_up with ZERO register spills (exact 16-YMM allocation!)
- *    + inline AVX2 8-wide degree-6 Cody-Waite SwiGLU!
+ *    4-strip (32-row gate + 32-row up) lockstep T-MAC fusion:
+ *      - Loads each 64B LUT chunk ONCE across ALL 4 strips (4x LUT reuse!)
+ *      - Zero spills in inner loop (ymm0..ymm7 = 4 strips' i16 accs)
+ *      - Inline AVX2 8-wide degree-6 Cody-Waite SwiGLU on 32 outputs!
  *    ARG1=rdi(out), ARG2=rsi(w_gate), ARG3=rdx(w_up), ARG4=rcx(lut),
  *    ARG5=r8(m), ARG6=r9(k)
  * ============================================================================ */
 ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_tq1_58_avx2
-    ASMIE_X64_PROLOGUE 6, 3, 10, 1, 64      /* rbx, rbp, r12; xmm0..xmm15 */
+    /* Local 256B stack frame (16B aligned):
+     *   [rsp +   0.. 63] : gate strip 0 (rows  0..15)
+     *   [rsp +  64..127] : up   strip 0 (rows  0..15)
+     *   [rsp + 128..191] : gate strip 1 (rows 16..31)
+     *   [rsp + 192..255] : up   strip 1 (rows 16..31)
+     */
+    ASMIE_X64_PROLOGUE 6, 6, 10, 1, 256     /* rbx,rbp,r12..r15; xmm6..xmm15 */
 
     test        r8, r8
     jz          ASMIE_L(fgus_tq_done)
 
-    mov         r12, r9
-    shr         r12, 7                      /* nb = k / 128 */
+    mov         r14, r9
+    shr         r14, 7                      /* r14 = nb = k / 128 */
+    imul        r15, r14, ASMIE_SIZEOF_TILE_TQ1_58 /* r15 = strip_bytes */
     vmovdqa     ymm8, ymmword ptr [rip + ASMIE_L(lut_mask_0f)]
     vmovdqa     ymm9, ymmword ptr [rip + ASMIE_L(lut_ones_u8)]
+
+    cmp         r8, 32
+    jb          ASMIE_L(fgus_tq_s1_chk)
+
+    /* ======== 32-ROW (4-STRIP: 2 GATE + 2 UP) LOCKSTEP MAIN LOOP ======== */
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgus_tq_s2_strip):
+    lea         r12, [rsi + r15]            /* gate strip 1 */
+    lea         r13, [rdx + r15]            /* up   strip 1 */
+
+    vxorps      ymm0, ymm0, ymm0
+    vmovups     ymmword ptr [rsp +   0], ymm0
+    vmovups     ymmword ptr [rsp +  32], ymm0
+    vmovups     ymmword ptr [rsp +  64], ymm0
+    vmovups     ymmword ptr [rsp +  96], ymm0
+    vmovups     ymmword ptr [rsp + 128], ymm0
+    vmovups     ymmword ptr [rsp + 160], ymm0
+    vmovups     ymmword ptr [rsp + 192], ymm0
+    vmovups     ymmword ptr [rsp + 224], ymm0
+
+    mov         rax, rcx                    /* lut_cur */
+    mov         rbx, r14                    /* b_rem = nb */
+    test        rbx, rbx
+    jz          ASMIE_L(fgus_tq_s2_act)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgus_tq_s2_kblk):
+    prefetcht0  [rsi + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [rsi + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
+    prefetcht0  [rdx + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [rdx + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
+    prefetcht0  [r12 + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [r12 + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
+    prefetcht0  [r13 + ASMIE_SIZEOF_TILE_TQ1_58]
+    prefetcht0  [r13 + ASMIE_SIZEOF_TILE_TQ1_58 + 256]
+
+    vpxor       ymm0, ymm0, ymm0            /* gate0 i16 */
+    vpxor       ymm1, ymm1, ymm1
+    vpxor       ymm2, ymm2, ymm2            /* up0   i16 */
+    vpxor       ymm3, ymm3, ymm3
+    vpxor       ymm4, ymm4, ymm4            /* gate1 i16 */
+    vpxor       ymm5, ymm5, ymm5
+    vpxor       ymm6, ymm6, ymm6            /* up1   i16 */
+    vpxor       ymm7, ymm7, ymm7
+
+    xor         r10d, r10d
+    xor         r11d, r11d
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgus_tq_s2_g16):
+    vmovdqu     ymm10, ymmword ptr [rax + r11 +  0]
+    vmovdqu     ymm11, ymmword ptr [rax + r11 + 32]
+
+    _ASMIE_TQ_STRIP_BODY rsi, ymm0, ymm1
+    _ASMIE_TQ_STRIP_BODY rdx, ymm2, ymm3
+    _ASMIE_TQ_STRIP_BODY r12, ymm4, ymm5
+    _ASMIE_TQ_STRIP_BODY r13, ymm6, ymm7
+
+    add         r10, 32
+    add         r11, 64
+    cmp         r10, 512
+    jb          ASMIE_L(fgus_tq_s2_g16)
+
+    vbroadcastss ymm10, dword ptr [rax + ASMIE_OFF_TQ1_58_LUT_D]
+    _ASMIE_TQ_COLLAPSE_TO_STK rsi, ymm0, xmm0, ymm1, xmm1,   0
+    _ASMIE_TQ_COLLAPSE_TO_STK rdx, ymm2, xmm2, ymm3, xmm3,  64
+    _ASMIE_TQ_COLLAPSE_TO_STK r12, ymm4, xmm4, ymm5, xmm5, 128
+    _ASMIE_TQ_COLLAPSE_TO_STK r13, ymm6, xmm6, ymm7, xmm7, 192
+
+    add         rsi, ASMIE_SIZEOF_TILE_TQ1_58
+    add         rdx, ASMIE_SIZEOF_TILE_TQ1_58
+    add         r12, ASMIE_SIZEOF_TILE_TQ1_58
+    add         r13, ASMIE_SIZEOF_TILE_TQ1_58
+    add         rax, ASMIE_SIZEOF_LUT_TQ1_58
+    dec         rbx
+    jnz         ASMIE_L(fgus_tq_s2_kblk)
+
+ASMIE_L(fgus_tq_s2_act):
+    vmovups     ymm0, ymmword ptr [rsp +   0]
+    vmovups     ymm1, ymmword ptr [rsp +  32]
+    vmovups     ymm2, ymmword ptr [rsp +  64]
+    vmovups     ymm3, ymmword ptr [rsp +  96]
+    ASMIE_AVX2_SWIGLU_YMM ymm0, ymm2
+    ASMIE_AVX2_SWIGLU_YMM ymm1, ymm3
+    vmovups     ymmword ptr [rdi +   0], ymm0
+    vmovups     ymmword ptr [rdi +  32], ymm1
+
+    vmovups     ymm0, ymmword ptr [rsp + 128]
+    vmovups     ymm1, ymmword ptr [rsp + 160]
+    vmovups     ymm2, ymmword ptr [rsp + 192]
+    vmovups     ymm3, ymmword ptr [rsp + 224]
+    ASMIE_AVX2_SWIGLU_YMM ymm0, ymm2
+    ASMIE_AVX2_SWIGLU_YMM ymm1, ymm3
+    vmovups     ymmword ptr [rdi +  64], ymm0
+    vmovups     ymmword ptr [rdi +  96], ymm1
+
+    add         rdi, 128
+    mov         rsi, r12                    /* gate strip 2 start! */
+    mov         rdx, r13                    /* up   strip 2 start! */
+    sub         r8, 32
+    cmp         r8, 32
+    jae         ASMIE_L(fgus_tq_s2_strip)
+
+    /* ======== 16-ROW / PARTIAL TAIL (1..31 ROWS) ======== */
+ASMIE_L(fgus_tq_s1_chk):
+    test        r8, r8
+    jz          ASMIE_L(fgus_tq_done)
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(fgus_tq_strip):
@@ -447,7 +691,7 @@ ASMIE_L(fgus_tq_strip):
     vxorps      ymm3, ymm3, ymm3            /* up   FP32 rows 8..15 */
 
     mov         rax, rcx                    /* r_lut = lut_base */
-    mov         rbx, r12                    /* b_rem = nb */
+    mov         rbx, r14                    /* b_rem = nb */
     test        rbx, rbx
     jz          ASMIE_L(fgus_tq_act)
 
@@ -468,37 +712,10 @@ ASMIE_L(fgus_tq_kblk):
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(fgus_tq_g16):
-    /* Load 64B of LUT ONCE and reuse for BOTH gate and up! */
     vmovdqu     ymm10, ymmword ptr [rax + r11 +  0]
     vmovdqu     ymm11, ymmword ptr [rax + r11 + 32]
-
-    /* Gate tile */
-    vmovdqu     ymm12, ymmword ptr [rsi + ASMIE_OFF_TQ1_58_TILE_QS + r10]
-    vpand       ymm13, ymm12, ymm8
-    vpsrlw      ymm14, ymm12, 4
-    vpand       ymm14, ymm14, ymm8
-    vpshufb     ymm13, ymm10, ymm13
-    vpshufb     ymm14, ymm11, ymm14
-    vpunpcklbw  ymm12, ymm13, ymm14
-    vpunpckhbw  ymm15, ymm13, ymm14
-    vpmaddubsw  ymm12, ymm9,  ymm12
-    vpmaddubsw  ymm15, ymm9,  ymm15
-    vpaddw      ymm4,  ymm4,  ymm12
-    vpaddw      ymm5,  ymm5,  ymm15
-
-    /* Up tile (reusing ymm10, ymm11!) */
-    vmovdqu     ymm12, ymmword ptr [rdx + ASMIE_OFF_TQ1_58_TILE_QS + r10]
-    vpand       ymm13, ymm12, ymm8
-    vpsrlw      ymm14, ymm12, 4
-    vpand       ymm14, ymm14, ymm8
-    vpshufb     ymm13, ymm10, ymm13
-    vpshufb     ymm14, ymm11, ymm14
-    vpunpcklbw  ymm12, ymm13, ymm14
-    vpunpckhbw  ymm15, ymm13, ymm14
-    vpmaddubsw  ymm12, ymm9,  ymm12
-    vpmaddubsw  ymm15, ymm9,  ymm15
-    vpaddw      ymm6,  ymm6,  ymm12
-    vpaddw      ymm7,  ymm7,  ymm15
+    _ASMIE_TQ_STRIP_BODY rsi, ymm4, ymm5
+    _ASMIE_TQ_STRIP_BODY rdx, ymm6, ymm7
 
     add         r10, 32
     add         r11, 64
@@ -573,7 +790,7 @@ ASMIE_L(fgus_tq_tail_cp):
     jb          ASMIE_L(fgus_tq_tail_cp)
 
 ASMIE_L(fgus_tq_done):
-    ASMIE_X64_EPILOGUE 3, 10, 1, 64
+    ASMIE_X64_EPILOGUE 6, 10, 1, 256
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_tq1_58_avx2
 
 /* ----------------------------------------------------------------------------

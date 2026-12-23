@@ -1,48 +1,50 @@
 # ASMIE (Assembly Inference Engine)
 
-> Pure hand-tuned cross-platform assembly LLM inference engine with zero external dependencies and a strictly freestanding ISO C99 core (`v0.3.0`, MIT License). Runs GGUF v2/v3, SafeTensors, ONNX protobuf, llama2.c, Flash-XIP `.asmie` v1, and zero-float `ASMN` models from `2.9 KB` Flash / `1.5 KB` SRAM bare-metal Nano-MCUs & cellular IoT modems up to 671B+ Sparse MoE servers across x86-64 (SSE2/AVX2/AVX-512), AArch64 (NEON/FP16/DotProd/I8MM/SVE2), ARMv7-A, ARM Cortex-M (M0+/M3/M4/M4F/M7/M55), RISC-V (RV64GC/RVV 1.0/RV32EC), AVR, and WebAssembly (WASM32 & WASM64 Memory64 SIMD128).
+> Pure hand-tuned cross-platform assembly LLM inference engine with zero external dependencies and a strictly freestanding ISO C99 core (`v0.4.0`, MIT License). Runs GGUF v2/v3, SafeTensors, ONNX protobuf, llama2.c, Flash-XIP `.asmie` v1, zero-float `ASMN`, OCP `MXFP4`, Qwen3-Next Gated DeltaNet, ICLR 2026 TurboQuant 3-bit KV (`10.24x` compression), hot-swappable `.asml` LoRA, `ASPX` Radix Prefix caching, offline Whisper Mel audio + SigLIP vision frontends, and BitNet 1.58-bit from `2.9 KB` Flash / `1.5 KB` SRAM bare-metal Nano-MCUs up to 671B+ Sparse MoE servers (`2.39x` faster than OpenBLAS, `692.5 GFLOP/s` 6T LUT peak) across x86-64, AArch64, ARMv7-A, ARM Cortex-M, RISC-V, AVR, and WebAssembly (WASM32 & WASM64 Memory64 SIMD128).
 
 - Repository: https://github.com/xonoxitron/asmie
-- Version: `0.3.0`
+- Version: `0.4.0`
 - License: MIT
-- Core invariants: zero external dependencies, 8 freestanding ISO C99 headers, zero `malloc()` on the inference hot path, fail-closed host ISA gating, ELF hardware CFI (`IBT`/`SHSTK`/`BTI`), FULL RELRO + `BIND_NOW` + PIE + `0 TEXTREL`, 87 chained `ASMIE_0.1`+`0.2`+`0.3` public symbols, 16/16 verified gates (`6,966/6,966` native/ASan/TSan/Valgrind checks, `2,896-2,956 B` Nano-MCU `.text < 3 KB` / `1,528 B` SRAM `< 2 KB`, `24,388 B` Full CM0+ `.text < 24 KB` / `14,576 B` SRAM `< 16 KB`, 22/22 examples, 6 zero-dep language SDKs).
+- Core invariants: zero external dependencies, 10 strictly acyclic freestanding ISO C99 headers, zero `malloc()` on the inference hot path, fail-closed host ISA gating, ELF hardware CFI (`IBT`/`SHSTK`/`BTI`), FULL RELRO + `BIND_NOW` + PIE + `0 TEXTREL`, `533 KB` `.so` / `1.68 ms` cold start, 114 chained `ASMIE_0.1..0.4` public symbols (`0` leaks), 18/18 verified gates (`7,893/7,893` native/ASan/TSan/Valgrind checks across 8 C suites, `2,896-2,956 B` Nano-MCU `.text < 3 KB` / `1,528 B` SRAM `< 2 KB`, `24,388 B` Full CM0+ `.text < 24 KB` / `14,576 B` SRAM `< 16 KB`, `28/28` examples, `18`-model catalog, `6` zero-dep language SDKs, `make bench-prove` live roofline proof).
 
 ## Architecture & Public C99 ABI
-- [README.md](README.md): Project overview, 10-second `asmie-up` model picker, 30-second quickstarts, verified benchmarks, 22 production examples, CLI reference
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Frozen C99 ABI, acyclic header DAG, static-liveness arena, `.asmie` v1 XIP container, MCU & 671B MoE scaling
-- [docs/RESEARCH.md](docs/RESEARCH.md): Mathematical derivations, overflow proofs, and arXiv references for all 6 core breakthroughs
-- [docs/ISA_MICROKERNELS.md](docs/ISA_MICROKERNELS.md): Cross-ABI register contracts (`<= 6` args), `asm_macros.inc`, and microkernel blueprints across 6 ISAs
-- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Reproducible hardware benchmarks, 6 bare-metal MCU ELFs, and full 16-gate multi-platform verification matrix
+- [README.md](README.md): Project overview, 10-second `asmie-up` model picker, 30-second quickstarts, `make bench-prove` roofline & OpenBLAS proof, 28 production examples, CLI reference
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Frozen C99 ABI, acyclic 10-header DAG, static-liveness arena, `.asmie` v1 XIP, `ASMN` Nano, `.asml` LoRA, `ASPX` Prefix & MCU/671B scaling
+- [docs/RESEARCH.md](docs/RESEARCH.md): Mathematical derivations, overflow proofs, and arXiv references for all 6 core breakthroughs plus 2025-2026 frontier literature (TurboQuant, PolarQuant, Gated DeltaNet, OCP MXFP4, Gemma-3, Llama-4, RadixAttention, LoRA/Punica, Whisper Mel, SigLIP)
+- [docs/ISA_MICROKERNELS.md](docs/ISA_MICROKERNELS.md): Cross-ABI register contracts (`<= 6` args), `asm_macros.inc`, and microkernel blueprints across 6 ISAs (incl. `v0.4.0` frontier AVX2/NEON)
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Live STREAM/FMA roofline & head-to-head vs OpenBLAS/GCC AutoVec (`make bench-prove`), LLM-7B synthetic throughput, 6 bare-metal MCU ELFs, and full 18-gate multi-platform verification matrix
 - [docs/PORTING.md](docs/PORTING.md): Step-by-step guide to adding a new CPU ISA, OS, or bare-metal MCU target
 - [include/asmie/asmie.h](include/asmie/asmie.h): Top-level single-header C99 umbrella API
+- [include/asmie/asmie_frontier.h](include/asmie/asmie_frontier.h): Standalone `v0.4.0` frontier C99 ABI (FWHT, TurboQuant 3-bit KV, OCP `MXFP4`, Gated DeltaNet `O(1)` step, zero-malloc `.asml` LoRA hot-swap, `ASPX` Radix Prefix snapshots, training-free N-Gram speculation, frontier backend probe)
+- [include/asmie/asmie_multimodal.h](include/asmie/asmie_multimodal.h): Standalone freestanding `v0.4.0` edge multimodal ABI (Whisper 80-bin Log-Mel PCM16 frontend, SigLIP/ViT RGB888 patch embedder, cross-modal linear projector, `asmie_eval_embedding`)
 - [include/asmie/asmie_nano.h](include/asmie/asmie_nano.h): Standalone zero-float fixed-point `ASMIE-NANO` ABI (`<3 KB` Flash / `<2 KB` SRAM, `ASMN` 32 B header, `TQ2`/`Q4`, Harvard `PROGMEM` macros, 10 `ASMIE_API` functions)
 - [include/asmie/asmie_platform.h](include/asmie/asmie_platform.h): ISA detection, fail-closed `asmie_cpu_check_isa()`, SHA-256 / HMAC-SHA256, `asmie_secure_zero()`, `asmie_ct_memeq()`, opt-in Linux `asmie_sandbox_lock()`
 - [include/asmie/asmie_kernels.h](include/asmie/asmie_kernels.h): 57-slot `asmie_kops_t` vtable and fail-closed `asmie_kernels_init_checked()`
-- [include/asmie/asmie_model.h](include/asmie/asmie_model.h): Model, KV cache, zero-malloc JSON/ENUM grammar FSM (`asmie_grammar_t`), logit processor hook, `asmie_ctx_get_embedding()`, `asmie_ctx_zeroize()`, and per-op cycle profiler (`asmie_op_profile_t`)
-- [include/asmie/asmie_formats.h](include/asmie/asmie_formats.h): 5-format loaders, `.asmie` v1 XIP container spec (CRC32 + optional trailing SHA-256), atomic export
+- [include/asmie/asmie_model.h](include/asmie/asmie_model.h): Model, KV cache (incl. `ASMIE_CTX_FLAG_TURBOQUANT_KV`), Qwen3-Next/Llama-4/Gemma-3 layer hooks, zero-malloc JSON/ENUM grammar FSM, logit processor hook, `asmie_ctx_get_embedding()`, `asmie_ctx_zeroize()`, and per-op cycle profiler
+- [include/asmie/asmie_formats.h](include/asmie/asmie_formats.h): 5-format loaders (incl. `MXFP4`), `.asmie` v1 XIP container spec (CRC32 + optional trailing SHA-256), atomic export
 
 ## Agent-Native Interfaces, Deployment & Security
-- [AGENTS.md](AGENTS.md): Engineering invariants, module boundaries, Nano (`<3 KB`/`<2 KB`) & Full (`<24 KB`/`<16 KB`) MCU gates, and build/test verification matrix
-- [skills/asmie/SKILL.md](skills/asmie/SKILL.md): Compact operational skill for driving `asmie-up`, `asmie-cli --json`, OpenAI/Ollama sidecar, MCP stdio server, embeddings, structured JSON decoding, SHA-256 receipts, and sandboxing
+- [AGENTS.md](AGENTS.md): Engineering invariants, module boundaries, Nano (`<3 KB`/`<2 KB`) & Full (`<24 KB`/`<16 KB`) MCU gates, and 18-gate build/test verification matrix
+- [skills/asmie/SKILL.md](skills/asmie/SKILL.md): Compact operational skill for driving `asmie-up`, `asmie-cli --json`, `make bench-prove`, TurboQuant KV, LoRA hot-swap, Radix Prefix caching, multimodal frontends, OpenAI/Ollama sidecar, MCP stdio server, and sandboxing
 - [SECURITY.md](SECURITY.md): Threat model, parser anti-DoS/anti-traversal caps, ELF CET/BTI/RELRO/PIE hardening, seccomp+Landlock sandbox, HTTP/MCP security
 - [examples/13_mcp_stdio_server/mcp_server.c](examples/13_mcp_stdio_server/mcp_server.c): Zero-dependency JSON-RPC 2.0 stdio MCP server exposing 5 strict read-only tools (`asmie_info`, `asmie_host_features`, `asmie_estimate_memory`, `asmie_verify_model`, `asmie_generate`)
-- [examples/22_ollama_openai_sidecar/asmie_sidecar.py](examples/22_ollama_openai_sidecar/asmie_sidecar.py): Drop-in zero-pip OpenAI (`/v1/*`) + Ollama (`/api/*`) + Prometheus (`/metrics`) production sidecar
+- [examples/22_ollama_openai_sidecar/asmie_sidecar.py](examples/22_ollama_openai_sidecar/asmie_sidecar.py): Drop-in zero-pip OpenAI (`/v1/*`) + Ollama (`/api/*`) + Prometheus (`/metrics`) production sidecar with `--kv-type turboquant` & `--lora`
 - [deploy/k8s-sidecar.yaml](deploy/k8s-sidecar.yaml): Hardened Kubernetes Pod sidecar (`Dockerfile`, `docker-compose.yml`, and `asmie-sidecar.service` alongside in `deploy/`)
 
 ## Language Bindings, CLI, Model Picker & Examples
-- [examples/README.md](examples/README.md): Complete catalog of all 22 auto-testable production examples (`make examples && make test-examples`)
-- [bindings/cpp/asmie.hpp](bindings/cpp/asmie.hpp): Header-only zero-dependency C++17/C++20 RAII wrapper (`Model`, `Context`, `get_embedding()`, `Grammar`, `NanoModel`, `NanoContext`, `SandboxConfig`, SHA-256, profiler, zeroize)
-- [bindings/python/asmie.py](bindings/python/asmie.py): Zero-pip Python 3 stdlib `ctypes` wrapper (`AsmieModel`, `AsmieContext`, `embed()`, `AsmieGrammar`, `AsmieNanoModel`, `AsmieNanoContext`, `check_isa`, SHA-256/HMAC, profiler, sandbox)
-- [bindings/node/asmie.mjs](bindings/node/asmie.mjs): Zero-npm Node.js/Bun/Deno ESM + TypeScript SDK (`asmie.d.ts`) + direct WASM32/WASM64 SIMD128 kernel bridge
-- [bindings/go/asmie.go](bindings/go/asmie.go): Zero-dep race-free Go `cgo` binding directly linking `libasmie` (full + `ASMIE-NANO`)
-- [bindings/rust/src/lib.rs](bindings/rust/src/lib.rs): Zero-crate Rust RAII binding with `#![no_std]` nano support and auto-zeroize `Drop`
+- [examples/README.md](examples/README.md): Complete catalog of all 28 auto-testable production examples (`make examples && make test-examples`, incl. `23` DeltaNet, `24` TurboQuant, `25` Hot-Swap LoRA, `26` Radix Prefix + N-Gram, `27` Offline Voice Mel, `28` Edge Vision SigLIP)
+- [bindings/cpp/asmie.hpp](bindings/cpp/asmie.hpp): Header-only zero-dependency C++17/C++20 RAII wrapper (`v0.4.0`: `Model`, `Context`, `Lora`, `Grammar`, `NanoModel`, `NanoContext`, TurboQuant, MXFP4, DeltaNet, Prefix snapshots, Audio Mel & Vision)
+- [bindings/python/asmie.py](bindings/python/asmie.py): Zero-pip Python 3 stdlib `ctypes` wrapper (`v0.4.0`: all 114 `ASMIE_0.1..0.4` APIs, `AsmieLora`, TurboQuant, MXFP4, DeltaNet, Prefix, N-Gram spec, Audio Mel & Vision)
+- [bindings/node/asmie.mjs](bindings/node/asmie.mjs): Zero-npm Node.js/Bun/Deno ESM + TypeScript SDK (`asmie.d.ts`) + direct WASM32/WASM64 SIMD128 kernel bridge (`13/13` PASS)
+- [bindings/go/asmie.go](bindings/go/asmie.go): Zero-dep race-free Go `cgo` binding directly linking `libasmie` (`v0.4.0`: full + Nano + frontier, `5/5` `-race` PASS)
+- [bindings/rust/src/lib.rs](bindings/rust/src/lib.rs): Zero-crate Rust RAII binding (`v0.4.0`: `#![no_std]` nano + `std` auto-zeroize `Drop` + frontier, `5/5` PASS)
 - [mcu/README.md](mcu/README.md): 6 bare-metal ARM Cortex-M ELFs (3 Nano `<3 KB` + 3 Full `<24 KB`) + 4 board targets (`mcu/targets/`: ATmega328P, CH32V003, nRF9160, ESP32-C3)
-- [tools/asmie_up.py](tools/asmie_up.py): Zero-pip one-command model picker & launcher (`scripts/asmie-up`, `tools/model_catalog.json`: 14 curated models across 5 hardware tiers)
-- [tools/convert_to_asmie.py](tools/convert_to_asmie.py): Zero-dependency converter (`.gguf`/`.safetensors`/`.onnx`/`.bin` -> `.asmie` v1 & `ASMN` Nano, `--dtype tq1_58`, `--sha256`, `--emit-c-header`, `--export-nano`, `--emit-nano-header`)
+- [tools/asmie_up.py](tools/asmie_up.py): Zero-pip one-command model picker & launcher (`scripts/asmie-up`, `tools/model_catalog.json`: 18 curated 2026 models across 5 hardware tiers)
+- [tools/convert_to_asmie.py](tools/convert_to_asmie.py): Zero-dependency converter (`.gguf`/`.safetensors`/`.onnx`/`.bin` -> `.asmie` v1 & `ASMN` Nano & `.asml` LoRA, `--dtype tq1_58|mxfp4`, `--sha256`, `--emit-c-header`, `--export-nano`, `--export-lora`)
 - [CONTRIBUTING.md](CONTRIBUTING.md): Contributor guidelines and PR checklist
-- [CHANGELOG.md](CHANGELOG.md): Version history (`v0.1.0`, `v0.2.0`, `v0.3.0`)
+- [CHANGELOG.md](CHANGELOG.md): Version history (`v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.4.0`)
 
 ## CLI Machine Contract (`asmie-cli`)
 - Exit codes: `0` = success, `1` = runtime / verification / unsupported-ISA error (fail-closed, never `SIGILL`), `2` = CLI usage / argument error.
 - Structured JSON mode: pass `--json` with `--info`, `--host-features`, `--embed`, `--nano-bench`, generation (`--model ... --prompt ...`), `--export-asmie`, or `--profile`.
-- Security & attestation flags: `--verify-sha256 <64-hex>`, `--export-sha256`, `--receipt <path>`, `--receipt-key <secret>` (or `ASMIE_RECEIPT_KEY`), `--json-mode`, `--zeroize`, `--sandbox`.
+- Frontier & security flags: `--kv-type turboquant`, `--lora <path>`, `--lora-sha256 <64-hex>`, `--prefix-save <path>`, `--prefix-load <path>`, `--spec-ngram`, `--verify-sha256 <64-hex>`, `--export-sha256`, `--receipt <path>`, `--receipt-key <secret>` (or `ASMIE_RECEIPT_KEY`), `--json-mode`, `--zeroize`, `--sandbox`.

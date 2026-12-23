@@ -39,16 +39,26 @@ typedef enum asmie_arch_type_e {
     ASMIE_ARCH_MIXTRAL_MOE  = 8,  /* Sparse Top-K MoE Transformer */
     ASMIE_ARCH_MAMBA        = 9,  /* Mamba / Mamba-2 Selective SSM */
     ASMIE_ARCH_RWKV         = 10, /* RWKV linear-time RNN/SSM */
-    ASMIE_ARCH_HYBRID       = 11  /* Hybrid Attention + SSM layers */
+    ASMIE_ARCH_HYBRID       = 11, /* Hybrid Attention + SSM layers */
+    ASMIE_ARCH_QWEN3_NEXT   = 12, /* Qwen3 / Qwen3-Next (QK-Norm, 3:1 Gated DeltaNet + MoE) */
+    ASMIE_ARCH_LLAMA4       = 13, /* Llama-4 Scout/Maverick (iRoPE/NoPE + MoE) */
+    ASMIE_ARCH_GEMMA3       = 14  /* Gemma-3 (QK-Norm + local/global sliding window & RoPE) */
 } asmie_arch_type_t;
 
 typedef enum asmie_layer_type_e {
-    ASMIE_LAYER_DENSE_ATTN = 0,
-    ASMIE_LAYER_MOE_ATTN   = 1,
-    ASMIE_LAYER_MLA_MOE    = 2,
-    ASMIE_LAYER_MAMBA_SSM  = 3,
-    ASMIE_LAYER_RWKV_SSM   = 4
+    ASMIE_LAYER_DENSE_ATTN     = 0,
+    ASMIE_LAYER_MOE_ATTN       = 1,
+    ASMIE_LAYER_MLA_MOE        = 2,
+    ASMIE_LAYER_MAMBA_SSM      = 3,
+    ASMIE_LAYER_RWKV_SSM       = 4,
+    ASMIE_LAYER_GATED_DELTANET = 5
 } asmie_layer_type_t;
+
+/* Per-layer structural flags (asmie_layer_weights_t.layer_flags) */
+#define ASMIE_LAYER_FLAG_NOPE           (UINT32_C(1) << 0) /* Skip RoPE on this layer (Llama-4 iRoPE) */
+#define ASMIE_LAYER_FLAG_QK_NORM        (UINT32_C(1) << 1) /* Per-head Q/K RMSNorm (Qwen3 / Gemma-3) */
+#define ASMIE_LAYER_FLAG_ATTN_OUT_GATE  (UINT32_C(1) << 2) /* Sigmoid output gate wo_gate after attention */
+#define ASMIE_LAYER_FLAG_SLIDING_WINDOW (UINT32_C(1) << 3) /* Enforce per-layer sliding window (Gemma-3) */
 
 typedef enum asmie_norm_type_e {
     ASMIE_NORM_RMS       = 0, /* Standard RMSNorm */
@@ -203,6 +213,19 @@ typedef struct asmie_layer_weights_s {
     /* Out-of-core layer streaming byte span in backing IO (for 671B+ models) */
     uint64_t io_layer_offset;
     uint64_t io_layer_bytes;
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    /* 2026 Frontier layer extensions (Qwen3-Next Gated DeltaNet, QK-Norm, Llama-4 iRoPE, Gemma-3; 0 B on Cortex-M) */
+    asmie_tensor_t q_norm_w;
+    asmie_tensor_t k_norm_w;
+    asmie_tensor_t wo_gate;
+    asmie_tensor_t dn_a_proj;
+    asmie_tensor_t dn_b_proj;
+    asmie_tensor_t dn_g_proj;
+    asmie_tensor_t dn_norm_w;
+    uint32_t       layer_flags;
+    uint32_t       layer_sliding_window;
+    float          layer_rope_freq_base;
+#endif
 } asmie_layer_weights_t;
 
 /* ============================================================================
@@ -281,6 +304,15 @@ ASMIE_API void asmie_model_free(asmie_model_t *model);
 /* ============================================================================
  * 6. Quantized & Attention-Sink Ring KV Cache + SSM Recurrent State
  * ============================================================================ */
+
+typedef enum asmie_kv_quant_e {
+    ASMIE_KV_F32        = 0,
+    ASMIE_KV_F16        = 1,
+    ASMIE_KV_I8         = 2,
+    ASMIE_KV_Q8_0       = 3,
+    ASMIE_KV_Q4_0       = 4,
+    ASMIE_KV_TURBOQUANT = 5 /* FWHT orthonormal rotation + 3-bit Lloyd-Max KV compression */
+} asmie_kv_quant_t;
 
 typedef struct asmie_kv_cache_s {
     asmie_dtype_t kv_dtype;         /* F32, F16, I8, Q8_0, Q4_0 */
@@ -439,12 +471,20 @@ typedef struct asmie_spec_state_s {
     uint64_t            total_steps;
 } asmie_spec_state_t;
 
+/*
+ * Token emission callback invoked for each generated token.
+ * Return 0 to continue generation, or non-zero to stop early.
+ */
+typedef int (*asmie_token_cb)(int32_t token_id, const char *piece,
+                              size_t piece_len, void *user_ctx);
+
 /* ============================================================================
  * 10. Execution Context, Parameters, Telemetry & Per-Op Cycle Profiler
  * ============================================================================ */
 
 #define ASMIE_CTX_FLAG_ZEROIZE_ON_FREE (UINT32_C(1) << 0) /* Scrub RAM/KV/logits on deinit/reset */
 #define ASMIE_CTX_FLAG_PROFILE         (UINT32_C(1) << 1) /* Collect per-op cycle/ns telemetry */
+#define ASMIE_CTX_FLAG_TURBOQUANT_KV   (UINT32_C(1) << 2) /* Enable 3-bit FWHT TurboQuant KV cache */
 
 typedef struct asmie_ctx_params_s {
     uint32_t            max_seq_len;        /* 0 -> use model default */
@@ -510,6 +550,10 @@ typedef struct asmie_ctx_s {
     asmie_op_profile_t   op_profile;      /* Per-op cycle/ns profiler (0 B on Cortex-M) */
     float               *last_embedding;  /* Post-final-norm hidden state [cfg.hidden_size] (0 B on Cortex-M) */
     uint32_t             has_embedding;   /* 1 after eval_token/eval_batch populates last_embedding */
+    uint32_t             turboquant_seed; /* Deterministic FWHT Rademacher seed for TurboQuant KV */
+    const void          *attached_lora;   /* Opaque const asmie_lora_t * (keeps header DAG acyclic) */
+    float               *deltanet_state;  /* Gated DeltaNet recurrent state (0 B on Cortex-M) */
+    uint32_t             deltanet_state_floats;
 #endif
 } asmie_ctx_t;
 

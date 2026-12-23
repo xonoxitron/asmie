@@ -1,5 +1,5 @@
 /**
- * ASMIE - Assembly Inference Engine (v0.3.0)
+ * ASMIE - Assembly Inference Engine (v0.4.0)
  * bindings/node/asmie.d.ts - TypeScript Definitions for Zero-Dependency ESM SDK
  */
 
@@ -19,6 +19,7 @@ export type IsaTier =
   | "wasm";
 
 export type KvDtype = "f32" | "f16" | "i8" | "q8_0" | "q4_0";
+export type KvType = KvDtype | "turboquant";
 export type SpeculativeMode = "off" | "ngram" | "layerskip" | "draft";
 
 export interface AsmieErrorDetails {
@@ -79,6 +80,12 @@ export interface CommonModelOptions extends RunOptions {
   threads?: number;
   isa?: IsaTier;
   kvDtype?: KvDtype;
+  kvType?: KvType;
+  turboquantKv?: boolean;
+  lora?: string;
+  loraSha256?: string;
+  prefixSave?: string;
+  prefixLoad?: string;
   sinkLen?: number;
   ringCap?: number;
   noFused?: boolean;
@@ -174,6 +181,7 @@ export interface GenerateOptions extends CommonModelOptions {
   seed?: number | bigint;
   jsonMode?: boolean;
   speculative?: SpeculativeMode;
+  specNgram?: boolean;
   draftModel?: string;
   draftK?: number;
   draftLayer?: number;
@@ -188,6 +196,7 @@ export interface GenerateResult {
   version: string;
   model: string;
   backend: string;
+  kv_type?: string;
   prompt: string;
   output: string;
   tokens_generated: number;
@@ -201,6 +210,8 @@ export interface GenerateResult {
   json_mode: boolean;
   zeroize: boolean;
   sandbox_layers: string[];
+  lora_attached?: boolean;
+  prefix_saved_bytes?: number;
   spec_drafted?: number;
   spec_accepted?: number;
   receipt_path?: string;
@@ -295,7 +306,12 @@ export declare class AsmieClient {
   generate(options: GenerateOptions): Promise<GenerateResult>;
   stream(options: StreamOptions): AsyncGenerator<StreamEvent, void, unknown>;
   embed(options: EmbedOptions): Promise<EmbedResult>;
+  evalEmbedding(options: EmbedOptions): Promise<EmbedResult>;
   nanoBench(options?: NanoBenchOptions): Promise<NanoBenchResult>;
+  prefixSave(options: GenerateOptions & { prefixSave: string }): Promise<GenerateResult>;
+  prefixRestore(options: GenerateOptions & { prefixLoad: string }): Promise<GenerateResult>;
+  specNgram(options: GenerateOptions): Promise<GenerateResult>;
+  lora(options: GenerateOptions & { lora: string }): Promise<GenerateResult>;
 }
 
 export declare function resolveCliPath(explicitPath?: string): string;
@@ -319,7 +335,16 @@ export declare function exportAsmie(
 export declare function generate(options: GenerateOptions): Promise<GenerateResult>;
 export declare function stream(options: StreamOptions): AsyncGenerator<StreamEvent, void, unknown>;
 export declare function embed(options: EmbedOptions): Promise<EmbedResult>;
+export declare function evalEmbedding(options: EmbedOptions): Promise<EmbedResult>;
 export declare function nanoBench(options?: NanoBenchOptions): Promise<NanoBenchResult>;
+export declare function prefixSave(
+  options: GenerateOptions & { prefixSave: string }
+): Promise<GenerateResult>;
+export declare function prefixRestore(
+  options: GenerateOptions & { prefixLoad: string }
+): Promise<GenerateResult>;
+export declare function specNgram(options: GenerateOptions): Promise<GenerateResult>;
+export declare function lora(options: GenerateOptions & { lora: string }): Promise<GenerateResult>;
 
 /* WebAssembly SIMD128 (WASM32 + Memory64) Kernel Bridge */
 
@@ -361,3 +386,98 @@ export declare class WasmKernels {
 }
 
 export declare function loadWasmKernels(options?: WasmKernelOptions): WasmKernels;
+
+/* v0.4.0 Frontier & Multimodal Primitives */
+
+export interface MelConfig {
+  sampleRate: number;
+  nFft: number;
+  hopLength: number;
+  nMels: number;
+  fMin?: number;
+  fMax?: number;
+}
+
+export interface MelSpectrogramResult {
+  frames: number;
+  nMels: number;
+  data: Float32Array;
+}
+
+export interface VisionConfig {
+  width: number;
+  height: number;
+  patchSize: number;
+  embedDim: number;
+  mean?: [number, number, number];
+  std?: [number, number, number];
+}
+
+export interface VisionPatchResult {
+  nPatches: number;
+  embedDim: number;
+  data: Float32Array;
+}
+
+export declare function frontierBackendName(): string;
+export declare function fwhtF32(x: Float32Array, seed?: bigint | number): Float32Array;
+export declare function turboquantPackedBytes(d: number): number;
+export declare function turboquantPack3Bit(srcRotated: Float32Array): Uint8Array;
+export declare function turboquantUnpack3Bit(srcPacked: Uint8Array, d: number): Float32Array;
+export declare function turboquantDot3Bit(
+  qRotated: Float32Array,
+  kPacked: Uint8Array,
+  d?: number
+): number;
+
+export declare function e8m0ToF32(e: number): number;
+export declare function fp4E2m1ToF32(nibble: number): number;
+export declare function quantizeRowMxfp4(src: Float32Array): Uint8Array;
+export declare function dequantizeRowMxfp4(srcBlocks: Uint8Array, n: number): Float32Array;
+export declare function vecDotMxfp4F32(wBlocks: Uint8Array, x: Float32Array, k?: number): number;
+export declare function gemvMxfp4F32(
+  wBlocks: Uint8Array,
+  x: Float32Array,
+  m: number,
+  k: number
+): Float32Array;
+
+export declare function deltanetStepF32(
+  state: Float32Array,
+  q: Float32Array,
+  k: Float32Array,
+  v: Float32Array,
+  gate: Float32Array | null,
+  alpha: number,
+  beta: number,
+  dK: number,
+  dV: number
+): Float32Array;
+
+export declare function audioMelFrames(nSamples: number, cfg: MelConfig): number;
+export declare function audioMelSpectrogram(
+  pcmF32: Float32Array,
+  cfg: MelConfig
+): MelSpectrogramResult;
+export declare function audioMelSpectrogramPcm16(
+  pcm16: Int16Array,
+  cfg: MelConfig
+): MelSpectrogramResult;
+
+export declare function visionPatchEmbed(
+  rgb888: Uint8Array,
+  srcW: number,
+  srcH: number,
+  cfg: VisionConfig,
+  projW: Float32Array,
+  projB?: Float32Array | null
+): VisionPatchResult;
+
+export declare function linearProjectF32(
+  input: Float32Array,
+  weight: Float32Array,
+  bias: Float32Array | null,
+  nTokens: number,
+  inDim: number,
+  outDim: number
+): Float32Array;

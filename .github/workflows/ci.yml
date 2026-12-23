@@ -32,15 +32,20 @@ jobs:
             gcc-arm-none-eabi binutils-arm-none-eabi \
             python3 python3-pil
 
-      - name: Strict 9-target header ABI check (C99/C11/C++17/Freestanding/ARM64/ARMv7/M4/M4F/M0+)
+      - name: Strict 9-target header ABI check (all 10 public headers incl. asmie_nano, asmie_frontier, asmie_multimodal)
         run: make check-headers
 
-      - name: Build native library, shared library, CLI & run full test suite
+      - name: Build native library, shared library, CLI & run full test suite (all 8 C suites incl. test_frontier)
         run: |
           make PROFILE=native all shared
           make PROFILE=native test
 
-      - name: Build & live-test all 22 production examples (C99, C++17, Python Sidecar, Node.js WASM32+WASM64)
+      - name: Run live hardware roofline & head-to-head proof suite (bench_prove.py --quick)
+        run: |
+          make PROFILE=native build/native/benchmarks/bench_asmie
+          python3 benchmarks/bench_prove.py --quick --bench-bin build/native/benchmarks/bench_asmie
+
+      - name: Build & live-test all 28 production examples (C99, C++17, Python Sidecar, Node.js WASM32+WASM64)
         run: |
           make PROFILE=native examples
           make PROFILE=native test-examples
@@ -90,7 +95,7 @@ jobs:
           import asmie
           info = asmie.cpu_info()
           print('Python ctypes loaded libasmie.so OK ->', info)
-          assert asmie.__version__ == '0.3.0'
+          assert asmie.__version__ == '0.4.0'
           assert info.num_cores >= 1
           assert (info.isa_flags & asmie.ISA_PORTABLE) != 0
           ok, missing = asmie.check_isa(asmie.ISA_PORTABLE)
@@ -102,6 +107,8 @@ jobs:
               with asmie.AsmieNanoContext(nm) as nctx:
                   logits = nctx.forward(1)
                   assert len(logits) == 64
+          print('Frontier backend:', asmie.frontier_backend_name())
+          assert asmie.turboquant_packed_bytes(128) == 50
           "
           node bindings/node/test_node.mjs
           if command -v go >/dev/null 2>&1; then
