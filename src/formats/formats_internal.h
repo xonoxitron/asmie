@@ -395,7 +395,7 @@ typedef struct fmt_sha256_ctx_s {
 } fmt_sha256_ctx_t;
 
 void fmt_sha256_init(fmt_sha256_ctx_t *ctx);
-void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
+ASMIE_NOINLINE void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len);
 void fmt_sha256_final(fmt_sha256_ctx_t *ctx, uint8_t out_digest[32]);
 
 ASMIE_INLINE int fmt_has_non_zero_sha256(const uint8_t digest[32]) {

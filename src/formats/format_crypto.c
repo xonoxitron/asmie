@@ -139,7 +139,7 @@ void fmt_sha256_init(fmt_sha256_ctx_t *ctx) {
     ctx->buf_len = 0U;
 }
 
-void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
+ASMIE_NOINLINE void fmt_sha256_update(fmt_sha256_ctx_t *ctx, const uint8_t *data, size_t len) {
     size_t pos = 0U;
     size_t blen;
     if (!ctx || !data || len == 0U) {
@@ -263,7 +263,8 @@ ASMIE_API void asmie_hmac_sha256(const void *key, size_t key_len,
 
     /* Inner hash: SHA256(ipad || data) */
     fmt_sha256_init(&ctx);
-    fmt_sha256_update(&ctx, ipad, 64U);
+    sha256_compress(ctx.state, ipad);
+    ctx.total_bytes = 64U;
     if (data != NULL && data_len > 0U) {
         fmt_sha256_update(&ctx, (const uint8_t *)data, data_len);
     }
@@ -271,8 +272,12 @@ ASMIE_API void asmie_hmac_sha256(const void *key, size_t key_len,
 
     /* Outer hash: SHA256(opad || inner_digest) */
     fmt_sha256_init(&ctx);
-    fmt_sha256_update(&ctx, opad, 64U);
-    fmt_sha256_update(&ctx, inner_digest, 32U);
+    sha256_compress(ctx.state, opad);
+    for (i = 0U; i < 32U; ++i) {
+        ctx.buf[i] = inner_digest[i];
+    }
+    ctx.buf_len = 32U;
+    ctx.total_bytes = 96U;
     fmt_sha256_final(&ctx, out_mac);
 
     /* Scrub all secret key material and intermediate states */
