@@ -68,8 +68,8 @@ typedef struct modem_state_s {
     modem_psm_retention_t psm;
 } modem_state_t;
 
-/* Printable 64-token table matching ASMIE's canonical vocab */
-static const char MODEM_VOCAB_CHARS[64] =
+/* Printable 64-token table matching ASMIE's canonical vocab (+1 for NUL terminator) */
+static const char MODEM_VOCAB_CHARS[65] =
     "?? abcdefghijklmnopqrstuvwxyz0123456789.,!?:;-_/\nABCDEFGHIJKLMNS";
 
 static uint32_t fnv1a_u32(uint32_t h, uint32_t v) {
