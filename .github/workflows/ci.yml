@@ -214,7 +214,7 @@ jobs:
   # 4. macOS Apple Silicon (ARM64 NEON/DotProd/FP16 Mach-O)
   macos-arm64:
     name: macOS Apple Silicon (arm64)
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
 
