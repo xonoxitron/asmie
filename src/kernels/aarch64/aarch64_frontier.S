@@ -188,9 +188,9 @@ ASMIE_FUNC_HIDDEN asmie_vec_dot_mxfp4_f32_neon
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(vdmxf_blk):
-    ASMIE_A64_PREFETCH_STRM x0, 68
+    ASMIE_A64_PREFETCH_STRM x0, 64
     ldrb    w4, [x0, #ASMIE_OFF_MXFP4_E]
-    ldr     q16, [x0, #ASMIE_OFF_MXFP4_QS]  /* 16B = 32 E2M1 nibbles (unaligned-safe!) */
+    ldur    q16, [x0, #ASMIE_OFF_MXFP4_QS]  /* 16B = 32 E2M1 nibbles (unaligned-safe!) */
     add     x0, x0, #ASMIE_SIZEOF_BLOCK_MXFP4
 
     A64_E8M0_HALF_F32 s28, w4, w5, w6, vdmxf_e
@@ -289,8 +289,8 @@ ASMIE_L(gmxf_r2):
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(gmxf_r2_blk):
-    ASMIE_A64_PREFETCH_STRM x7, 68
-    ASMIE_A64_PREFETCH_STRM x9, 68
+    ASMIE_A64_PREFETCH_STRM x7, 64
+    ASMIE_A64_PREFETCH_STRM x9, 64
 
     /* Load x[0..15] ONCE into v4..v7 for both rows */
     ldp     q4, q5, [x10], #32
@@ -298,7 +298,7 @@ ASMIE_L(gmxf_r2_blk):
 
     /* --- Row 0, low 16 weights --- */
     ldrb    w12, [x7, #ASMIE_OFF_MXFP4_E]
-    ldr     q16, [x7, #ASMIE_OFF_MXFP4_QS]
+    ldur    q16, [x7, #ASMIE_OFF_MXFP4_QS]
     add     x7, x7, #ASMIE_SIZEOF_BLOCK_MXFP4
     A64_E8M0_HALF_F32 s27, w12, w13, w14, gmxf_e0
 
@@ -322,7 +322,7 @@ ASMIE_L(gmxf_r2_blk):
 
     /* --- Row 1, low 16 weights (reusing resident v4..v7!) --- */
     ldrb    w12, [x9, #ASMIE_OFF_MXFP4_E]
-    ldr     q18, [x9, #ASMIE_OFF_MXFP4_QS]
+    ldur    q18, [x9, #ASMIE_OFF_MXFP4_QS]
     add     x9, x9, #ASMIE_SIZEOF_BLOCK_MXFP4
     A64_E8M0_HALF_F32 s28, w12, w13, w14, gmxf_e1
 
@@ -406,7 +406,7 @@ ASMIE_L(gmxf_r1):
 ASMIE_ALIGN_LOOP
 ASMIE_L(gmxf_r1_blk):
     ldrb    w12, [x7, #ASMIE_OFF_MXFP4_E]
-    ldr     q16, [x7, #ASMIE_OFF_MXFP4_QS]
+    ldur    q16, [x7, #ASMIE_OFF_MXFP4_QS]
     add     x7, x7, #ASMIE_SIZEOF_BLOCK_MXFP4
     A64_E8M0_HALF_F32 s27, w12, w13, w14, gmxf_e2
 

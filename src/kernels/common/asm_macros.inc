@@ -3,7 +3,7 @@
  * File: src/kernels/common/asm_macros.inc
  *
  * Portable GAS / Clang-IAS preprocessor + macro header for:
- *   - Object formats : ELF (Linux/*BSD/Android/bare-metal), Mach-O (macOS/iOS),
+ *   - Object formats : ELF (Linux/BSD/Android/bare-metal), Mach-O (macOS/iOS),
  *                      PE-COFF (Windows x64 / MinGW / Clang-CL)
  *   - Architectures  : x86_64 (SysV AMD64 + Win64, SSE2/AVX2/FMA/F16C/AVX-512)
  *                      AArch64 (AAPCS64, NEON/DotProd/I8MM/FP16/SVE2, BTI)
