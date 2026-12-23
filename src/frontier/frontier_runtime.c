@@ -31,6 +31,7 @@
 #include "../core/core_internal.h"
 
 #if !ASMIE_FREESTANDING
+#  include "../formats/formats_internal.h"
 #  include <errno.h>
 #  include <stdio.h>
 #  include <stdlib.h>
@@ -333,7 +334,10 @@ static asmie_status_t fr_open_atomic_tmp(const char *out_path,
     return ASMIE_ERR_IO;
 }
 
-static asmie_status_t fr_write_f32_le_arr(FILE *fp, const float *src, size_t n) {
+static asmie_status_t fr_write_f32_le_arr(FILE *fp,
+                                          const float *src,
+                                          size_t n,
+                                          fmt_sha256_ctx_t *sha) {
     uint8_t chunk[1024]; /* 256 floats per fwrite */
     size_t  i = 0U;
     while (i < n) {
@@ -351,6 +355,9 @@ static asmie_status_t fr_write_f32_le_arr(FILE *fp, const float *src, size_t n) 
         }
         if (fwrite(chunk, 1U, take * 4U, fp) != take * 4U) {
             return ASMIE_ERR_IO;
+        }
+        if (sha != NULL) {
+            fmt_sha256_update(sha, chunk, take * 4U);
         }
         i += take;
     }
@@ -446,6 +453,12 @@ asmie_status_t asmie_lora_export_file(const asmie_lora_t *lora,
     FILE *fp       = NULL;
     char *tmp_path = NULL;
     int   committed = 0;
+    int   want_sha  = ((flags & ASMIE_LORA_FLAG_HAS_SHA256) != 0U) ? 1 : 0;
+    fmt_sha256_ctx_t sha;
+
+    if (want_sha) {
+        fmt_sha256_init(&sha);
+    }
 
     st = fr_open_atomic_tmp(path, &fp, &tmp_path);
     if (st != ASMIE_OK) {
@@ -455,6 +468,9 @@ asmie_status_t asmie_lora_export_file(const asmie_lora_t *lora,
     if (fwrite(hdr_raw, 1U, sizeof(hdr_raw), fp) != sizeof(hdr_raw)) {
         st = ASMIE_ERR_IO;
         goto cleanup;
+    }
+    if (want_sha) {
+        fmt_sha256_update(&sha, hdr_raw, sizeof(hdr_raw));
     }
 
     for (l = 0U; l < lora->n_layers; l++) {
@@ -468,36 +484,28 @@ asmie_status_t asmie_lora_export_file(const asmie_lora_t *lora,
             const float *ap = NULL;
             const float *bp = NULL;
             lora_layer_get_ptrs(&lora->layers[l], bit, &ap, &bp);
-            st = fr_write_f32_le_arr(fp, ap, (size_t)lora->rank * (size_t)in_d);
+            st = fr_write_f32_le_arr(fp, ap, (size_t)lora->rank * (size_t)in_d,
+                                     want_sha ? &sha : NULL);
             if (st != ASMIE_OK) goto cleanup;
-            st = fr_write_f32_le_arr(fp, bp, (size_t)out_d * (size_t)lora->rank);
+            st = fr_write_f32_le_arr(fp, bp, (size_t)out_d * (size_t)lora->rank,
+                                     want_sha ? &sha : NULL);
             if (st != ASMIE_OK) goto cleanup;
+        }
+    }
+
+    if (want_sha) {
+        uint8_t digest[32];
+        fmt_sha256_final(&sha, digest);
+        asmie_secure_zero(&sha, sizeof(sha));
+        if (fwrite(digest, 1U, 32U, fp) != 32U) {
+            st = ASMIE_ERR_IO;
+            goto cleanup;
         }
     }
 
     if (fflush(fp) != 0) {
         st = ASMIE_ERR_IO;
         goto cleanup;
-    }
-
-    if ((flags & ASMIE_LORA_FLAG_HAS_SHA256) != 0U) {
-        /* Hash exact written [0 .. 48 + payload_bytes) via asmie_io_sha256 */
-        asmie_io_t hash_io;
-        asmie_fs_memzero(&hash_io, sizeof(hash_io));
-        st = asmie_io_open_file(&hash_io, tmp_path);
-        if (st != ASMIE_OK) {
-            goto cleanup;
-        }
-        uint8_t digest[32];
-        st = asmie_io_sha256(&hash_io, 0U, (uint64_t)sizeof(hdr_raw) + payload_bytes, digest);
-        asmie_io_close(&hash_io);
-        if (st != ASMIE_OK) {
-            goto cleanup;
-        }
-        if (fwrite(digest, 1U, 32U, fp) != 32U || fflush(fp) != 0) {
-            st = ASMIE_ERR_IO;
-            goto cleanup;
-        }
     }
 
 #if ASMIE_OS_WINDOWS

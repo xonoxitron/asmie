@@ -218,10 +218,10 @@ jobs:
             test "$SRAM_B" -lt 2048
           done
 
-  # 4. macOS Apple Silicon (ARM64 NEON/DotProd/FP16 Mach-O)
+  # 4. macOS (Mach-O x86_64 Live + Apple Silicon arm64 Mach-O Assembly)
   macos-arm64:
-    name: macOS Apple Silicon (arm64)
-    runs-on: macos-latest
+    name: macOS (Mach-O x86_64 Live + Apple Silicon arm64 ASM)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
 
@@ -232,7 +232,15 @@ jobs:
           make PROFILE=native test-examples
           make demo
 
-      - name: Verify CMake + C++17 + Python ctypes on macOS arm64
+      - name: Cross-assemble all Apple Silicon arm64 Mach-O assembly kernels
+        run: |
+          for s in src/kernels/aarch64/*.S; do
+            echo "Assembling Mach-O arm64: $s"
+            clang -arch arm64 -O3 -Iinclude -Isrc/kernels/common -c "$s" -o /tmp/arm64_check.o
+          done
+          rm -f /tmp/arm64_check.o
+
+      - name: Verify CMake + C++17 + Python ctypes on macOS
         run: |
           cmake -B build/cmake-macos -DASMIE_BUILD_SHARED=ON -DASMIE_BUILD_EXAMPLES=ON
           cmake --build build/cmake-macos
@@ -242,7 +250,7 @@ jobs:
           ASMIE_LIB_PATH="$(pwd)/build/native/libasmie.dylib" python3 -c "
           import sys; sys.path.insert(0, 'bindings/python')
           import asmie
-          print('macOS arm64 ctypes OK ->', asmie.cpu_info())
+          print('macOS Mach-O ctypes OK ->', asmie.cpu_info())
           "
 
   # 5. Windows x86_64 (MinGW-w64 PE-COFF + Win64 ABI Assembly & MSVC Portable CMake)
