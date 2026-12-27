@@ -86,7 +86,7 @@ def gen_ternary_friendly_matrix(rng, rows, cols, scale, shift=0):
     vals = []
     for r in range(rows):
         row_scale = scale * (0.75 + 0.5 * ((r * 7) % 11) / 10.0)
-        for c in range(cols):
+        for _c in range(cols):
             u = rng.uniform(0.0, 1.0)
             if u < 0.28:
                 vals.append(-row_scale)

@@ -10,6 +10,18 @@
  * Zero external dependencies (pure ISO C99 + libasmie).
  */
 
+#ifndef _WIN32
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE
+#  endif
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#    define _DARWIN_C_SOURCE
+#  endif
+#endif
+
 #include "asmie/asmie.h"
 
 #include <errno.h>
@@ -18,6 +30,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if ASMIE_OS_WINDOWS
+#  include <fcntl.h>
+#  include <io.h>
+#  include <sys/stat.h>
+#else
+#  include <fcntl.h>
+#  include <sys/stat.h>
+#  include <unistd.h>
+#endif
 
 /* Sane CLI abuse-prevention limits */
 #define ASMIE_CLI_MAX_TOKENS       UINT32_C(65536)
@@ -32,6 +53,53 @@ static volatile sig_atomic_t g_cli_interrupted = 0;
 static void cli_on_sigint(int sig) {
     ASMIE_UNUSED(sig);
     g_cli_interrupted = 1;
+}
+
+static FILE *cli_open_secure_write(const char *path) {
+    if (!path || path[0] == '\0') {
+        errno = EINVAL;
+        return NULL;
+    }
+#if ASMIE_OS_WINDOWS
+    {
+        int fd = _open(path, _O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY, _S_IREAD | _S_IWRITE);
+        if (fd < 0) {
+            return NULL;
+        }
+        FILE *fp = _fdopen(fd, "wb");
+        if (!fp) {
+            int saved = errno;
+            (void)_close(fd);
+            (void)remove(path);
+            errno = saved;
+            return NULL;
+        }
+        return fp;
+    }
+#else
+    {
+        int oflags = O_CREAT | O_EXCL | O_WRONLY;
+#ifdef O_NOFOLLOW
+        oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+        oflags |= O_CLOEXEC;
+#endif
+        int fd = open(path, oflags, (mode_t)0600);
+        if (fd < 0) {
+            return NULL;
+        }
+        FILE *fp = fdopen(fd, "wb");
+        if (!fp) {
+            int saved = errno;
+            (void)close(fd);
+            (void)unlink(path);
+            errno = saved;
+            return NULL;
+        }
+        return fp;
+    }
+#endif
 }
 
 static const char *arch_name(asmie_arch_type_t arch) {
@@ -1564,7 +1632,7 @@ int main(int argc, char **argv) {
     }
 
     if (prefix_save_path) {
-        prefix_save_fp = fopen(prefix_save_path, "wb");
+        prefix_save_fp = cli_open_secure_write(prefix_save_path);
         if (!prefix_save_fp) {
             fprintf(stderr, "Error: failed to open prefix save path '%s': %s\n",
                     prefix_save_path, strerror(errno));
@@ -1582,7 +1650,7 @@ int main(int argc, char **argv) {
         }
         asmie_sha256_hex(m_digest, model_sha_hex);
 
-        receipt_fp = fopen(receipt_path, "wb");
+        receipt_fp = cli_open_secure_write(receipt_path);
         if (!receipt_fp) {
             fprintf(stderr, "Error: failed to open receipt path '%s': %s\n",
                     receipt_path, strerror(errno));

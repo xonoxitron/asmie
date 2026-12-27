@@ -6,6 +6,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [0.4.1] - 2026-12-27 - Security Hardening, Automated Releases, SONAME & Unified 7-Tool Suite Harmonization
+
+Strictly ABI-frozen patch release preserving **100% of `ASMIE_0.1..0.4` (`114` exported `ASMIE_API` symbols, `0` leaks)** and **`0 B` bare-metal `ASMIE-NANO` / Full MCU Flash & SRAM regression**.
+
+### Added
+- **Automated Cross-Platform Release Workflow (`.github/workflows/release.yml`)**: Triggered on `v*` tag push; verifies tag/version parity, builds and tests Linux x86_64, Linux AArch64 (BTI cross), macOS arm64 (`macos-15`), and Bare-Metal Cortex-M (6 Full + Nano ELFs/BINs/HEXs) archives, emits `SHA256SUMS.txt`, signs SLSA build provenance (`actions/attest-build-provenance`), and publishes assets to GitHub Releases. All Actions pinned to 40-char Node-24 commit SHAs.
+- **Automated Parity & Hygiene Gate (`scripts/check_version_parity.py`)**: Zero-dependency Python 3 stdlib gate run in CI & Release verifying single-source-of-truth version parity against `include/asmie/asmie_platform.h`, immutable 40-char Action SHA pins across all `.github/workflows/*.yml`, and zero `U+2014` em-dashes.
+- **Unified 7-Tool `xonoxitron` Suite Positioning (`README.md`, `llms.txt`, `docs/BRAND_AND_SEO.md`)**: Added Release version badge, `llms.txt` hero link, and the canonical 7-tool suite matrix and Mermaid integration diagram spanning `ASMIE` (`v0.4.1`), `BORESIGHT` (`v0.6.0`), `METAMORPH` (`v3.2.0`), `IRONFORGE` (`v0.4.0`), `CAISSON` (`v0.1.0`), `CAPLOCK` (`v0.4.0`), and `BULKHEAD` (`v0.4.0`).
+
+### Fixed
+- **Kubernetes Sidecar Probe & Service Binding (`deploy/k8s-sidecar.yaml`)**: Switched container args from `--host 127.0.0.1` to `--host 0.0.0.0` (protected by `NetworkPolicy asmie-sidecar-default-deny`) so kubelet `httpGet` probes and the `asmie-sidecar-metrics` ClusterIP Service reach PodIP:11434 without CrashLoopBackOff; synchronized all 4 `deploy/*` manifests to `0.4.1`.
+- **Systemd Sidecar Installation Path (`Makefile`, `CMakeLists.txt`, `scripts/install.sh`, `deploy/asmie-sidecar.service`)**: `make install` and `cmake --install` now install `asmie_sidecar.py` and `bindings/python/asmie.py` into `$(PREFIX)/share/asmie/` (cleaned cleanly on `uninstall`), and `deploy/asmie-sidecar.service` sets `Environment=PYTHONPATH=/usr/local/share/asmie`.
+- **MCP `--readonly-dir` Cross-Platform Containment & Protocol `2025-06-18` (`examples/13_mcp_stdio_server/mcp_server.c`)**: Added cross-OS user-space canonical `realpath()`/`_fullpath()` containment across all 4 file-accepting MCP tools (closing arbitrary host file SHA-256 oracle outside Linux Landlock, rejecting outside paths, `..`, sibling-prefix confusion, symlinks escaping root, and JSON `\u0000` NUL bytes with `-32602`), upgraded `initialize` protocol advertisement to **`2025-06-18`** (preserving `2024-11-05` backward-compatible negotiation), and added containment regression test #11 to `--selftest`.
+- **Linux `SONAME` Alignment (`Makefile`, `deploy/Dockerfile`)**: Aligned `Makefile` Linux shared library linkage (`-Wl,-soname,libasmie.so.0` + `libasmie.so.0.4.1` -> `libasmie.so.0` -> `libasmie.so` symlinks) with `CMakeLists.txt` (`SOVERSION 0`).
+- **Node/Bun SDK `ASMIE_CLI_PATH` Contract (`bindings/node/asmie.mjs`, `bindings/node/test_node.mjs`)**: Updated `resolveCliPath()` to check `process.env.ASMIE_CLI_PATH || process.env.ASMIE_CLI` (aligning with `asmie-up`, sidecar, Docker, and systemd) with a dedicated regression test.
+- **Sidecar & Downloader Hardening (`examples/22_ollama_openai_sidecar/asmie_sidecar.py`, `tools/asmie_up.py`)**: Added 30s per-connection Slowloris socket timeout, `Transfer-Encoding` and duplicate `Content-Length` smuggling rejection (`400`), sanitized HTTP `500` error bodies (logging details only to `stderr`), and `_HttpsOnlyRedirectHandler` rejecting non-HTTPS redirect downgrades in `tools/asmie_up.py`, all covered by `--selftest` regression checks.
+- **CLI Safe File Creation & Seccomp Hardening (`src/cli/main.c`, `src/platform/platform_sandbox.c`)**: Switched `--prefix-save` and `--receipt` opens to `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC` (`0600`) preventing symlink clobber and world-readable receipts/snapshots, and extended the Linux `seccomp-bpf` denylist (`init_module`, `finit_module`, `delete_module`, `pivot_root`, `unshare`, `setns`, `process_vm_writev`, `userfaultfd`, `io_uring_setup`).
+- **Supply-Chain, Version Parity & Lint Hygiene**: Pinned all GitHub Actions in `.github/workflows/{ci,security,release}.yml` to 40-char Node-24 commit SHAs; fixed `.github/dependabot.yml` (removed non-existent labels, added `docker` `/deploy` ecosystem); synced `SECURITY.md`, `CONTRIBUTING.md` (`28` examples), `.github/ISSUE_TEMPLATE/bug_report.md`, and all SDK/test manifests (`ci.yml`, `test_e2e_dx.sh`, `integration.rs` now resolve version dynamically); resolved `ruff` (`F401`/`B023`/`B007`) and Rust `clippy::pedantic` findings.
+
+---
+
 ## [0.4.0] - 2026 Frontier Architectures, ICLR 2026 TurboQuant KV, OCP MXFP4, Hot-Swap LoRA, Edge Multimodal & Live Roofline Proof
 
 ### Added

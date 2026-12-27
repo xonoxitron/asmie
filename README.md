@@ -10,6 +10,7 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/xonoxitron/asmie/ci.yml?branch=main&style=flat-square&label=CI&labelColor=18181B&color=27272A)](https://github.com/xonoxitron/asmie/actions/workflows/ci.yml)
 [![Security](https://img.shields.io/github/actions/workflow/status/xonoxitron/asmie/security.yml?branch=main&style=flat-square&label=Security&labelColor=18181B&color=27272A)](https://github.com/xonoxitron/asmie/actions/workflows/security.yml)
+[![Release](https://img.shields.io/badge/Release-v0.4.1-FF541F?style=flat-square&labelColor=18181B)](https://github.com/xonoxitron/asmie/releases/tag/v0.4.1)
 [![Core](https://img.shields.io/badge/Core-Pure%20ASM%20%2B%20C99-FF541F?style=flat-square&labelColor=18181B)](docs/ARCHITECTURE.md)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero%20Freestanding-27272A?style=flat-square&labelColor=18181B)](docs/ARCHITECTURE.md)
 [![Bare-Metal MCU](https://img.shields.io/badge/Nano--MCU-2.9KB%20Flash%20%C2%B7%201.5KB%20SRAM-FF541F?style=flat-square&labelColor=18181B)](mcu/README.md)
@@ -24,11 +25,12 @@
 <p>
   <a href="#pick-your-best-model-in-10-seconds"><strong>10-Second Model Picker</strong></a> ·
   <a href="#30-second-quickstart"><strong>Quickstart</strong></a> ·
-  <a href="#whats-new-in-v040"><strong>v0.4.0</strong></a> ·
+  <a href="#whats-new-in-v041"><strong>v0.4.1</strong></a> ·
   <a href="#28-production-examples"><strong>28 Examples</strong></a> ·
   <a href="#asmie-nano-sub-3-kb-flash--sub-2-kb-sram-mcus--cellular-iot"><strong>Nano-MCU &amp; IoT</strong></a> ·
   <a href="#verified-benchmarks-roofline-proof--bare-metal-footprint"><strong>Benchmarks &amp; Roofline Proof</strong></a> ·
-  <a href="#comparison"><strong>Comparison</strong></a> ·
+  <a href="#unified-7-tool-xonoxitron-suite"><strong>7-Tool Suite</strong></a> ·
+  <a href="llms.txt"><strong>llms.txt</strong></a> ·
   <a href="#documentation"><strong>Docs</strong></a>
 </p>
 
@@ -85,7 +87,16 @@ PowerShell on Windows: `.\scripts\asmie-up.ps1 doctor`, `.\scripts\asmie-up.ps1 
 
 ---
 
-## What's New in v0.4.0
+## What's New in v0.4.1
+
+`v0.4.1` is a strictly ABI-frozen patch & security-hardening release (**`ASMIE_0.1..0.4` 100% frozen at `114` symbols, `0 B` bare-metal MCU regression**) synchronizing ASMIE into the **Unified 7-Tool `xonoxitron` Suite** and shipping automated signed cross-platform releases:
+
+- **MCP `2025-06-18` & Cross-OS `--readonly-dir` Containment (`examples/13_mcp_stdio_server/mcp_server.c`)**: Enforces cross-platform canonical `realpath()`/`_fullpath()` root containment across all 4 file-accepting MCP tools even without Linux Landlock (blocking outside files, `..`, sibling-prefix, and symlink escapes with `-32602` plus JSON `\u0000` rejection), and upgrades protocol negotiation to **`2025-06-18`** (preserving `2024-11-05` backward compatibility).
+- **Production Deployment, SONAME & Installer Parity (`deploy/`, `Makefile`, `CMakeLists.txt`)**: Fixed Kubernetes sidecar kubelet probe / Service binding (`--host 0.0.0.0` under `NetworkPolicy`), aligned Linux `SONAME` (`libasmie.so.0` + symlinks) between `Makefile` and `CMakeLists.txt`, installed `asmie_sidecar.py` + `asmie.py` to `$(PREFIX)/share/asmie/` with `PYTHONPATH=/usr/local/share/asmie` in `deploy/asmie-sidecar.service`, and bumped all 4 `deploy/*` manifests to `0.4.1`.
+- **Sidecar, Downloader, CLI & Sandbox Hardening**: Added 30s Slowloris socket timeout, `Transfer-Encoding` / duplicate `Content-Length` smuggling rejection (`400`), and HTTP `500` error sanitization to `asmie_sidecar.py`; added `_HttpsOnlyRedirectHandler` to `tools/asmie_up.py`; hardened `--prefix-save`/`--receipt` in `src/cli/main.c` with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0600`); expanded Linux `seccomp-bpf` denylist (`init_module`, `pivot_root`, `unshare`, `setns`, `process_vm_writev`, `userfaultfd`, `io_uring_setup`); and fixed `bindings/node/asmie.mjs` to honor `ASMIE_CLI_PATH || ASMIE_CLI`.
+- **Automated Tagged Release Pipeline & Pinned Node-24 Supply Chain (`.github/workflows/release.yml`)**: Added automated `v*` release workflow publishing Linux x86_64, Linux AArch64, macOS arm64 (`macos-15`), and Bare-Metal Cortex-M (6 ELFs) tarballs + `SHA256SUMS.txt` + SLSA `actions/attest-build-provenance`, with 100% 40-char Node-24 Action SHA pins and `scripts/check_version_parity.py`.
+
+### v0.4.0 Frontier Platform Highlights (Preserved & Verified)
 
 `v0.4.0` keeps `ASMIE_0.1`, `ASMIE_0.2`, and `ASMIE_0.3` 100% ABI-frozen (chained `ASMIE_0.4` in `pkg/libasmie.map` with **114 exported `ASMIE_API` symbols**, `0` leaks, **10 freestanding C99 headers**, and **`0 B` bare-metal MCU regression**) while delivering 2026 frontier model architectures, live physical roofline proofs against OpenBLAS & GCC AutoVec, and 100% offline edge multimodal frontends:
 
@@ -647,17 +658,55 @@ asmie/
 ├── examples/               # 28 auto-testable production examples (DeltaNet, TurboQuant, LoRA, Prefix, Voice/Vision, Sidecar, MCP, RAG, IoT)
 ├── deploy/                 # Production Dockerfile, docker-compose.yml, hardened Kubernetes Pod sidecar & systemd unit
 ├── bindings/
-│   ├── python/asmie.py     # Zero-pip Python 3 stdlib ctypes binding (v0.4.0, all 114 ASMIE_0.1..0.4 APIs)
-│   ├── cpp/asmie.hpp       # Header-only C++17/C++20 RAII binding (v0.4.0, frontier + multimodal + Nano)
+│   ├── python/asmie.py     # Zero-pip Python 3 stdlib ctypes binding (v0.4.1, all 114 ASMIE_0.1..0.4 APIs)
+│   ├── cpp/asmie.hpp       # Header-only C++17/C++20 RAII binding (v0.4.1, frontier + multimodal + Nano)
 │   ├── node/               # Zero-npm Node.js / Bun / Deno ESM + TypeScript SDK + direct WASM32/WASM64 bridge
-│   ├── go/                 # Zero-dep race-free Go cgo binding (v0.4.0: full + Nano + frontier)
-│   └── rust/               # Zero-crate Rust RAII binding (v0.4.0: #![no_std] nano + std auto-zeroize Drop + frontier)
+│   ├── go/                 # Zero-dep race-free Go cgo binding (v0.4.1: full + Nano + frontier)
+│   └── rust/               # Zero-crate Rust RAII binding (v0.4.1: #![no_std] nano + std auto-zeroize Drop + frontier)
 ├── pkg/                    # pkg-config manifest (asmie.pc.in) & chained ELF version script (ASMIE_0.1..0.4, 114 symbols)
 ├── tools/ & scripts/       # model_catalog.json (18 models), asmie_up.py, scripts/asmie-up{,.ps1}, convert_to_asmie.py, installers
 ├── tests/ & benchmarks/    # 8 C suites (incl. test_frontier), 10-gate E2E DX, bench_asmie & bench_prove.py roofline proof
 ├── assets/                 # Swiss Architectural Silicon dark/light SVGs & lossless studio PNGs
 ├── docs/                   # Architecture, arXiv Research (2015-2026), ISA Spec, Benchmarks, Porting & Brand
 └── llms.txt, AGENTS.md, skills/asmie/SKILL.md  # Agent-native discovery & operational manifests
+```
+
+---
+
+## Unified 7-Tool `xonoxitron` Suite
+
+`ASMIE` serves as **Pillar 0A (Bare-Metal Local AI Substrate)** in the **Unified 7-Tool `xonoxitron` Suite**. Every tool runs **100% standalone on Day 1** (zero mandatory SaaS, air-gap ready) with strict cryptographic trust-boundary separation: `ASMIE`, `BORESIGHT`, and `METAMORPH` operate strictly **outside** the deterministic zero-LLM Rust security TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`).
+
+| Pillar | Repository | Version & License | Plane | Core Non-Overlapping Responsibility |
+| :-: | :--- | :---: | :--- | :--- |
+| **0A** | [**`xonoxitron/asmie`**](https://github.com/xonoxitron/asmie) *(this repo)* | `v0.4.1` · MIT | **Bare-Metal Local AI Substrate** | Pure multi-ISA assembly + freestanding ISO C99 LLM engine (`2.9 KB` Nano-MCU to `671B+` MoE, `2.39x` OpenBLAS, TurboQuant KV, MXFP4, DeltaNet, `.asml` LoRA, `ASPX` prefix, CET/BTI, SHA-256/HMAC receipts, Linux sandbox, OpenAI/Ollama sidecar, MCP `2025-06-18`, 6 zero-dep SDKs) |
+| **0B** | [**`xonoxitron/boresight`**](https://github.com/xonoxitron/boresight) | `v0.6.0` · MIT | **Offline Threat Intel & Enricher** | 100% local offensive/defensive intelligence engine powered natively by **`ASMIE`** (`15.3K` H1 reports, `11` feeds, `6.3K` CVEs / `1.8K` KEV, `74.8K` Int8 `ARAG v1` vectors, MCP `2025-06-18`, offline SARIF/SBOM/OCSF enricher, KEV/CTI/PoV seed exporter) |
+| **0C** | [**`xonoxitron/metamorph`**](https://github.com/xonoxitron/metamorph) | `v3.2.0` · Apache-2.0 | **Autonomous Zero-Day Research & PoV Factory** | 9-stage differential vulnerability-research & red-team operator CLI/Skill (`M->H`, 16 fail-closed gates, PoC quarantine, CVE 5.1/CVSS 4.0 dossiers, agent-trap bypass loop) consuming air-gapped local models via **`ASMIE`**'s OpenAI/Ollama sidecar (`:11434`) & prior-art exports from `BORESIGHT` |
+| **1** | [**`xonoxitron/ironforge`**](https://github.com/xonoxitron/ironforge) | `v0.4.0` · Apache-2.0 | **Pre-Deploy Build & Merge Control Plane** | Hermetic TR39/MCP `context.lock`, cumulative $N$-PR Flat-CSR Datalog `SBM/v1` ledger, Gate 3 `NO_AI_AUTHORED_SPECS` ProofLock, RFC 9591 FROST `IntentSeal/v1`, deterministic CycloneDX 1.6 SBOM, and signed EU CRA 2027 `BuildTrustBundle/v1` (Pure Rust, 0 runtime LLMs) |
+| **2** | [**`xonoxitron/caisson`**](https://github.com/xonoxitron/caisson) | `v0.1.0` · Apache-2.0 | **Dual-Lineage LangSec `.bee` & C7 Declassifier Foundry** | Out-of-band split-plane dual-lineage foundry (jailed `ftlc-caisson` + `--facts` + 200-mutant PoV + outer Clang ASan/WASI MVP + `wasmparser` + FROST `IntentSeal/v1`) producing signed `BULKHEAD` `EnvoyWasm` `.bee` shields and `CAPLOCK` C7 zero-import WASI declassifiers |
+| **3** | [**`xonoxitron/caplock`**](https://github.com/xonoxitron/caplock) | `v0.4.0` · Apache-2.0 | **L7 Capability, Taint & LLM/MCP Broker** | `0.28 us` offline Biscuit attenuation, `54 ns` `FIDES` `(C,I)` taint PDP + Hard Context Split enforcing pinned `CAISSON` C7 declassifiers, `32 ns` `EpochTree` (`<50 ms` kill + gossip), `CHeaT` canaries, GCRA velocity breaker, OCSF `ActionReceipt/v1`, and keyless LLM/MCP broker wrapping local `ASMIE`/`BORESIGHT` endpoints |
+| **4** | [**`xonoxitron/bulkhead`**](https://github.com/xonoxitron/bulkhead) | `v0.4.0` · Apache-2.0 | **Linux eBPF CO-RE, Airlock Min-Cut, RAM-KEV & Forensics** | Verifier-safe static eBPF CO-RE 64B causal flight recorder (`48B` peak stack, 0 Ring-0 kmods), `5-283 us` Airlock Dinic min-cut, `22 ms` ELF RAM-KEV, Host JIT-LLM Sniffer, `.bee` admission/shadow-gate/`<10 ms` watchdog, `10.1M/s` SIEM compression, and `<24h` atomic EU CRA forensics |
+
+```mermaid
+flowchart TB
+    AS["ASMIE (v0.4.1, MIT) - Bare-Metal Local AI Substrate (2.9KB MCU to 671B MoE, OpenAI/Ollama Sidecar, MCP 2025-06-18, SHA-256 Receipts, Sandbox)"]
+    BS["BORESIGHT (v0.6.0, MIT) - Offline Threat Intel & Enricher (15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM/OCSF)"]
+    MM["METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory (9-Stage Differential Loop, CVE 5.1, Agent-Trap Bypass)"]
+
+    subgraph DEF["Deterministic Zero-LLM Security Planes (0 Runtime LLMs in Any Blocking Path)"]
+        IF["IRONFORGE (v0.4.0, Apache-2.0) - Pre-Deploy Build & Merge Control Plane (context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1)"]
+        CS["CAISSON (v0.1.0, Apache-2.0) - Dual-Lineage LangSec Foundry (.bee Shields & C7 Zero-Import WASI Declassifiers)"]
+        CL["CAPLOCK (v0.4.0, Apache-2.0) - L7 Capability, FIDES (C,I) Taint & Keyless LLM/MCP Broker (<50ms Epoch Kill)"]
+        BH["BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE, Airlock Min-Cut, RAM-KEV & EU CRA Forensics"]
+    end
+
+    AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA, Sandbox)"| BS
+    AS -->|"Air-Gapped Local OpenAI/Ollama Sidecar (:11434)"| MM
+    BS -->|"Prior-Art Exports & CVE/KEV Enrich"| MM
+    BS -->|"Curated CTI Packs, PoV Seeds & KEV Catalogs"| DEF
+    AS -.->|"SHA-256 Model Pins & HMAC Receipts (AI-BOM)"| IF
+    CL -.->|"Zero-Trust L7 Broker & FIDES Taint Gate over Sidecar/MCP"| AS
+    BH -.->|"Pinned ELF Build-ID Allowlist & Kernel Containment"| AS
 ```
 
 ---

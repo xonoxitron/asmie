@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 project(asmie
-    VERSION 0.4.0
+    VERSION 0.4.1
     DESCRIPTION "ASMIE - Pure Cross-Platform Assembly LLM Inference Engine"
     LANGUAGES C ASM
 )
@@ -370,3 +370,16 @@ install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/asmie"
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/asmie.pc"
     DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig"
 )
+
+if(NOT ASMIE_MCU AND NOT ASMIE_FREESTANDING)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/22_ollama_openai_sidecar/asmie_sidecar.py")
+        install(PROGRAMS "${CMAKE_CURRENT_SOURCE_DIR}/examples/22_ollama_openai_sidecar/asmie_sidecar.py"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/asmie"
+        )
+    endif()
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/asmie.py")
+        install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/bindings/python/asmie.py"
+            DESTINATION "${CMAKE_INSTALL_DATADIR}/asmie"
+        )
+    endif()
+endif()

@@ -21,7 +21,7 @@ jobs:
     name: Static Analysis (-fanalyzer, cppcheck, shellcheck)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install static analysis & cross-header check tools
         run: |
@@ -60,7 +60,7 @@ jobs:
     name: ASan + UBSan + LSan, TSan & Adversarial Fuzzing
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build tools & Python
         run: |
@@ -77,7 +77,7 @@ jobs:
     name: Valgrind Memcheck (x86_64 ASM) & ELF Hardening Gate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install build tools, Valgrind & binutils
         run: |

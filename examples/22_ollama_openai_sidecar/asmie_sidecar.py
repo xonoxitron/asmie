@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE - Assembly Inference Engine v0.4.0
+ASMIE - Assembly Inference Engine v0.4.1
 Example 22: Zero-Dependency Production OpenAI + Ollama + Kubernetes Sidecar
 
 100% Python 3 standard library (ZERO pip packages, ZERO external frameworks).
@@ -60,9 +60,10 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import uuid
 
-SIDECAR_VERSION = "0.4.0"
+SIDECAR_VERSION = "0.4.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11434
+DEFAULT_SOCKET_TIMEOUT = 30.0
 DEFAULT_MAX_BODY_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_MAX_TOKENS_CAP = 512
 CTX_FLAG_TURBOQUANT_KV = 1 << 2
@@ -70,7 +71,7 @@ VALID_KV_TYPES = ("f32", "f16", "i8", "q8_0", "q4_0", "turboquant")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 PY_BINDINGS_DIR = REPO_ROOT / "bindings" / "python"
-if str(PY_BINDINGS_DIR) not in sys.path:
+if PY_BINDINGS_DIR.is_dir() and str(PY_BINDINGS_DIR) not in sys.path:
     sys.path.insert(0, str(PY_BINDINGS_DIR))
 
 
@@ -1061,6 +1062,7 @@ class SidecarHTTPServer(ThreadingHTTPServer):
 
 class SidecarHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = DEFAULT_SOCKET_TIMEOUT  # Anti-Slowloris per-connection socket timeout
     server: SidecarHTTPServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -1120,7 +1122,12 @@ class SidecarHandler(BaseHTTPRequestHandler):
         return hmac.compare_digest(provided.encode("utf-8"), api_key.encode("utf-8"))
 
     def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], int, str]:
-        cl_raw = self.headers.get("Content-Length")
+        if self.headers.get("Transfer-Encoding") is not None:
+            return None, 400, "Transfer-Encoding is not supported"
+        cl_values = self.headers.get_all("Content-Length") or []
+        if len(cl_values) > 1:
+            return None, 400, "Duplicate Content-Length header"
+        cl_raw = cl_values[0] if cl_values else None
         if cl_raw is None:
             return {}, 200, ""
         try:
@@ -1159,6 +1166,9 @@ class SidecarHandler(BaseHTTPRequestHandler):
         st.metrics.inc_active()
         status = 500
         try:
+            if self.headers.get("Transfer-Encoding") is not None:
+                status = self._send_error_json(400, "Transfer-Encoding is not supported")
+                return
             if not self._check_auth(path):
                 status = self._send_error_json(
                     401, "Missing or invalid Bearer API key", "authentication_error"
@@ -1201,10 +1211,13 @@ class SidecarHandler(BaseHTTPRequestHandler):
                     status = self._send_error_json(404, f"Unknown endpoint: {path}", "not_found")
             else:
                 status = self._send_error_json(405, f"Method {method} not allowed")
-        except BrokenPipeError:
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             status = 499
         except Exception as exc:  # pylint: disable=broad-except
-            status = self._send_error_json(500, f"Internal sidecar error: {exc}", "server_error")
+            sys.stderr.write(
+                f"[asmie-sidecar][ERROR] {method} {path}: {type(exc).__name__}: {exc}\n"
+            )
+            status = self._send_error_json(500, "Internal sidecar error", "server_error")
         finally:
             st.metrics.dec_active()
             st.metrics.record_request(path, method, status, time.monotonic() - t0)
@@ -2235,6 +2248,37 @@ def run_selftest(args: argparse.Namespace) -> int:
                 "GET /metrics (Prometheus exposition v0.0.4)",
                 f"status={st_m}",
             )
+
+            # 17. Anti-smuggling & Slowloris defense: Transfer-Encoding -> 400 + socket timeout set
+            smug_hdr = dict(auth_hdr)
+            smug_hdr["Transfer-Encoding"] = "chunked"
+            st_te, _, raw_te = _http_call(port, "POST", "/v1/completions", b"{}", smug_hdr)
+            check(
+                st_te == 400 and SidecarHandler.timeout == DEFAULT_SOCKET_TIMEOUT and SidecarHandler.timeout > 0,
+                "Anti-smuggling Transfer-Encoding rejection (400) + 30s Slowloris socket timeout",
+                f"status={st_te} timeout={SidecarHandler.timeout} body={raw_te!r}",
+            )
+
+            # 18. HTTP 500 error sanitization (never leaks internal paths/exceptions to clients)
+            orig_info = backend.info
+            secret_sentinel = "/secret/internal/host/path/leak"
+
+            def _boom_info() -> Dict[str, Any]:
+                raise RuntimeError(f"boom {secret_sentinel}")
+
+            backend.info = _boom_info  # type: ignore[method-assign]
+            try:
+                st_500, _, raw_500 = _http_call(port, "GET", "/v1/models", headers=auth_hdr)
+            finally:
+                backend.info = orig_info  # type: ignore[method-assign]
+            j_500 = json.loads(raw_500)
+            check(
+                st_500 == 500
+                and j_500.get("error", {}).get("message") == "Internal sidecar error"
+                and secret_sentinel.encode("utf-8") not in raw_500,
+                "HTTP 500 responses sanitize internal exceptions & host paths",
+                f"status={st_500} body={raw_500!r}",
+            )
         finally:
             srv.shutdown()
             srv.server_close()
@@ -2256,7 +2300,7 @@ def run_selftest(args: argparse.Namespace) -> int:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="asmie_sidecar.py",
-        description="ASMIE v0.4.0 zero-dependency OpenAI + Ollama + K8s production sidecar",
+        description=f"ASMIE v{SIDECAR_VERSION} zero-dependency OpenAI + Ollama + K8s production sidecar",
     )
     p.add_argument("-m", "--model", default=os.environ.get("ASMIE_MODEL"), help="Model file path")
     p.add_argument("--model-name", default=os.environ.get("ASMIE_MODEL_NAME"), help="Exposed model alias")

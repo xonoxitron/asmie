@@ -434,7 +434,7 @@ def dequantize_to_f32(raw, dtype, ne):
             q_pos = 0
             out_pos = b * 256
             for _ in range(4):
-                def _get_sm(j):
+                def _get_sm(j, sc=sc):
                     if j < 4:
                         return sc[j] & 63, sc[j + 4] & 63
                     return ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4),

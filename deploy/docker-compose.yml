@@ -1,4 +1,4 @@
-# ASMIE - Assembly Inference Engine v0.3.0
+# ASMIE - Assembly Inference Engine v0.4.1
 # One-Command Hardened Docker Compose Stack (OpenAI + Ollama + Prometheus Sidecar)
 #
 # Quickstart:
@@ -12,7 +12,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: runtime-sidecar
-    image: asmie-sidecar:0.3.0
+    image: asmie-sidecar:0.4.1
     container_name: asmie-sidecar
     restart: unless-stopped
     user: "65532:65532"

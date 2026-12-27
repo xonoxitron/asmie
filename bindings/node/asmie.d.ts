@@ -1,5 +1,5 @@
 /**
- * ASMIE - Assembly Inference Engine (v0.4.0)
+ * ASMIE - Assembly Inference Engine (v0.4.1)
  * bindings/node/asmie.d.ts - TypeScript Definitions for Zero-Dependency ESM SDK
  */
 
@@ -314,6 +314,7 @@ export declare class AsmieClient {
   lora(options: GenerateOptions & { lora: string }): Promise<GenerateResult>;
 }
 
+/** Resolve `asmie-cli` path via explicit arg, `ASMIE_CLI_PATH`, `ASMIE_CLI`, or local build dir. */
 export declare function resolveCliPath(explicitPath?: string): string;
 export declare function resolveWatPaths(options?: {
   wat32Path?: string;

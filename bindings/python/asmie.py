@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE (Assembly Inference Engine) v0.4.0 - Zero-Dependency Python 3 ctypes Binding.
+ASMIE (Assembly Inference Engine) v0.4.1 - Zero-Dependency Python 3 ctypes Binding.
 
 Requires ZERO pip packages (100% Python 3 standard library). Loads `libasmie.so`
 (Linux/BSD), `libasmie.dylib` (macOS), or `libasmie.dll` / `asmie.dll` (Windows).
@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 __all__ = [
     "AsmieError",
     "CpuInfo",

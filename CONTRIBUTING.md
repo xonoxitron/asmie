@@ -50,9 +50,10 @@ setarch x86_64 -R make PROFILE=tsan test
 # 5. Pure freestanding C99 build (zero libc, zero asm)
 make PROFILE=portable lib
 
-# 6. Build & live-test all 12 production examples + static security audit
+# 6. Build & live-test all 28 production examples + static security & parity audits
 make test-examples
 make audit
+python3 scripts/check_version_parity.py
 
 # 7. Cross-compilation checks (if cross-toolchains are installed)
 make PROFILE=aarch64 all

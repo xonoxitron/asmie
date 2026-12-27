@@ -1,6 +1,6 @@
 {
   "schema": "asmie-catalog-v1",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "tiers": {
     "nano-mcu": {
       "label": "Nano MCU (2 KB SRAM / 3 KB Flash)",

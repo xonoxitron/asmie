@@ -62,7 +62,8 @@ fn gen_test_models(dir: &Path) -> PathBuf {
 
 #[test]
 fn test_platform_isa_and_crypto() {
-    assert_eq!(version(), "0.4.0");
+    assert_eq!(version(), ffi::ASMIE_VERSION_STRING);
+    assert_eq!(version(), env!("CARGO_PKG_VERSION"));
     let isa = detect_isa();
     assert_ne!(isa & ffi::ASMIE_ISA_PORTABLE, 0);
     assert!(check_isa(ffi::ASMIE_ISA_PORTABLE).is_ok());

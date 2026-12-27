@@ -1,8 +1,8 @@
-//! ASMIE - Assembly Inference Engine (v0.4.0)
+//! ASMIE - Assembly Inference Engine (v0.4.1)
 //!
 //! Zero-crate-dependency safe RAII Rust bindings linking directly against `libasmie`:
 //! - `#![no_std]`-compatible `ffi`, `nano` (`NanoModel`, `NanoContext`), and `frontier`
-//!   modules (FWHT, TurboQuant 3-bit KV, OCP MXFP4, Gated DeltaNet, Audio Mel, Vision Patch)
+//!   modules (FWHT, `TurboQuant` 3-bit KV, OCP MXFP4, Gated `DeltaNet`, Audio Mel, Vision Patch)
 //! - Hosted `std` RAII wrappers (`Model`, `Context`, `Grammar`, `Lora`, prefix snapshots,
 //!   N-gram speculative decoding, embeddings, profiler, SHA-256 verification, sandbox
 //!   confinement, and automatic `Drop` zeroization)

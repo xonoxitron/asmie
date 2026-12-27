@@ -33,7 +33,7 @@ import urllib.request
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, ".."))
 CATALOG_PATH = os.path.join(TOOLS_DIR, "model_catalog.json")
-ASMIE_UP_VERSION = "0.4.0"
+ASMIE_UP_VERSION = "0.4.1"
 
 VALID_TIERS = (
     "nano-mcu",
@@ -484,6 +484,19 @@ def resolve_hf_uri(uri):
     return f"https://huggingface.co/{owner}/{repo}/resolve/main/{rel_file}", parts[-1]
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject HTTP/file/ftp redirect downgrades during remote HTTPS downloads."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        parsed = urllib.parse.urlparse(resolved)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError(
+                f"Refused non-HTTPS redirect from {req.full_url!r} to {resolved!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def download_https_atomic(url, dest_path):
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
@@ -496,7 +509,8 @@ def download_https_atomic(url, dest_path):
     total = 0
     try:
         req = urllib.request.Request(url, headers={"User-Agent": f"asmie-up/{ASMIE_UP_VERSION}"})
-        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp_path, "wb") as out_f:
+        opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+        with opener.open(req, timeout=60) as resp, open(tmp_path, "wb") as out_f:
             while True:
                 chunk = resp.read(131072)
                 if not chunk:
@@ -1109,7 +1123,7 @@ def run_selftest():
         assert_ok(32 + n_data_bytes == len(ndata), "ASMN data_bytes exact")
         assert_ok((zlib.crc32(ndata[32:]) & 0xFFFFFFFF) == n_crc, "ASMN CRC32 valid")
 
-        # 5. Security guards: reject file:// URL and path traversal
+        # 5. Security guards: reject file:// URL, path traversal, and HTTPS->HTTP redirects
         rejected_file = False
         try:
             pull_model("file:///etc/passwd", catalog, out_dir=tmpd)
@@ -1123,6 +1137,27 @@ def run_selftest():
         except ValueError:
             rejected_trav = True
         assert_ok(rejected_trav, "reject path traversal model id")
+
+        redir_handler = _HttpsOnlyRedirectHandler()
+        base_req = urllib.request.Request("https://huggingface.co/owner/repo/resolve/main/m.gguf")
+        rejected_http_redir = False
+        try:
+            redir_handler.redirect_request(base_req, None, 302, "Found", {}, "http://downgrade.example/m.gguf")
+        except ValueError:
+            rejected_http_redir = True
+        assert_ok(rejected_http_redir, "reject https -> http redirect downgrade")
+
+        rejected_file_redir = False
+        try:
+            redir_handler.redirect_request(base_req, None, 302, "Found", {}, "file:///etc/passwd")
+        except ValueError:
+            rejected_file_redir = True
+        assert_ok(rejected_file_redir, "reject https -> file:// redirect")
+
+        ok_redir = redir_handler.redirect_request(
+            base_req, None, 302, "Found", {}, "https://cdn-lfs.huggingface.co/m.gguf"
+        )
+        assert_ok(ok_redir is not None and ok_redir.full_url.startswith("https://"), "allow https -> https redirect")
 
         # 6. Non-interactive wizard & serve --dry-run
         w_proc = subprocess.run(

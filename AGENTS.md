@@ -1,6 +1,6 @@
 # AGENTS.md: ASMIE Engineering & Verification Contract
 
-This file defines the architectural invariants, directory map, strict constraints, and verification commands for autonomous coding agents and contributors working on **ASMIE (Assembly Inference Engine)** (`v0.4.0`).
+This file defines the architectural invariants, directory map, strict constraints, and verification commands for autonomous coding agents and contributors working on **ASMIE (Assembly Inference Engine)** (`v0.4.1`).
 
 ---
 
@@ -54,7 +54,7 @@ This file defines the architectural invariants, directory map, strict constraint
 | `src/cli/` | Agent-native `asmie-cli` (`--json`, `--kv-type turboquant`, `--lora`, `--prefix-*`, `--spec-ngram`, `--embed`, `--nano-bench`, `0/1/2`) |
 | `mcu/` | 6 bare-metal Cortex-M ELFs (3 Nano + 3 Full), QEMU harnesses & 4 board targets (`mcu/targets/`) |
 | `examples/` & `deploy/` | 28 auto-testable production examples (`examples/README.md`) & Docker/Compose/K8s/systemd stack |
-| `bindings/` | Zero-dep SDKs (`0.4.0`): `python/asmie.py`, `cpp/asmie.hpp`, `node/`, `go/`, `rust/` (`#![no_std]` + `std`) |
+| `bindings/` | Zero-dep SDKs (`0.4.1`): `python/asmie.py`, `cpp/asmie.hpp`, `node/`, `go/`, `rust/` (`#![no_std]` + `std`) |
 | `tests/` & `benchmarks/` | 8 C suites (incl. `test_frontier`, `test_nano`, `test_fuzz_security`, `test_diff_fuzz`, `test_isa_parity`, `test_e2e_dx.sh`), `bench_asmie` & `bench_prove.py` |
 | `tools/` & `scripts/` | `model_catalog.json` (18 models), `asmie_up.py`, `asmie-up{,.ps1}`, `convert_to_asmie.py`, `gen_test_models.py`, installers |
 | `assets/` & `docs/` | Swiss Architectural Silicon SVGs/PNGs, specs, benchmarks, porting, brand guide |

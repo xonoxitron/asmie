@@ -41,8 +41,7 @@ fn main() {
 
         let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
         let prefer_dynamic = env::var("ASMIE_LINK_DYNAMIC")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let has_static = lib_dir.join("libasmie.a").exists() || lib_dir.join("asmie.lib").exists();
         let has_shared = lib_dir.join("libasmie.so").exists()
             || lib_dir.join("libasmie.dylib").exists()

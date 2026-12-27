@@ -226,7 +226,7 @@ static size_t asmie_bpf_add_deny(struct sock_filter *flt, size_t n,
 
 static asmie_status_t asmie_sandbox_apply_seccomp(const asmie_sandbox_cfg_t *cfg,
                                                   uint32_t *layers) {
-    struct sock_filter flt[64];
+    struct sock_filter flt[96];
     struct sock_fprog prog;
     size_t n = 0U;
     const size_t cap = sizeof(flt) / sizeof(flt[0]);
@@ -311,6 +311,33 @@ static asmie_status_t asmie_sandbox_apply_seccomp(const asmie_sandbox_cfg_t *cfg
 #endif
 #ifdef __NR_setgid32
     n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_setgid32);
+#endif
+#ifdef __NR_init_module
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_init_module);
+#endif
+#ifdef __NR_finit_module
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_finit_module);
+#endif
+#ifdef __NR_delete_module
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_delete_module);
+#endif
+#ifdef __NR_pivot_root
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_pivot_root);
+#endif
+#ifdef __NR_unshare
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_unshare);
+#endif
+#ifdef __NR_setns
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_setns);
+#endif
+#ifdef __NR_process_vm_writev
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_process_vm_writev);
+#endif
+#ifdef __NR_userfaultfd
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_userfaultfd);
+#endif
+#ifdef __NR_io_uring_setup
+    n = asmie_bpf_add_deny(flt, n, cap, (uint32_t)__NR_io_uring_setup);
 #endif
 
     if (!allow_net) {

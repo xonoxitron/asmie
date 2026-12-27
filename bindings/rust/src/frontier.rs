@@ -1,8 +1,8 @@
-//! Safe `#![no_std]`-compatible and `std` RAII wrappers for ASMIE v0.4.0 Frontier
+//! Safe `#![no_std]`-compatible and `std` RAII wrappers for ASMIE v0.4.1 Frontier
 //! & Multimodal primitives (`asmie_frontier.h`, `asmie_multimodal.h`):
-//! - FWHT & TurboQuant 3-bit KV compression
+//! - FWHT & `TurboQuant` 3-bit KV compression
 //! - OCP MXFP4 (E8M0 + E2M1) quantization & SIMD GEMV
-//! - Gated DeltaNet linear-time recurrent attention step
+//! - Gated `DeltaNet` linear-time recurrent attention step
 //! - Hot-swappable `.asml` LoRA adapters (with `Drop` cleanup)
 //! - Audio log-Mel spectrogram (FP32 & PCM16), Vision RGB888 patch embedding,
 //!   and cross-modal linear projection.

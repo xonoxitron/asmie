@@ -20,7 +20,7 @@ jobs:
     name: Linux x86_64 (Native, Examples, Portable, ASan/UBSan, TSan, CMake, Bindings)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install toolchains, Ninja, shellcheck, Node.js & Python
         run: |
@@ -33,7 +33,9 @@ jobs:
             python3 python3-pil
 
       - name: Strict 9-target header ABI check (all 10 public headers incl. asmie_nano, asmie_frontier, asmie_multimodal)
-        run: make check-headers
+        run: |
+          python3 scripts/check_version_parity.py
+          make check-headers
 
       - name: Build native library, shared library, CLI & run full test suite (all 8 C suites incl. test_frontier)
         run: |
@@ -91,11 +93,13 @@ jobs:
           EOF
           done
           ASMIE_LIB_PATH="$(pwd)/build/native/libasmie.so" python3 -c "
-          import sys; sys.path.insert(0, 'bindings/python')
+          import re, sys; sys.path.insert(0, 'bindings/python')
           import asmie
+          hdr = open('include/asmie/asmie_platform.h', encoding='utf-8').read()
+          want_ver = re.search(r'#define\s+ASMIE_VERSION_STRING\s+\"([^\"]+)\"', hdr).group(1)
           info = asmie.cpu_info()
           print('Python ctypes loaded libasmie.so OK ->', info)
-          assert asmie.__version__ == '0.4.0'
+          assert asmie.__version__ == want_ver, f'{asmie.__version__} != {want_ver}'
           assert info.num_cores >= 1
           assert (info.isa_flags & asmie.ISA_PORTABLE) != 0
           ok, missing = asmie.check_isa(asmie.ISA_PORTABLE)
@@ -110,7 +114,7 @@ jobs:
           print('Frontier backend:', asmie.frontier_backend_name())
           assert asmie.turboquant_packed_bytes(128) == 50
           "
-          node bindings/node/test_node.mjs
+          ASMIE_CLI_PATH="$(pwd)/build/native/asmie-cli" node bindings/node/test_node.mjs
           if command -v go >/dev/null 2>&1; then
             (cd bindings/go && CGO_LDFLAGS="-L$(pwd)/../../build/native -lasmie -lm -lpthread" \
               LD_LIBRARY_PATH="$(pwd)/../../build/native" go test -race -v ./...)
@@ -125,9 +129,13 @@ jobs:
           test -x /tmp/asmie-ci-install/bin/asmie-cli
           test -f /tmp/asmie-ci-install/lib/libasmie.a
           test -f /tmp/asmie-ci-install/lib/libasmie.so
+          test -f /tmp/asmie-ci-install/lib/libasmie.so.0
           test -f /tmp/asmie-ci-install/lib/pkgconfig/asmie.pc
           test -f /tmp/asmie-ci-install/include/asmie/asmie.h
+          test -x /tmp/asmie-ci-install/share/asmie/asmie_sidecar.py
+          test -f /tmp/asmie-ci-install/share/asmie/asmie.py
           PREFIX=/tmp/asmie-ci-install make uninstall
+          test ! -e /tmp/asmie-ci-install/share/asmie
           rm -rf /tmp/asmie-ci-install
 
       - name: Validate SVG XML & lossless PNG brand assets
@@ -154,7 +162,7 @@ jobs:
     name: Linux AArch64 & ARMv7-A Cross-Compile + Live QEMU
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install ARM64/ARMv7 cross-toolchains & QEMU user-mode emulators
         run: |
@@ -181,7 +189,7 @@ jobs:
     name: Bare-Metal ARM Cortex-M Full (<24KB) + ASMIE-NANO (<3KB Flash, <2KB SRAM, QEMU)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install ARM bare-metal toolchain & QEMU system emulator
         run: |
@@ -223,7 +231,7 @@ jobs:
     name: macOS (Mach-O x86_64 Live + Apple Silicon arm64 ASM)
     runs-on: macos-15-intel
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build native Mach-O static, shared (.dylib), CLI, examples & run tests
         run: |
@@ -266,7 +274,7 @@ jobs:
           - name: msvc-portable
             toolchain: msvc
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build & test with MinGW-w64 (Win64 x86_64 Assembly + DLL)
         if: matrix.toolchain == 'mingw'

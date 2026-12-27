@@ -25,11 +25,17 @@
  */
 
 #ifndef _WIN32
+#  ifndef _DEFAULT_SOURCE
+#    define _DEFAULT_SOURCE
+#  endif
 #  ifndef _POSIX_C_SOURCE
 #    define _POSIX_C_SOURCE 200809L
 #  endif
-#  if !defined(_XOPEN_SOURCE) && (_POSIX_C_SOURCE < 200809L)
-#    define _XOPEN_SOURCE 600
+#  ifndef _XOPEN_SOURCE
+#    define _XOPEN_SOURCE 700
+#  endif
+#  if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#    define _DARWIN_C_SOURCE
 #  endif
 #endif
 
@@ -42,13 +48,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#  include <direct.h>
+#  include <sys/stat.h>
+#else
+#  include <sys/stat.h>
 #  include <unistd.h>
 #endif
 
 #define MCP_MAX_LINE_BYTES  65536U
 #define MCP_MAX_RESP_BYTES  65536U
 #define MCP_MAX_TOKENS_CAP  512U
+#define MCP_MAX_PATH_BYTES  4096U
+#define MCP_PROTO_LATEST    "2025-06-18"
+
+/* Active canonicalized --readonly-dir root (empty string = unrestricted). */
+static char g_mcp_readonly_root[MCP_MAX_PATH_BYTES] = "";
 
 /* ============================================================================
  * 1. Safe RFC 8259 JSON Escaping & Strict Recursive-Descent Validator / Parser
@@ -142,6 +157,7 @@ static const char *parse_json_str(const char *p, const char *end, char *out, siz
                         else return NULL;
                     }
                     p += 4;
+                    if (code == 0U) return NULL;
                     c = (code < 0x80U) ? (unsigned char)code : (unsigned char)'?';
                     break;
                 }
@@ -419,6 +435,114 @@ static void fmt_tool_result(char *out, size_t cap, const char *id_raw,
 }
 
 /* ============================================================================
+ * 2b. Cross-Platform Canonical Path Containment for `--readonly-dir`
+ * ============================================================================ */
+
+static int mcp_canonicalize_path(const char *path, char *out, size_t cap) {
+    size_t len;
+    if (!path || path[0] == '\0' || !out || cap < 2U) {
+        return 0;
+    }
+#ifdef _WIN32
+    if (_fullpath(out, path, cap) == NULL) {
+        return 0;
+    }
+    len = strlen(out);
+    while (len > 3U && (out[len - 1U] == '\\' || out[len - 1U] == '/')) {
+        out[--len] = '\0';
+    }
+    return 1;
+#else
+    {
+        char *resolved = realpath(path, NULL);
+        if (!resolved) {
+            return 0;
+        }
+        len = strlen(resolved);
+        if (len == 0U || len >= cap) {
+            free(resolved);
+            return 0;
+        }
+        memcpy(out, resolved, len + 1U);
+        free(resolved);
+        while (len > 1U && out[len - 1U] == '/') {
+            out[--len] = '\0';
+        }
+        return 1;
+    }
+#endif
+}
+
+static int mcp_set_readonly_root(const char *dir_path) {
+    if (!dir_path || dir_path[0] == '\0') {
+        g_mcp_readonly_root[0] = '\0';
+        return 1;
+    }
+    return mcp_canonicalize_path(dir_path, g_mcp_readonly_root, sizeof(g_mcp_readonly_root));
+}
+
+/*
+ * Enforce strict cross-OS canonical path containment whenever `--readonly-dir`
+ * is active (independent of Linux Landlock). On success, writes the canonical
+ * path to `resolved_out` so downstream file opens operate on the verified path.
+ */
+static int mcp_enforce_readonly_dir(const char *candidate,
+                                    char *resolved_out, size_t resolved_cap) {
+    size_t clen;
+    size_t rlen;
+
+    if (!candidate || candidate[0] == '\0' || !resolved_out || resolved_cap < 2U) {
+        return 0;
+    }
+    if (g_mcp_readonly_root[0] == '\0') {
+        clen = strlen(candidate);
+        if (clen >= resolved_cap) {
+            return 0;
+        }
+        memcpy(resolved_out, candidate, clen + 1U);
+        return 1;
+    }
+
+    if (!mcp_canonicalize_path(candidate, resolved_out, resolved_cap)) {
+        return 0;
+    }
+
+    rlen = strlen(g_mcp_readonly_root);
+#ifdef _WIN32
+    {
+        size_t i;
+        if (strlen(resolved_out) < rlen) {
+            return 0;
+        }
+        for (i = 0U; i < rlen; i++) {
+            int rc = tolower((unsigned char)g_mcp_readonly_root[i]);
+            int cc = tolower((unsigned char)resolved_out[i]);
+            if (rc == '/') rc = '\\';
+            if (cc == '/') cc = '\\';
+            if (rc != cc) {
+                return 0;
+            }
+        }
+        if (rlen == 3U && g_mcp_readonly_root[1] == ':' &&
+            (g_mcp_readonly_root[2] == '\\' || g_mcp_readonly_root[2] == '/')) {
+            return 1;
+        }
+        return (resolved_out[rlen] == '\0' ||
+                resolved_out[rlen] == '\\' ||
+                resolved_out[rlen] == '/');
+    }
+#else
+    if (rlen == 1U && g_mcp_readonly_root[0] == '/') {
+        return (resolved_out[0] == '/');
+    }
+    if (strncmp(resolved_out, g_mcp_readonly_root, rlen) != 0) {
+        return 0;
+    }
+    return (resolved_out[rlen] == '\0' || resolved_out[rlen] == '/');
+#endif
+}
+
+/* ============================================================================
  * 3. Tool Implementations (5 Strict Read-Only ASMIE Tools)
  * ============================================================================ */
 
@@ -435,19 +559,25 @@ static void tool_asmie_info(json_span_t args, const char *id_raw,
 
     json_span_t mp_span;
     char model_path[512] = "";
+    char safe_path[MCP_MAX_PATH_BYTES] = "";
     if (json_obj_get(args, "model_path", &mp_span)) {
         if (!span_to_string(mp_span, model_path, sizeof(model_path)) || model_path[0] == '\0') {
             fmt_rpc_error(resp_out, resp_cap, id_raw, -32602, "model_path must be a non-empty string");
             return;
         }
+        if (!mcp_enforce_readonly_dir(model_path, safe_path, sizeof(safe_path))) {
+            fmt_rpc_error(resp_out, resp_cap, id_raw, -32602,
+                          "model_path is outside allowed --readonly-dir");
+            return;
+        }
     }
 
     char payload[2048];
-    if (model_path[0] != '\0') {
+    if (safe_path[0] != '\0') {
         asmie_load_options_t lo = asmie_load_default_options();
         asmie_model_t model;
         memset(&model, 0, sizeof(model));
-        asmie_status_t st = asmie_model_load_file(&model, model_path, &lo);
+        asmie_status_t st = asmie_model_load_file(&model, safe_path, &lo);
         if (st != ASMIE_OK) {
             (void)snprintf(payload, sizeof(payload),
                            "{\"error\":\"load failed: %s\"}", asmie_status_str(st));
@@ -550,9 +680,15 @@ static void tool_asmie_estimate_memory(json_span_t args, const char *id_raw,
 
     json_span_t s;
     char model_path[512] = "";
+    char safe_path[MCP_MAX_PATH_BYTES] = "";
     if (!json_obj_get(args, "model_path", &s) ||
         !span_to_string(s, model_path, sizeof(model_path)) || model_path[0] == '\0') {
         fmt_rpc_error(resp_out, resp_cap, id_raw, -32602, "model_path (string) is required");
+        return;
+    }
+    if (!mcp_enforce_readonly_dir(model_path, safe_path, sizeof(safe_path))) {
+        fmt_rpc_error(resp_out, resp_cap, id_raw, -32602,
+                      "model_path is outside allowed --readonly-dir");
         return;
     }
 
@@ -580,7 +716,7 @@ static void tool_asmie_estimate_memory(json_span_t args, const char *id_raw,
     asmie_load_options_t lo = asmie_load_default_options();
     asmie_model_t model;
     memset(&model, 0, sizeof(model));
-    asmie_status_t st = asmie_model_load_file(&model, model_path, &lo);
+    asmie_status_t st = asmie_model_load_file(&model, safe_path, &lo);
     if (st != ASMIE_OK) {
         char errp[256];
         (void)snprintf(errp, sizeof(errp), "{\"error\":\"load failed: %s\"}", asmie_status_str(st));
@@ -624,9 +760,15 @@ static void tool_asmie_verify_model(json_span_t args, const char *id_raw,
 
     json_span_t s;
     char model_path[512] = "";
+    char safe_path[MCP_MAX_PATH_BYTES] = "";
     if (!json_obj_get(args, "model_path", &s) ||
         !span_to_string(s, model_path, sizeof(model_path)) || model_path[0] == '\0') {
         fmt_rpc_error(resp_out, resp_cap, id_raw, -32602, "model_path (string) is required");
+        return;
+    }
+    if (!mcp_enforce_readonly_dir(model_path, safe_path, sizeof(safe_path))) {
+        fmt_rpc_error(resp_out, resp_cap, id_raw, -32602,
+                      "model_path is outside allowed --readonly-dir");
         return;
     }
 
@@ -644,7 +786,7 @@ static void tool_asmie_verify_model(json_span_t args, const char *id_raw,
 
     asmie_io_t io;
     memset(&io, 0, sizeof(io));
-    asmie_status_t st = asmie_io_open_mmap(&io, model_path);
+    asmie_status_t st = asmie_io_open_mmap(&io, safe_path);
     if (st != ASMIE_OK) {
         char errp[256];
         (void)snprintf(errp, sizeof(errp), "{\"verified\":false,\"error\":\"open failed: %s\"}",
@@ -676,7 +818,7 @@ static void tool_asmie_verify_model(json_span_t args, const char *id_raw,
 
     asmie_model_t model;
     memset(&model, 0, sizeof(model));
-    asmie_status_t load_st = asmie_model_load_file(&model, model_path, &lo);
+    asmie_status_t load_st = asmie_model_load_file(&model, safe_path, &lo);
     int digest_ok = has_expected ? (asmie_ct_memeq(digest, expected, 32U) ? 1 : 0) : 1;
     int verified  = (load_st == ASMIE_OK && digest_ok);
     if (load_st == ASMIE_OK) {
@@ -731,6 +873,7 @@ static void tool_asmie_generate(json_span_t args, const char *id_raw,
 
     json_span_t s;
     char     model_path[512] = "";
+    char     safe_path[MCP_MAX_PATH_BYTES] = "";
     char     prompt[2048]    = "";
     uint32_t max_tokens      = 16U;
     float    temperature     = 0.0f;
@@ -740,6 +883,11 @@ static void tool_asmie_generate(json_span_t args, const char *id_raw,
     if (!json_obj_get(args, "model_path", &s) ||
         !span_to_string(s, model_path, sizeof(model_path)) || model_path[0] == '\0') {
         fmt_rpc_error(resp_out, resp_cap, id_raw, -32602, "model_path (string) is required");
+        return;
+    }
+    if (!mcp_enforce_readonly_dir(model_path, safe_path, sizeof(safe_path))) {
+        fmt_rpc_error(resp_out, resp_cap, id_raw, -32602,
+                      "model_path is outside allowed --readonly-dir");
         return;
     }
     if (!json_obj_get(args, "prompt", &s) ||
@@ -771,7 +919,7 @@ static void tool_asmie_generate(json_span_t args, const char *id_raw,
     asmie_load_options_t lo = asmie_load_default_options();
     asmie_model_t model;
     memset(&model, 0, sizeof(model));
-    asmie_status_t st = asmie_model_load_file(&model, model_path, &lo);
+    asmie_status_t st = asmie_model_load_file(&model, safe_path, &lo);
     if (st != ASMIE_OK) {
         char errp[256];
         (void)snprintf(errp, sizeof(errp), "{\"error\":\"load failed: %s\"}", asmie_status_str(st));
@@ -948,13 +1096,28 @@ static int mcp_handle_request(const char *line, size_t line_len,
     }
 
     if (strcmp(meth_s, "initialize") == 0) {
+        const char *neg_ver = MCP_PROTO_LATEST;
+        json_span_t params_span, pv_span;
+        char req_pv[32] = "";
+        if (json_obj_get(root, "params", &params_span) &&
+            *params_span.start == '{' &&
+            json_obj_get(params_span, "protocolVersion", &pv_span) &&
+            span_to_string(pv_span, req_pv, sizeof(req_pv))) {
+            if (strcmp(req_pv, "2024-11-05") == 0) {
+                neg_ver = "2024-11-05";
+            } else if (strcmp(req_pv, "2025-03-26") == 0) {
+                neg_ver = "2025-03-26";
+            } else if (strcmp(req_pv, "2025-06-18") == 0) {
+                neg_ver = "2025-06-18";
+            }
+        }
         (void)snprintf(
             resp_out, resp_cap,
             "{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{"
-            "\"protocolVersion\":\"2024-11-05\","
+            "\"protocolVersion\":\"%s\","
             "\"capabilities\":{\"tools\":{}},"
             "\"serverInfo\":{\"name\":\"asmie-mcp-server\",\"version\":\"%s\"}}}",
-            id_raw, ASMIE_VERSION_STRING);
+            id_raw, neg_ver, ASMIE_VERSION_STRING);
         return 1;
     }
     if (strcmp(meth_s, "ping") == 0) {
@@ -1200,16 +1363,23 @@ static int run_selftest(const char *opt_model_path) {
     (void)json_escape(esc_path, sizeof(esc_path), mpath, strlen(mpath));
     printf("=== ASMIE MCP JSON-RPC 2.0 Stdio Server Self-Test ===\n");
 
-    /* 1. initialize */
+    /* 1. initialize (MCP 2025-06-18 default + backward-compatible 2024-11-05 negotiation) */
     {
         const char *r = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
+        const char *r_compat =
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\","
+            "\"params\":{\"protocolVersion\":\"2024-11-05\"}}";
         if (!mcp_handle_request(r, strlen(r), resp, MCP_MAX_RESP_BYTES) ||
-            !strstr(resp, "\"protocolVersion\":\"2024-11-05\"") ||
+            !strstr(resp, "\"protocolVersion\":\"2025-06-18\"") ||
             !strstr(resp, "\"asmie-mcp-server\"")) {
-            fprintf(stderr, "  [FAIL 1/10] initialize: %s\n", resp);
+            fprintf(stderr, "  [FAIL 1/11] initialize (2025-06-18): %s\n", resp);
+            all_ok = 0;
+        } else if (!mcp_handle_request(r_compat, strlen(r_compat), resp, MCP_MAX_RESP_BYTES) ||
+                   !strstr(resp, "\"protocolVersion\":\"2024-11-05\"")) {
+            fprintf(stderr, "  [FAIL 1/11] initialize (2024-11-05 compat): %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  1/10] initialize -> protocolVersion=2024-11-05\n");
+            printf("  [PASS  1/11] initialize -> protocolVersion=2025-06-18 (+ 2024-11-05 compat)\n");
         }
     }
 
@@ -1223,10 +1393,10 @@ static int run_selftest(const char *opt_model_path) {
             !strstr(resp, "\"asmie_verify_model\"") ||
             !strstr(resp, "\"asmie_generate\"") ||
             !strstr(resp, "\"additionalProperties\":false")) {
-            fprintf(stderr, "  [FAIL 2/10] tools/list: %s\n", resp);
+            fprintf(stderr, "  [FAIL 2/11] tools/list: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  2/10] tools/list -> 5 tools + additionalProperties:false\n");
+            printf("  [PASS  2/11] tools/list -> 5 tools + additionalProperties:false\n");
         }
     }
 
@@ -1238,10 +1408,10 @@ static int run_selftest(const char *opt_model_path) {
         if (!mcp_handle_request(r, strlen(r), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\\\"supported\\\":true") ||
             !strstr(resp, "\"isError\":false")) {
-            fprintf(stderr, "  [FAIL 3/10] asmie_host_features: %s\n", resp);
+            fprintf(stderr, "  [FAIL 3/11] asmie_host_features: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  3/10] tools/call asmie_host_features -> supported=true\n");
+            printf("  [PASS  3/11] tools/call asmie_host_features -> supported=true\n");
         }
     }
 
@@ -1255,10 +1425,10 @@ static int run_selftest(const char *opt_model_path) {
         if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\\\"n_layers\\\":") ||
             !strstr(resp, "\"isError\":false")) {
-            fprintf(stderr, "  [FAIL 4/10] asmie_info: %s\n", resp);
+            fprintf(stderr, "  [FAIL 4/11] asmie_info: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  4/10] tools/call asmie_info -> model metadata OK\n");
+            printf("  [PASS  4/11] tools/call asmie_info -> model metadata OK\n");
         }
     }
 
@@ -1273,10 +1443,10 @@ static int run_selftest(const char *opt_model_path) {
         if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\\\"total_ram_bytes\\\":") ||
             !strstr(resp, "\"isError\":false")) {
-            fprintf(stderr, "  [FAIL 5/10] asmie_estimate_memory: %s\n", resp);
+            fprintf(stderr, "  [FAIL 5/11] asmie_estimate_memory: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  5/10] tools/call asmie_estimate_memory -> RAM budget OK\n");
+            printf("  [PASS  5/11] tools/call asmie_estimate_memory -> RAM budget OK\n");
         }
     }
 
@@ -1290,10 +1460,10 @@ static int run_selftest(const char *opt_model_path) {
         if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\\\"verified\\\":true") ||
             !strstr(resp, "\"isError\":false")) {
-            fprintf(stderr, "  [FAIL 6/10] asmie_verify_model: %s\n", resp);
+            fprintf(stderr, "  [FAIL 6/11] asmie_verify_model: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  6/10] tools/call asmie_verify_model -> SHA-256 + CRC32 verified\n");
+            printf("  [PASS  6/11] tools/call asmie_verify_model -> SHA-256 + CRC32 verified\n");
         }
     }
 
@@ -1309,10 +1479,10 @@ static int run_selftest(const char *opt_model_path) {
             !strstr(resp, "\\\"tokens_generated\\\":") ||
             !strstr(resp, "\\\"zeroized\\\":true") ||
             !strstr(resp, "\"isError\":false")) {
-            fprintf(stderr, "  [FAIL 7/10] asmie_generate: %s\n", resp);
+            fprintf(stderr, "  [FAIL 7/11] asmie_generate: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  7/10] tools/call asmie_generate -> generated + zeroized\n");
+            printf("  [PASS  7/11] tools/call asmie_generate -> generated + zeroized\n");
         }
     }
 
@@ -1321,10 +1491,10 @@ static int run_selftest(const char *opt_model_path) {
         const char *r = "{not valid json";
         if (!mcp_handle_request(r, strlen(r), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\"code\":-32700")) {
-            fprintf(stderr, "  [FAIL 8/10] malformed JSON expected -32700: %s\n", resp);
+            fprintf(stderr, "  [FAIL 8/11] malformed JSON expected -32700: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  8/10] malformed JSON -> JSON-RPC -32700 Parse error\n");
+            printf("  [PASS  8/11] malformed JSON -> JSON-RPC -32700 Parse error\n");
         }
     }
 
@@ -1333,10 +1503,10 @@ static int run_selftest(const char *opt_model_path) {
         const char *r = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\",\"rogue\":true}";
         if (!mcp_handle_request(r, strlen(r), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\"code\":-32600")) {
-            fprintf(stderr, "  [FAIL 9/10] unknown top-level key expected -32600: %s\n", resp);
+            fprintf(stderr, "  [FAIL 9/11] unknown top-level key expected -32600: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS  9/10] unknown top-level field -> JSON-RPC -32600 Invalid Request\n");
+            printf("  [PASS  9/11] unknown top-level field -> JSON-RPC -32600 Invalid Request\n");
         }
     }
 
@@ -1347,14 +1517,178 @@ static int run_selftest(const char *opt_model_path) {
             "\"params\":{\"name\":\"asmie_host_features\",\"arguments\":{\"shell_cmd\":\"id\"}}}";
         if (!mcp_handle_request(r, strlen(r), resp, MCP_MAX_RESP_BYTES) ||
             !strstr(resp, "\"code\":-32602")) {
-            fprintf(stderr, "  [FAIL 10/10] unknown arg expected -32602: %s\n", resp);
+            fprintf(stderr, "  [FAIL 10/11] unknown arg expected -32602: %s\n", resp);
             all_ok = 0;
         } else {
-            printf("  [PASS 10/10] unknown tool argument -> JSON-RPC -32602 (additionalProperties:false)\n");
+            printf("  [PASS 10/11] unknown tool argument -> JSON-RPC -32602 (additionalProperties:false)\n");
         }
     }
 
-    printf("[SELFTEST] %s\n", all_ok ? "ALL 10 MCP JSON-RPC 2.0 CHECKS PASSED!" : "FAILED");
+    /* 11. Cross-platform --readonly-dir user-space realpath containment (without --sandbox) */
+    {
+        char prev_root[MCP_MAX_PATH_BYTES];
+        char base_dir[512]   = "";
+        char jail_dir[640]   = "";
+        char sib_dir[640]    = "";
+        char in_model[768]   = "";
+        char out_secret[768] = "";
+        char sib_secret[768] = "";
+        char trav_path[768]  = "";
+        char esc_p[1536]     = "";
+        int  jail_ok         = 1;
+        unsigned long long nonce = (unsigned long long)asmie_time_ns();
+#ifndef _WIN32
+        char link_path[768]  = "";
+        int  made_link       = 0;
+#endif
+        memcpy(prev_root, g_mcp_readonly_root, sizeof(prev_root));
+
+#ifdef _WIN32
+        {
+            const char *tdir = getenv("TEMP");
+            if (!tdir || tdir[0] == '\0') tdir = ".";
+            (void)snprintf(base_dir, sizeof(base_dir), "%s\\asmie_mcp_jail_%llu", tdir, nonce);
+            (void)_mkdir(base_dir);
+            (void)snprintf(jail_dir, sizeof(jail_dir), "%s\\ro", base_dir);
+            (void)_mkdir(jail_dir);
+            (void)snprintf(sib_dir, sizeof(sib_dir), "%s\\ro_escape", base_dir);
+            (void)_mkdir(sib_dir);
+            (void)snprintf(in_model, sizeof(in_model), "%s\\ok.asmie", jail_dir);
+            (void)snprintf(out_secret, sizeof(out_secret), "%s\\secret.txt", base_dir);
+            (void)snprintf(sib_secret, sizeof(sib_secret), "%s\\secret.txt", sib_dir);
+            (void)snprintf(trav_path, sizeof(trav_path), "%s\\..\\secret.txt", jail_dir);
+        }
+#else
+        (void)snprintf(base_dir, sizeof(base_dir), "/tmp/asmie_mcp_jail_%lu_%llu",
+                       (unsigned long)getpid(), nonce);
+        if (mkdir(base_dir, (mode_t)0700) != 0) jail_ok = 0;
+        (void)snprintf(jail_dir, sizeof(jail_dir), "%s/ro", base_dir);
+        if (jail_ok && mkdir(jail_dir, (mode_t)0700) != 0) jail_ok = 0;
+        (void)snprintf(sib_dir, sizeof(sib_dir), "%s/ro_escape", base_dir);
+        if (jail_ok && mkdir(sib_dir, (mode_t)0700) != 0) jail_ok = 0;
+        (void)snprintf(in_model, sizeof(in_model), "%s/ok.asmie", jail_dir);
+        (void)snprintf(out_secret, sizeof(out_secret), "%s/secret.txt", base_dir);
+        (void)snprintf(sib_secret, sizeof(sib_secret), "%s/secret.txt", sib_dir);
+        (void)snprintf(trav_path, sizeof(trav_path), "%s/../secret.txt", jail_dir);
+        (void)snprintf(link_path, sizeof(link_path), "%s/escape_link.txt", jail_dir);
+#endif
+        if (jail_ok && !synthesize_selftest_model(in_model)) {
+            jail_ok = 0;
+        }
+        if (jail_ok) {
+            FILE *sf = fopen(out_secret, "wb");
+            if (sf) { (void)fputs("top-secret-host-data", sf); (void)fclose(sf); } else { jail_ok = 0; }
+            FILE *sf2 = fopen(sib_secret, "wb");
+            if (sf2) { (void)fputs("sibling-prefix-escape", sf2); (void)fclose(sf2); } else { jail_ok = 0; }
+        }
+#ifndef _WIN32
+        if (jail_ok && symlink(out_secret, link_path) == 0) {
+            made_link = 1;
+        }
+#endif
+        if (jail_ok && !mcp_set_readonly_root(jail_dir)) {
+            jail_ok = 0;
+        }
+
+        if (jail_ok) {
+            /* 11a. In-root model MUST succeed */
+            (void)json_escape(esc_p, sizeof(esc_p), in_model, strlen(in_model));
+            (void)snprintf(
+                req, 4096U,
+                "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"asmie_verify_model\",\"arguments\":{\"model_path\":\"%s\"}}}",
+                esc_p);
+            if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
+                !strstr(resp, "\\\"verified\\\":true") ||
+                !strstr(resp, "\"isError\":false")) {
+                fprintf(stderr, "  [FAIL 11/11] in-root model should succeed: %s\n", resp);
+                jail_ok = 0;
+            }
+        }
+        if (jail_ok) {
+            /* 11b. Direct outside file MUST be rejected (-32602) without hashing */
+            (void)json_escape(esc_p, sizeof(esc_p), out_secret, strlen(out_secret));
+            (void)snprintf(
+                req, 4096U,
+                "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"asmie_verify_model\",\"arguments\":{\"model_path\":\"%s\"}}}",
+                esc_p);
+            if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
+                !strstr(resp, "\"code\":-32602")) {
+                fprintf(stderr, "  [FAIL 11/11] outside file should fail -32602: %s\n", resp);
+                jail_ok = 0;
+            }
+        }
+        if (jail_ok) {
+            /* 11c. ../ traversal MUST be rejected (-32602) */
+            (void)json_escape(esc_p, sizeof(esc_p), trav_path, strlen(trav_path));
+            (void)snprintf(
+                req, 4096U,
+                "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"asmie_info\",\"arguments\":{\"model_path\":\"%s\"}}}",
+                esc_p);
+            if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
+                !strstr(resp, "\"code\":-32602")) {
+                fprintf(stderr, "  [FAIL 11/11] ../ traversal should fail -32602: %s\n", resp);
+                jail_ok = 0;
+            }
+        }
+        if (jail_ok) {
+            /* 11d. Sibling prefix-confusion (/ro_escape vs /ro) MUST be rejected (-32602) */
+            (void)json_escape(esc_p, sizeof(esc_p), sib_secret, strlen(sib_secret));
+            (void)snprintf(
+                req, 4096U,
+                "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"asmie_estimate_memory\",\"arguments\":{\"model_path\":\"%s\"}}}",
+                esc_p);
+            if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
+                !strstr(resp, "\"code\":-32602")) {
+                fprintf(stderr, "  [FAIL 11/11] sibling prefix escape should fail -32602: %s\n", resp);
+                jail_ok = 0;
+            }
+        }
+#ifndef _WIN32
+        if (jail_ok && made_link) {
+            /* 11e. Symlink inside --readonly-dir pointing outside MUST be rejected (-32602) */
+            (void)json_escape(esc_p, sizeof(esc_p), link_path, strlen(link_path));
+            (void)snprintf(
+                req, 4096U,
+                "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\","
+                "\"params\":{\"name\":\"asmie_generate\","
+                "\"arguments\":{\"model_path\":\"%s\",\"prompt\":\"hi\"}}}",
+                esc_p);
+            if (!mcp_handle_request(req, strlen(req), resp, MCP_MAX_RESP_BYTES) ||
+                !strstr(resp, "\"code\":-32602")) {
+                fprintf(stderr, "  [FAIL 11/11] symlink escape should fail -32602: %s\n", resp);
+                jail_ok = 0;
+            }
+        }
+#endif
+        memcpy(g_mcp_readonly_root, prev_root, sizeof(g_mcp_readonly_root));
+#ifdef _WIN32
+        (void)remove(in_model);
+        (void)remove(out_secret);
+        (void)remove(sib_secret);
+        (void)_rmdir(jail_dir);
+        (void)_rmdir(sib_dir);
+        (void)_rmdir(base_dir);
+#else
+        if (made_link) (void)unlink(link_path);
+        (void)unlink(in_model);
+        (void)unlink(out_secret);
+        (void)unlink(sib_secret);
+        (void)rmdir(jail_dir);
+        (void)rmdir(sib_dir);
+        (void)rmdir(base_dir);
+#endif
+        if (!jail_ok) {
+            all_ok = 0;
+        } else {
+            printf("  [PASS 11/11] --readonly-dir realpath containment blocks outside/traversal/prefix/symlink escapes\n");
+        }
+    }
+
+    printf("[SELFTEST] %s\n", all_ok ? "ALL 11 MCP JSON-RPC 2.0 CHECKS PASSED!" : "FAILED");
 
     free(req);
     free(resp);
@@ -1380,8 +1714,8 @@ static void print_help(const char *prog) {
         "  -m, --model <path>        Optional model path used by --selftest\n"
         "  --sandbox                 Apply opt-in Linux OS sandbox (seccomp+RLIMIT+Landlock)\n"
         "  --sandbox-strict          Fail if OS kernel lacks seccomp/Landlock\n"
-        "  --readonly-dir <path>     Read-only root path for Landlock confinement\n"
-        "  --selftest                Run 10-check JSON-RPC 2.0 + schema enforcement test\n"
+        "  --readonly-dir <path>     Enforce canonical read-only root containment (+ Landlock)\n"
+        "  --selftest                Run 11-check JSON-RPC 2.0 + containment + schema test\n"
         "  -h, --help                Show this help message\n",
         ASMIE_VERSION_STRING, prog);
 }
@@ -1414,6 +1748,13 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Error: unknown or incomplete option '%s'\n", a);
             print_help(argv[0]);
             return 2;
+        }
+    }
+
+    if (readonly_dir != NULL) {
+        if (!mcp_set_readonly_root(readonly_dir)) {
+            fprintf(stderr, "Error: failed to resolve --readonly-dir '%s'\n", readonly_dir);
+            return 1;
         }
     }
 

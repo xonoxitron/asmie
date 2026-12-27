@@ -1,5 +1,5 @@
 /**
- * ASMIE - Assembly Inference Engine (v0.4.0)
+ * ASMIE - Assembly Inference Engine (v0.4.1)
  * bindings/node/asmie.mjs - Zero-Dependency Node.js / Bun / Deno ESM SDK,
  * Frontier Primitives & WASM SIMD128 Bridge
  *
@@ -25,7 +25,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -53,8 +53,9 @@ export function resolveCliPath(explicitPath) {
   if (explicitPath) {
     return explicitPath;
   }
-  if (process.env.ASMIE_CLI) {
-    return process.env.ASMIE_CLI;
+  const envCli = process.env.ASMIE_CLI_PATH || process.env.ASMIE_CLI;
+  if (envCli) {
+    return envCli;
   }
   const exe = process.platform === "win32" ? "asmie-cli.exe" : "asmie-cli";
   const candidates = [

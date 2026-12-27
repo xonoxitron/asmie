@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ASMIE - Assembly Inference Engine (v0.3.0)
+ * ASMIE - Assembly Inference Engine (v0.4.1)
  * bindings/node/test_node.mjs - Zero-Dependency Live Verification Suite (Node.js + Bun)
  *
  * Run on Node.js: node bindings/node/test_node.mjs
@@ -277,6 +277,24 @@ async function runTests() {
   };
 
   try {
+    await check("resolveCliPath() honors explicit path, ASMIE_CLI_PATH, and ASMIE_CLI", async () => {
+      const prevCliPath = process.env.ASMIE_CLI_PATH;
+      const prevCli = process.env.ASMIE_CLI;
+      try {
+        assert.equal(resolveCliPath("/explicit/asmie-cli"), "/explicit/asmie-cli");
+        process.env.ASMIE_CLI_PATH = "/from/env/cli-path";
+        process.env.ASMIE_CLI = "/from/env/cli-legacy";
+        assert.equal(resolveCliPath(), "/from/env/cli-path");
+        delete process.env.ASMIE_CLI_PATH;
+        assert.equal(resolveCliPath(), "/from/env/cli-legacy");
+      } finally {
+        if (prevCliPath === undefined) delete process.env.ASMIE_CLI_PATH;
+        else process.env.ASMIE_CLI_PATH = prevCliPath;
+        if (prevCli === undefined) delete process.env.ASMIE_CLI;
+        else process.env.ASMIE_CLI = prevCli;
+      }
+    });
+
     const modelsDir = path.join(tmpDir, "models");
     fs.mkdirSync(modelsDir, { recursive: true });
     execFileSync(

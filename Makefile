@@ -29,8 +29,9 @@
 #   make bench [QEMU=...]        Build and run performance benchmarks
 #   make clean                   Remove build artifacts
 
-ASMIE_VERSION := 0.4.0
-PROFILE       ?= native
+ASMIE_VERSION   := 0.4.1
+ASMIE_SOVERSION := 0
+PROFILE         ?= native
 PREFIX        ?= $(HOME)/.local
 DESTDIR       ?=
 QEMU          ?=
@@ -59,7 +60,7 @@ else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findst
 else
   SHLIB_EXT       := so
   SHLIB_CFLAGS    := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS   := -shared -Wl,-soname,libasmie.so -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
+  SHLIB_LDFLAGS   := -shared -Wl,-soname,libasmie.so.$(ASMIE_SOVERSION) -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
   SHLIB_DEPS      := pkg/libasmie.map
   HOST_HARDEN_CC  := -fPIE -fstack-protector-strong -fvisibility=hidden
   HOST_FORTIFY_CC := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
@@ -186,7 +187,7 @@ else ifeq ($(PROFILE),aarch64)
   QEMU_SYSROOT  := /usr/aarch64-linux-gnu
   SHLIB_EXT     := so
   SHLIB_CFLAGS  := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
+  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so.$(ASMIE_SOVERSION) -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
   SHLIB_DEPS    := pkg/libasmie.map
   PC_LIBS_PRIV  := -lm -lpthread
   CFLAGS_OPT    := -O3 -march=armv8-a
@@ -210,7 +211,7 @@ else ifeq ($(PROFILE),armv7)
   QEMU_SYSROOT  := /usr/arm-linux-gnueabihf
   SHLIB_EXT     := so
   SHLIB_CFLAGS  := -fPIC -fvisibility=hidden -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
+  SHLIB_LDFLAGS := -shared -Wl,-soname,libasmie.so.$(ASMIE_SOVERSION) -Wl,--version-script=pkg/libasmie.map -Wl,-z,relro,-z,now,-z,noexecstack
   SHLIB_DEPS    := pkg/libasmie.map
   PC_LIBS_PRIV  := -lm -lpthread
   CFLAGS_OPT    := -O3 -march=armv7-a -mfpu=neon -mfloat-abi=hard
@@ -386,8 +387,15 @@ $(SHLIB_TARGET): $(SHLIB_OBJS) $(SHLIB_DEPS)
 		echo "[INFO] Shared library disabled for PROFILE=$(PROFILE) (bare-metal/freestanding)."; \
 	elif [ -n "$(SHLIB_OBJS)" ]; then \
 		mkdir -p $(dir $@); \
-		$(CC) $(SHLIB_LDFLAGS) $(SHLIB_OBJS) $(LDFLAGS_PROF) -o $@; \
-		echo "[LD]  $@"; \
+		if [ "$(SHLIB_EXT)" = "so" ]; then \
+			$(CC) $(SHLIB_LDFLAGS) $(SHLIB_OBJS) $(LDFLAGS_PROF) -o $(BUILD_DIR)/libasmie.so.$(ASMIE_VERSION); \
+			ln -sf libasmie.so.$(ASMIE_VERSION) $(BUILD_DIR)/libasmie.so.$(ASMIE_SOVERSION); \
+			ln -sf libasmie.so.$(ASMIE_SOVERSION) $@; \
+			echo "[LD]  $(BUILD_DIR)/libasmie.so.$(ASMIE_VERSION) (SONAME libasmie.so.$(ASMIE_SOVERSION))"; \
+		else \
+			$(CC) $(SHLIB_LDFLAGS) $(SHLIB_OBJS) $(LDFLAGS_PROF) -o $@; \
+			echo "[LD]  $@"; \
+		fi; \
 	else \
 		echo "[INFO] No library source files yet."; \
 	fi
@@ -579,19 +587,32 @@ FORCE:
 install: all pc
 	@install -d "$(DESTDIR)$(PREFIX)/include/asmie" \
 	            "$(DESTDIR)$(PREFIX)/lib/pkgconfig" \
-	            "$(DESTDIR)$(PREFIX)/bin"
+	            "$(DESTDIR)$(PREFIX)/bin" \
+	            "$(DESTDIR)$(PREFIX)/share/asmie"
 	@install -m 644 $(HDR_FILES) "$(DESTDIR)$(PREFIX)/include/asmie/"
 	@if [ -f "$(LIB_TARGET)" ]; then \
 		install -m 644 "$(LIB_TARGET)" "$(DESTDIR)$(PREFIX)/lib/libasmie.a"; \
 	fi
 	@if [ "$(BUILD_SHARED)" = "1" ] && [ -f "$(SHLIB_TARGET)" ]; then \
-		install -m 755 "$(SHLIB_TARGET)" "$(DESTDIR)$(PREFIX)/lib/libasmie.$(SHLIB_EXT)"; \
+		if [ "$(SHLIB_EXT)" = "so" ] && [ -f "$(BUILD_DIR)/libasmie.so.$(ASMIE_VERSION)" ]; then \
+			install -m 755 "$(BUILD_DIR)/libasmie.so.$(ASMIE_VERSION)" "$(DESTDIR)$(PREFIX)/lib/libasmie.so.$(ASMIE_VERSION)"; \
+			ln -sf "libasmie.so.$(ASMIE_VERSION)" "$(DESTDIR)$(PREFIX)/lib/libasmie.so.$(ASMIE_SOVERSION)"; \
+			ln -sf "libasmie.so.$(ASMIE_SOVERSION)" "$(DESTDIR)$(PREFIX)/lib/libasmie.so"; \
+		else \
+			install -m 755 "$(SHLIB_TARGET)" "$(DESTDIR)$(PREFIX)/lib/libasmie.$(SHLIB_EXT)"; \
+		fi; \
 		if [ -f "$(BUILD_DIR)/libasmie.dll.a" ]; then \
 			install -m 644 "$(BUILD_DIR)/libasmie.dll.a" "$(DESTDIR)$(PREFIX)/lib/libasmie.dll.a"; \
 		fi; \
 	fi
 	@if [ "$(BUILD_CLI)" = "1" ] && [ -f "$(CLI_TARGET)" ]; then \
 		install -m 755 "$(CLI_TARGET)" "$(DESTDIR)$(PREFIX)/bin/asmie-cli"; \
+	fi
+	@if [ -f "examples/22_ollama_openai_sidecar/asmie_sidecar.py" ]; then \
+		install -m 755 "examples/22_ollama_openai_sidecar/asmie_sidecar.py" "$(DESTDIR)$(PREFIX)/share/asmie/asmie_sidecar.py"; \
+	fi
+	@if [ -f "bindings/python/asmie.py" ]; then \
+		install -m 644 "bindings/python/asmie.py" "$(DESTDIR)$(PREFIX)/share/asmie/asmie.py"; \
 	fi
 	@install -m 644 "$(PC_TARGET)" "$(DESTDIR)$(PREFIX)/lib/pkgconfig/asmie.pc"
 	@echo "[INSTALL] ASMIE v$(ASMIE_VERSION) installed to $(DESTDIR)$(PREFIX)"
@@ -600,11 +621,13 @@ uninstall:
 	@rm -f "$(DESTDIR)$(PREFIX)/bin/asmie-cli" \
 	       "$(DESTDIR)$(PREFIX)/lib/libasmie.a" \
 	       "$(DESTDIR)$(PREFIX)/lib/libasmie.so" \
+	       "$(DESTDIR)$(PREFIX)/lib/libasmie.so."* \
 	       "$(DESTDIR)$(PREFIX)/lib/libasmie.dylib" \
 	       "$(DESTDIR)$(PREFIX)/lib/libasmie.dll" \
 	       "$(DESTDIR)$(PREFIX)/lib/libasmie.dll.a" \
 	       "$(DESTDIR)$(PREFIX)/lib/pkgconfig/asmie.pc"
-	@rm -rf "$(DESTDIR)$(PREFIX)/include/asmie"
+	@rm -rf "$(DESTDIR)$(PREFIX)/include/asmie" \
+	        "$(DESTDIR)$(PREFIX)/share/asmie"
 	@echo "[UNINSTALL] Removed ASMIE from $(DESTDIR)$(PREFIX)"
 
 mcu:

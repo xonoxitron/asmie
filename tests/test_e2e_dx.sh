@@ -1,23 +1,29 @@
 #!/usr/bin/env bash
-# ASMIE - v0.4.0 End-to-End Developer Experience (DX), CLI, Frontier Primitives,
+# ASMIE - End-to-End Developer Experience (DX), CLI, Frontier Primitives,
 #         Model Picker, Sidecar, Converter, 6 Polyglot SDKs, 28 Examples, MCU & Installer Suite
 # Verifies:
-#   1. asmie-cli valid flows across ALL 5 formats + v0.4.0 --kv-type turboquant, --lora/--lora-sha256,
+#   1. asmie-cli valid flows across ALL 5 formats + frontier --kv-type turboquant, --lora/--lora-sha256,
 #      --spec-ngram, --prefix-save/--prefix-load, --embed, --nano-bench, --json, SHA-256, receipt, profile, sandbox
 #   2. asmie-cli strict exit codes (2 = CLI usage error, 1 = runtime/verify/tamper/unsupported-ISA error, no SIGILL)
 #   3. tools/convert_to_asmie.py (4 formats x 6 dtypes incl. mxfp4 + --sha256 + --export-lora + --export-nano + C headers)
 #   4. scripts/asmie-up (doctor, 18-model catalog, recommend, run demo-micro, run nano-mcu, --selftest)
-#   5. bindings/python/asmie.py live v0.4.0 ctypes (incl. frontier FWHT/TurboQuant/MXFP4/LoRA/Prefix/Mel/Nano/Embed)
-#   6. bindings/cpp/asmie.hpp strict C++17 & C++20 compile + link + live v0.4.0 frontier + Nano + Embed
+#   5. bindings/python/asmie.py live ctypes (incl. frontier FWHT/TurboQuant/MXFP4/LoRA/Prefix/Mel/Nano/Embed)
+#   6. bindings/cpp/asmie.hpp strict C++17 & C++20 compile + link + live frontier + Nano + Embed
 #   7. Polyglot zero-dep bindings: Node/Bun (bindings/node/), Go cgo (bindings/go/), Rust (bindings/rust/)
 #   8. All 28 production examples (make test-examples), sidecar --selftest, bench_asmie --json/--baseline & bench_prove.py
 #   9. Bare-metal MCU 6-ELF live QEMU gate (full + ASMIE-NANO when cross-toolchain available)
-#  10. scripts/install.sh (syntax + isolated prefix with spaces + pkg-config C99 v0.4.0 build/run + uninstall)
+#  10. scripts/install.sh (syntax + isolated prefix with spaces + pkg-config C99 build/run + sidecar + uninstall)
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
+
+ASMIE_VER="$(sed -n 's/^#define ASMIE_VERSION_STRING "\([^"]*\)"/\1/p' include/asmie/asmie_platform.h)"
+if [ -z "$ASMIE_VER" ]; then
+    echo "  [FAIL] Could not extract ASMIE_VERSION_STRING from include/asmie/asmie_platform.h"
+    exit 1
+fi
 
 TMPDIR_DX="$(mktemp -d /tmp/asmie_e2e_dx_XXXXXX)"
 trap 'rm -rf "$TMPDIR_DX"' EXIT
@@ -30,7 +36,7 @@ SJSON_BIN="$ROOT_DIR/build/native/examples/structured_json"
 VLM_BIN="$ROOT_DIR/build/native/examples/vision_vlm_edge"
 BENCH_BIN="$ROOT_DIR/build/native/benchmarks/bench_asmie"
 
-echo "=== ASMIE v0.4.0 End-to-End DX, CLI, Frontier, Model Picker, Sidecar, 6 SDKs & Installer Suite ==="
+echo "=== ASMIE v${ASMIE_VER} End-to-End DX, CLI, Frontier, Model Picker, Sidecar, 6 SDKs & Installer Suite ==="
 
 if [ ! -x "$CLI" ] || [ ! -f "$SHLIB" ] || [ ! -f "$STLIB" ]; then
     echo "  [BUILD] Building native targets..."
@@ -52,8 +58,8 @@ python3 tools/gen_test_models.py --out-dir "$MODELS" >/dev/null
 # ----------------------------------------------------------------------------
 # 2. asmie-cli valid flags across ALL 5 formats & v0.4.0 frontier/agent/security features
 # ----------------------------------------------------------------------------
-echo "  [1/10] Testing asmie-cli valid workflows (5 formats + v0.4.0 turboquant, lora, prefix, spec-ngram, embed, nano, sandbox)..."
-"$CLI" --version | grep -q "0.4.0"
+echo "  [1/10] Testing asmie-cli valid workflows (5 formats + turboquant, lora, prefix, spec-ngram, embed, nano, sandbox)..."
+"$CLI" --version | grep -Fq "$ASMIE_VER"
 "$CLI" --help >/dev/null 2>&1
 "$CLI" --info | grep -q "ASMIE"
 "$CLI" --info --json > "$TMPDIR_DX/info.json"
@@ -61,14 +67,15 @@ echo "  [1/10] Testing asmie-cli valid workflows (5 formats + v0.4.0 turboquant,
 "$CLI" --nano-bench --json > "$TMPDIR_DX/nano_bench.json"
 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prompt "Hi" --embed --json > "$TMPDIR_DX/embed.json"
 
-python3 - "$TMPDIR_DX/info.json" "$TMPDIR_DX/host.json" "$TMPDIR_DX/nano_bench.json" "$TMPDIR_DX/embed.json" <<'PY'
+python3 - "$TMPDIR_DX/info.json" "$TMPDIR_DX/host.json" "$TMPDIR_DX/nano_bench.json" "$TMPDIR_DX/embed.json" "$ASMIE_VER" <<'PY'
 import json, math, sys
 info = json.load(open(sys.argv[1]))
 host = json.load(open(sys.argv[2]))
 nano = json.load(open(sys.argv[3]))
 emb  = json.load(open(sys.argv[4]))
-assert info["version"] == "0.4.0", f"unexpected version: {info}"
-assert host["version"] == "0.4.0", f"unexpected host version: {host}"
+want_ver = sys.argv[5]
+assert info["version"] == want_ver, f"unexpected version: {info}"
+assert host["version"] == want_ver, f"unexpected host version: {host}"
 assert host["num_cores"] >= 1 and isinstance(host["isa_features"], list)
 assert "portable" in host["isa_features"]
 assert isinstance(host.get("frontier_backend", ""), str) and len(host["frontier_backend"]) > 0
@@ -106,10 +113,15 @@ done
 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --speculative draft --draft-model "$MODELS/tiny_llama_q4_0.asmie" --prompt "Hi" --max-tokens 12 --temp 0 --seed 42 2>/dev/null | grep -Fqx "$REF_OUT"
 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --no-mmap --stream --prompt "Hi" --max-tokens 12 --temp 0 --seed 42 2>/dev/null | grep -Fqx "$REF_OUT"
 
-# v0.4.0 Radix Prefix Save & Restore round-trip
+# Radix Prefix Save & Restore round-trip (verify 0600 permissions + symlink refusal)
 PFX_FILE="$TMPDIR_DX/prefix.aspx"
 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prompt "Hello ASMIE" --max-tokens 0 --prefix-save "$PFX_FILE" >/dev/null 2>&1
 test -s "$PFX_FILE"
+python3 - "$PFX_FILE" <<'PY'
+import os, stat, sys
+mode = stat.S_IMODE(os.lstat(sys.argv[1]).st_mode)
+assert mode == 0o600, f"expected 0600 on prefix snapshot, got {oct(mode)}"
+PY
 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prefix-load "$PFX_FILE" --prompt " world" --max-tokens 8 --temp 0 --seed 42 >/dev/null 2>&1
 
 # v0.4.0 Hot-Swappable .asml LoRA Export + SHA-256 Pinned CLI Execution
@@ -133,19 +145,22 @@ GEN_JSON="$TMPDIR_DX/gen.json"
     --profile --zeroize --json --sandbox \
     --receipt "$RECEIPT_FILE" --receipt-key "asmie-e2e-secret" > "$GEN_JSON"
 
-python3 - "$GEN_JSON" "$RECEIPT_FILE" "$EXP_SHA" <<'PY'
-import hashlib, hmac, json, sys
+python3 - "$GEN_JSON" "$RECEIPT_FILE" "$EXP_SHA" "$ASMIE_VER" <<'PY'
+import hashlib, hmac, json, os, stat, sys
 
 gen = json.load(open(sys.argv[1]))
 rec = json.load(open(sys.argv[2]))
 exp_sha = sys.argv[3]
+want_ver = sys.argv[4]
 
-assert gen["version"] == "0.4.0"
+mode = stat.S_IMODE(os.lstat(sys.argv[2]).st_mode)
+assert mode == 0o600, f"expected 0600 on receipt file, got {oct(mode)}"
+assert gen["version"] == want_ver
 assert "profile" in gen and gen["profile"]["tokens_profiled"] >= 1
 assert gen["profile"]["norm"]["calls"] > 0 and gen["profile"]["ffn"]["calls"] > 0
 
 assert rec["schema"] == "asmie-receipt-v1"
-assert rec["version"] == "0.4.0"
+assert rec["version"] == want_ver
 assert rec["model_sha256"] == exp_sha
 assert rec["prompt_sha256"] == hashlib.sha256(b"Hi").hexdigest()
 assert rec["seed"] == 42
@@ -202,6 +217,13 @@ BAD_SHA="0000000000000000000000000000000000000000000000000000000000000000"
 expect_rc 1 "$CLI" --model "$TMPDIR_DX/cli_exp.asmie" --verify-sha256 "$BAD_SHA" --prompt "Hi"
 expect_rc 1 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --lora "$LORA_FILE" --lora-sha256 "$BAD_SHA" --prompt "Hi"
 expect_rc 1 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prefix-load "$TMPDIR_DX/corrupt.aspx" --prompt "Hi"
+# Refuse symlink / pre-existing file clobber on --receipt and --prefix-save
+printf 'DO_NOT_CLOBBER' > "$TMPDIR_DX/canary.txt"
+ln -s "$TMPDIR_DX/canary.txt" "$TMPDIR_DX/receipt_link.json"
+ln -s "$TMPDIR_DX/canary.txt" "$TMPDIR_DX/prefix_link.aspx"
+expect_rc 1 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prompt "Hi" --max-tokens 2 --receipt "$TMPDIR_DX/receipt_link.json"
+expect_rc 1 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --prompt "Hi" --max-tokens 0 --prefix-save "$TMPDIR_DX/prefix_link.aspx"
+grep -Fqx 'DO_NOT_CLOBBER' "$TMPDIR_DX/canary.txt"
 if ! grep -q '"x86-avx512f"' "$TMPDIR_DX/host.json"; then
     expect_rc 1 "$CLI" --model "$MODELS/tiny_llama_f32.asmie" --isa avx512 --prompt "Hi" --max-tokens 4
 fi
@@ -263,13 +285,13 @@ ASMIE_CLI_PATH="$CLI" ./scripts/asmie-up --selftest >/dev/null
 # ----------------------------------------------------------------------------
 # 6. Python v0.4.0 ctypes binding live test
 # ----------------------------------------------------------------------------
-echo "  [5/10] Testing bindings/python/asmie.py live v0.4.0 APIs against libasmie.so..."
-ASMIE_LIB_PATH="$SHLIB" python3 - "$MODELS" "$TMPDIR_DX" "$LORA_FILE" <<'PY'
+echo "  [5/10] Testing bindings/python/asmie.py live APIs against libasmie.so..."
+ASMIE_LIB_PATH="$SHLIB" python3 - "$MODELS" "$TMPDIR_DX" "$LORA_FILE" "$ASMIE_VER" <<'PY'
 import math, os, sys
 sys.path.insert(0, "bindings/python")
 import asmie
 
-assert asmie.__version__ == "0.4.0"
+assert asmie.__version__ == sys.argv[4]
 models_dir, tmp_dir, lora_path = sys.argv[1], sys.argv[2], sys.argv[3]
 ci = asmie.cpu_info()
 assert ci.num_cores >= 1 and len(ci.arch_name) > 0
@@ -385,7 +407,7 @@ cat > "$TMPDIR_DX/test_cpp.cpp" <<'EOF'
 
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
-    if (asmie::version() != "0.4.0") return 10;
+    if (asmie::version() != ASMIE_VERSION_STRING) return 10;
     if (asmie::frontier_backend_name().empty()) return 17;
     if (asmie::turboquant_packed_bytes(128U) != 50U) return 18;
     std::vector<float> fv(64U, 0.25f);
@@ -451,12 +473,12 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -pedantic -Wshadow -Iinclude -Ibindings
 # ----------------------------------------------------------------------------
 echo "  [7/10] Testing polyglot zero-dep bindings (Node/Bun, Go cgo, Rust)..."
 if command -v node >/dev/null 2>&1; then
-    node bindings/node/test_node.mjs >/dev/null
-    echo "    Node.js bindings/node/test_node.mjs PASS"
+    ASMIE_CLI_PATH="$CLI" node bindings/node/test_node.mjs >/dev/null
+    echo "    Node.js bindings/node/test_node.mjs PASS (ASMIE_CLI_PATH)"
 fi
 if command -v bun >/dev/null 2>&1; then
-    bun bindings/node/test_node.mjs >/dev/null
-    echo "    Bun bindings/node/test_node.mjs PASS"
+    ASMIE_CLI_PATH="$CLI" bun bindings/node/test_node.mjs >/dev/null
+    echo "    Bun bindings/node/test_node.mjs PASS (ASMIE_CLI_PATH)"
 fi
 if command -v go >/dev/null 2>&1; then
     (
@@ -486,10 +508,10 @@ ASMIE_LIB_PATH="$SHLIB" python3 examples/22_ollama_openai_sidecar/asmie_sidecar.
 "$BENCH_BIN" --quick --runs 3 --json > "$TMPDIR_DX/bench_base.json"
 python3 -m json.tool "$TMPDIR_DX/bench_base.json" >/dev/null
 "$BENCH_BIN" --quick --runs 3 --baseline "$TMPDIR_DX/bench_base.json" --max-regression 50 >/dev/null 2>&1
-python3 - "$TMPDIR_DX/bench_base.json" "$TMPDIR_DX/bench_inflated.json" <<'PY'
+python3 - "$TMPDIR_DX/bench_base.json" "$TMPDIR_DX/bench_inflated.json" "$ASMIE_VER" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
-assert d["schema"] == "asmie-bench-v1" and d["version"] == "0.4.0"
+assert d["schema"] == "asmie-bench-v1" and d["version"] == sys.argv[3]
 assert "roofline" in d and d["roofline"]["stream_triad_1t_gbps"] > 0.0
 for b in d["benchmarks"]:
     b["median"] *= 3.0
@@ -516,7 +538,7 @@ fi
 # ----------------------------------------------------------------------------
 # 11. scripts/install.sh + pkg-config consumer build + uninstall (spaces-safe PREFIX!)
 # ----------------------------------------------------------------------------
-echo "  [10/10] Testing scripts/install.sh + pkg-config C99 v0.4.0 consumer compile/run + uninstall..."
+echo "  [10/10] Testing scripts/install.sh + pkg-config C99 consumer compile/run + sidecar + uninstall..."
 sh -n scripts/install.sh
 bash -n scripts/install.sh
 PREFIX_TEST="$TMPDIR_DX/prefix with spaces"
@@ -524,7 +546,10 @@ bash scripts/install.sh --prefix "$PREFIX_TEST" --skip-tests >/dev/null
 test -x "$PREFIX_TEST/bin/asmie-cli"
 test -f "$PREFIX_TEST/lib/libasmie.a"
 test -f "$PREFIX_TEST/lib/libasmie.so"
+test -f "$PREFIX_TEST/lib/libasmie.so.0"
 test -f "$PREFIX_TEST/lib/pkgconfig/asmie.pc"
+test -x "$PREFIX_TEST/share/asmie/asmie_sidecar.py"
+test -f "$PREFIX_TEST/share/asmie/asmie.py"
 "$PREFIX_TEST/bin/asmie-cli" --info >/dev/null
 
 cat > "$TMPDIR_DX/consumer.c" <<'EOF'
@@ -544,9 +569,9 @@ eval "gcc -std=c99 -Wall -Wextra -Werror -pedantic $PC_CFLAGS \"\$TMPDIR_DX/cons
 "$TMPDIR_DX/consumer"
 
 bash scripts/install.sh --uninstall --prefix "$PREFIX_TEST" >/dev/null
-if [ -e "$PREFIX_TEST/bin/asmie-cli" ] || [ -e "$PREFIX_TEST/lib/libasmie.so" ]; then
+if [ -e "$PREFIX_TEST/bin/asmie-cli" ] || [ -e "$PREFIX_TEST/lib/libasmie.so" ] || [ -e "$PREFIX_TEST/lib/libasmie.so.0" ] || [ -e "$PREFIX_TEST/share/asmie" ]; then
     echo "  [FAIL] make uninstall left files behind in $PREFIX_TEST"
     exit 1
 fi
 
-echo "=== test_e2e_dx.sh: ALL 10 v0.4.0 E2E DX GATES PASSED! ==="
+echo "=== test_e2e_dx.sh: ALL 10 v${ASMIE_VER} E2E DX GATES PASSED! ==="

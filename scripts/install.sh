@@ -144,10 +144,11 @@ if [ "$UNINSTALL" -eq 1 ] && [ -z "$REPO_ROOT" ]; then
         "$PREFIX/bin/asmie-cli" \
         "$PREFIX/lib/libasmie.a" \
         "$PREFIX/lib/libasmie.so" \
+        "$PREFIX/lib/libasmie.so."* \
         "$PREFIX/lib/libasmie.dylib" \
         "$PREFIX/lib/libasmie.dll" \
         "$PREFIX/lib/pkgconfig/asmie.pc"
-    rm -rf -- "$PREFIX/include/asmie"
+    rm -rf -- "$PREFIX/include/asmie" "$PREFIX/share/asmie"
     log_info "Uninstall complete."
     exit 0
 fi
@@ -288,6 +289,9 @@ for ext in so dylib dll; do
     fi
 done
 printf '    PkgCfg  : %s/lib/pkgconfig/asmie.pc\n' "$PREFIX"
+if [ -f "$PREFIX/share/asmie/asmie_sidecar.py" ]; then
+    printf '    Sidecar : %s/share/asmie/asmie_sidecar.py\n' "$PREFIX"
+fi
 
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;

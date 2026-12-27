@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE v0.4.0 - Reproducible Hardware Roofline & Head-to-Head Proof Suite
+ASMIE v0.4.1 - Reproducible Hardware Roofline & Head-to-Head Proof Suite
 
 Zero-pip Python 3 stdlib harness that proves ASMIE's real hardware efficiency
 on the local CPU through apples-to-apples live measurements:
@@ -20,7 +20,6 @@ Usage:
 
 import argparse
 import json
-import math
 import os
 import platform
 import shutil

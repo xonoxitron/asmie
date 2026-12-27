@@ -14,8 +14,8 @@ use core::ffi::{c_char, c_float, c_int, c_void};
 
 pub const ASMIE_VERSION_MAJOR: u32 = 0;
 pub const ASMIE_VERSION_MINOR: u32 = 4;
-pub const ASMIE_VERSION_PATCH: u32 = 0;
-pub const ASMIE_VERSION_STRING: &str = "0.4.0";
+pub const ASMIE_VERSION_PATCH: u32 = 1;
+pub const ASMIE_VERSION_STRING: &str = "0.4.1";
 
 pub type asmie_status_t = i32;
 pub const ASMIE_OK: asmie_status_t = 0;

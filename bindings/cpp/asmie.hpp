@@ -1,5 +1,5 @@
 /*
- * ASMIE - Assembly Inference Engine (v0.4.0)
+ * ASMIE - Assembly Inference Engine (v0.4.1)
  * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17/C++20 RAII Wrapper
  *
  * Usage:
