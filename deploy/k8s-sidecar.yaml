@@ -116,7 +116,7 @@ spec:
             - name: tmp-dir
               mountPath: /tmp
         - name: workload-app
-          image: python:3.12-slim-bookworm
+          image: python:3.13-slim-bookworm
           imagePullPolicy: IfNotPresent
           command:
             - "python3"

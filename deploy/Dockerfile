@@ -53,7 +53,7 @@ CMD ["--host-features", "--json"]
 # ============================================================================
 # Stage 2B: Production OpenAI + Ollama + K8s Sidecar Runtime (Default)
 # ============================================================================
-FROM python:3.12-slim-bookworm AS runtime-sidecar
+FROM python:3.13-slim-bookworm AS runtime-sidecar
 
 LABEL org.opencontainers.image.title="ASMIE OpenAI + Ollama + K8s Sidecar" \
       org.opencontainers.image.description="Zero-dependency pure Assembly LLM inference sidecar" \
