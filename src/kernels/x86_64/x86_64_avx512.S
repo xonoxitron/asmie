@@ -649,10 +649,13 @@ ASMIE_FUNC_END asmie_vec_add_f32_avx512
 .macro _ASMIE_A512_GVQ8_ZMM_ROW row_reg, acc_zmm
     vmovdqu8    ymm17, ymmword ptr [\row_reg + rbp + ASMIE_OFF_Q8_0_QS]
     vinserti64x4 zmm17, zmm17, ymmword ptr [\row_reg + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
-    vpsubb      zmm17 {k1}, zmm16, zmm17    /* sign(x) * w */
-    vpxord      zmm18, zmm18, zmm18
-    vpdpbusd    zmm18, zmm19, zmm17         /* zmm19 = |x| u8 -> 64 MACs in 1 ZMM op! */
-    vcvtdq2ps   zmm18, zmm18
+    vpabsb      zmm18, zmm17                /* |w| u8 in [0..128], exact for w=-128! */
+    vpcmpb      k1, zmm17, zmm16, 1         /* k1 = (w < 0) */
+    vmovdqa64   zmm19, zmm5                 /* x in [-127..127] */
+    vpsubb      zmm19 {k1}, zmm16, zmm19    /* sign(w) * x (exact, zero overflow!) */
+    vpxord      zmm23, zmm23, zmm23
+    vpdpbusd    zmm23, zmm18, zmm19         /* 64 MACs in 1 ZMM op! */
+    vcvtdq2ps   zmm23, zmm23
 
     movzx       eax, word ptr [\row_reg + rbp + ASMIE_OFF_Q8_0_D]
     movzx       r8d, word ptr [\row_reg + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
@@ -665,7 +668,7 @@ ASMIE_FUNC_END asmie_vec_add_f32_avx512
     vbroadcastss ymm20, xmm20
     vbroadcastss ymm22, xmm22
     vinsertf64x4 zmm20, zmm20, ymm22, 1
-    vfmadd231ps \acc_zmm, zmm18, zmm20
+    vfmadd231ps \acc_zmm, zmm23, zmm20
 .endm
 
 .macro _ASMIE_A512_GVQ8_ROW row_reg, sc_off, acc_ymm
@@ -719,11 +722,9 @@ ASMIE_L(a512_gvq8_r4_b2):
     prefetcht0  [rbx + rbp + 544]
     prefetcht0  [r14 + rbp + 544]
 
-    /* Load 2 x blocks (64 bytes) ONCE -> |x| in zmm19, sign(x) in k1, [dx0,dx1] in xmm21! */
+    /* Load 2 x blocks (64 bytes) ONCE into zmm5, [dx0,dx1] in xmm21! */
     vmovdqu     ymm5, ymmword ptr [rdx + rbp + ASMIE_OFF_Q8_0_QS]
     vinserti64x4 zmm5, zmm5, ymmword ptr [rdx + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
-    vpabsb      zmm19, zmm5
-    vpcmpb      k1, zmm5, zmm16, 1
 
     movzx       eax, word ptr [rdx + rbp + ASMIE_OFF_Q8_0_D]
     movzx       r8d, word ptr [rdx + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
@@ -2271,29 +2272,39 @@ ASMIE_ALIGN_LOOP
 ASMIE_L(a512_q8r8_blk):
     prefetcht0  [rsi + 544]
     vmovdqu     ymm1, ymmword ptr [r10 + ASMIE_OFF_Q8_0_QS]
-    vinserti64x4 zmm1, zmm1, ymm1, 1
-    vpabsb      zmm2, zmm1                  /* |x| duplicated in both 256b lanes */
-    vpcmpb      k1, zmm1, zmm15, 1          /* sign(x) mask */
+    vinserti64x4 zmm1, zmm1, ymm1, 1        /* x in [-127..127] duplicated in both 256b lanes */
 
     vmovdqu64   zmm4, zmmword ptr [rsi +  16]
-    vpsubb      zmm4 {k1}, zmm15, zmm4
+    vpabsb      zmm2, zmm4                  /* |w| u8 in [0..128], exact for w=-128! */
+    vpcmpb      k1, zmm4, zmm15, 1
+    vmovdqa64   zmm3, zmm1
+    vpsubb      zmm3 {k1}, zmm15, zmm3
     vpxord      zmm16, zmm16, zmm16
-    vpdpbusd    zmm16, zmm2, zmm4
+    vpdpbusd    zmm16, zmm2, zmm3
 
-    vmovdqu64   zmm5, zmmword ptr [rsi +  80]
-    vpsubb      zmm5 {k1}, zmm15, zmm5
+    vmovdqu64   zmm4, zmmword ptr [rsi +  80]
+    vpabsb      zmm2, zmm4
+    vpcmpb      k1, zmm4, zmm15, 1
+    vmovdqa64   zmm3, zmm1
+    vpsubb      zmm3 {k1}, zmm15, zmm3
     vpxord      zmm17, zmm17, zmm17
-    vpdpbusd    zmm17, zmm2, zmm5
+    vpdpbusd    zmm17, zmm2, zmm3
 
-    vmovdqu64   zmm6, zmmword ptr [rsi + 144]
-    vpsubb      zmm6 {k1}, zmm15, zmm6
+    vmovdqu64   zmm4, zmmword ptr [rsi + 144]
+    vpabsb      zmm2, zmm4
+    vpcmpb      k1, zmm4, zmm15, 1
+    vmovdqa64   zmm3, zmm1
+    vpsubb      zmm3 {k1}, zmm15, zmm3
     vpxord      zmm18, zmm18, zmm18
-    vpdpbusd    zmm18, zmm2, zmm6
+    vpdpbusd    zmm18, zmm2, zmm3
 
-    vmovdqu64   zmm7, zmmword ptr [rsi + 208]
-    vpsubb      zmm7 {k1}, zmm15, zmm7
+    vmovdqu64   zmm4, zmmword ptr [rsi + 208]
+    vpabsb      zmm2, zmm4
+    vpcmpb      k1, zmm4, zmm15, 1
+    vmovdqa64   zmm3, zmm1
+    vpsubb      zmm3 {k1}, zmm15, zmm3
     vpxord      zmm19, zmm19, zmm19
-    vpdpbusd    zmm19, zmm2, zmm7
+    vpdpbusd    zmm19, zmm2, zmm3
 
     vextracti64x4 ymm4, zmm16, 0
     vextracti64x4 ymm5, zmm16, 1
