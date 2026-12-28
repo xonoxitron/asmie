@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """
-ASMIE - Version Parity, Action SHA Pinning & Em-Dash Hygiene Gate.
+ASMIE - Version Parity, ABI Export Parity, Action SHA Pinning & Em-Dash Hygiene Gate.
 
 Pure Python 3 stdlib check (zero external dependencies) enforcing:
   1. Single source of truth: every build, SDK, tool, deploy, and manifest version
      matches `ASMIE_VERSION_STRING` in `include/asmie/asmie_platform.h`.
-  2. Supply-chain integrity: every `uses:` entry in `.github/workflows/*.yml`
-     is pinned to an immutable 40-character hexadecimal commit SHA.
-  3. Zero `U+2014` em-dashes across tracked source, docs, and workflow files.
+  2. Strict 1:1 ABI symbol parity across `ASMIE_API` declarations in
+     `include/asmie/*.h`, ELF symbol map `pkg/libasmie.map` (chained
+     `ASMIE_0.1..0.5` nodes), and Windows export table `pkg/libasmie.def`.
+  3. Supply-chain integrity: every `uses:` entry in `.github/workflows/*.yml`
+     is pinned to an immutable 40-character lowercase hexadecimal commit SHA.
+  4. Zero `U+2014` em-dashes across tracked source, docs, and workflow files.
 """
 
 from __future__ import annotations
@@ -92,6 +95,109 @@ def check_versions(ver: str, maj: int, mn: int, pat: int) -> list[str]:
     return errs
 
 
+def _strip_c_comments_and_preproc(txt: str) -> str:
+    txt = re.sub(r"/\*.*?\*/", "", txt, flags=re.S)
+    txt = re.sub(r"//.*", "", txt)
+    # Remove line-continued preprocessor directives
+    txt = re.sub(r"^[ \t]*#(?:[^\n]*\\\n)*[^\n]*$", "", txt, flags=re.M)
+    return txt
+
+
+def check_abi_export_parity(maj: int, mn: int) -> tuple[list[str], int]:
+    errs: list[str] = []
+
+    # 1. Extract all public ASMIE_API declarations from include/asmie/*.h
+    hdr_syms: list[str] = []
+    hdr_dir = REPO_ROOT / "include" / "asmie"
+    for p in sorted(hdr_dir.glob("*.h")):
+        cleaned = _strip_c_comments_and_preproc(p.read_text(encoding="utf-8"))
+        for m in re.finditer(r"\bASMIE_API\b([^;]+?);", cleaned, flags=re.S):
+            decl = m.group(1)
+            fm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", decl)
+            if fm:
+                hdr_syms.append(fm.group(1))
+
+    hdr_seen: set[str] = set()
+    for sym in hdr_syms:
+        if sym in hdr_seen:
+            errs.append(f"include/asmie/*.h: duplicate ASMIE_API declaration {sym!r}")
+        hdr_seen.add(sym)
+
+    # 2. Parse pkg/libasmie.map (symbols + chained version nodes)
+    map_path = REPO_ROOT / "pkg" / "libasmie.map"
+    if not map_path.is_file():
+        errs.append("pkg/libasmie.map: missing ELF symbol version script")
+        return errs, 0
+
+    map_raw = re.sub(r"/\*.*?\*/", "", map_path.read_text(encoding="utf-8"), flags=re.S)
+    map_syms = re.findall(r"^\s+([a-z][a-z0-9_]+);", map_raw, flags=re.M)
+    map_seen: set[str] = set()
+    for sym in map_syms:
+        if sym in map_seen:
+            errs.append(f"pkg/libasmie.map: duplicate exported symbol {sym!r}")
+        map_seen.add(sym)
+
+    if not re.search(r"\blocal:\s*\*\s*;", map_raw):
+        errs.append("pkg/libasmie.map: missing `local: *;` default symbol hiding rule")
+
+    # Verify chained version nodes ASMIE_0.1 .. ASMIE_<maj>.<mn>
+    if maj == 0:
+        if not re.search(r"\bASMIE_0\.1\s*\{", map_raw):
+            errs.append("pkg/libasmie.map: missing root version node ASMIE_0.1")
+        for v in range(2, mn + 1):
+            prev_v = v - 1
+            pat = rf"\bASMIE_0\.{v}\s*\{{.*?\}}\s*ASMIE_0\.{prev_v}\s*;"
+            if not re.search(pat, map_raw, flags=re.S):
+                errs.append(
+                    f"pkg/libasmie.map: missing or unchained node ASMIE_0.{v} -> ASMIE_0.{prev_v}"
+                )
+
+    # 3. Parse pkg/libasmie.def (Windows DLL EXPORTS)
+    def_path = REPO_ROOT / "pkg" / "libasmie.def"
+    if not def_path.is_file():
+        errs.append("pkg/libasmie.def: missing Windows DLL export definition file")
+        return errs, len(map_seen)
+
+    def_lines = def_path.read_text(encoding="utf-8").splitlines()
+    has_library = False
+    has_exports = False
+    def_syms: list[str] = []
+    for raw_ln in def_lines:
+        ln = raw_ln.split(";", 1)[0].strip()
+        if not ln:
+            continue
+        if ln.startswith("LIBRARY "):
+            has_library = True
+            continue
+        if ln == "EXPORTS":
+            has_exports = True
+            continue
+        if has_exports:
+            tok = ln.split()[0]
+            def_syms.append(tok)
+
+    if not has_library or not has_exports:
+        errs.append("pkg/libasmie.def: must declare both `LIBRARY` and `EXPORTS` sections")
+
+    def_seen: set[str] = set()
+    for sym in def_syms:
+        if sym in def_seen:
+            errs.append(f"pkg/libasmie.def: duplicate exported symbol {sym!r}")
+        def_seen.add(sym)
+
+    # 4. Enforce exact 1:1 parity across headers <-> libasmie.map <-> libasmie.def
+    for sym in sorted(hdr_seen - map_seen):
+        errs.append(f"ABI drift: {sym!r} declared ASMIE_API in include/asmie/*.h but missing from pkg/libasmie.map")
+    for sym in sorted(map_seen - hdr_seen):
+        errs.append(f"ABI drift: {sym!r} exported in pkg/libasmie.map but not declared ASMIE_API in include/asmie/*.h")
+    for sym in sorted(map_seen - def_seen):
+        errs.append(f"ABI drift: {sym!r} exported in pkg/libasmie.map but missing from pkg/libasmie.def")
+    for sym in sorted(def_seen - map_seen):
+        errs.append(f"ABI drift: {sym!r} exported in pkg/libasmie.def but missing from pkg/libasmie.map")
+
+    return errs, len(hdr_seen)
+
+
 def check_action_sha_pins() -> list[str]:
     errs: list[str] = []
     wf_dir = REPO_ROOT / ".github" / "workflows"
@@ -115,7 +221,7 @@ def check_em_dashes() -> list[str]:
     text_exts = {
         ".c", ".h", ".hpp", ".cpp", ".S", ".inc", ".wat", ".py", ".sh", ".ps1",
         ".mjs", ".js", ".ts", ".go", ".rs", ".toml", ".json", ".yml", ".yaml",
-        ".md", ".txt", ".svg", ".in", ".map", ".ld", ".service",
+        ".md", ".txt", ".svg", ".in", ".map", ".def", ".ld", ".service",
     }
     for p in REPO_ROOT.rglob("*"):
         if any(part in skip_dirs for part in p.parts):
@@ -137,13 +243,18 @@ def main() -> int:
     ver, maj, mn, pat = extract_canonical_version()
     errs = []
     errs.extend(check_versions(ver, maj, mn, pat))
+    abi_errs, n_syms = check_abi_export_parity(maj, mn)
+    errs.extend(abi_errs)
     errs.extend(check_action_sha_pins())
     errs.extend(check_em_dashes())
     if errs:
         for e in errs:
             print(f"[FAIL] {e}", file=sys.stderr)
         return 1
-    print(f"[OK] ASMIE v{ver} version parity, 40-char Action SHA pins, and zero U+2014 em-dash checks PASSED!")
+    print(
+        f"[OK] ASMIE v{ver} version parity, 1:1 ABI parity ({n_syms} ASMIE_API <-> "
+        f"libasmie.map <-> libasmie.def), 40-char Action SHA pins, and zero U+2014 em-dash checks PASSED!"
+    )
     return 0
 
 

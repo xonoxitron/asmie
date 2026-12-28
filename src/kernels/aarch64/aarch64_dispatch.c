@@ -9,6 +9,7 @@
  * ============================================================================ */
 
 #include "asmie/asmie_kernels.h"
+#include "../../accel/accel_internal.h"
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 
@@ -89,6 +90,89 @@ extern void asmie_gemm_tiled_q4_0_q8_0_a64_dotprod(float *c, const void *a_q8, c
 extern void asmie_gemm_tiled_q8_0_q8_0_a64_i8mm(float *c, const void *a_q8, const void *b_q8,
                                                 const asmie_gemm_params_t *p);
 extern void asmie_gemm_tiled_q4_0_q8_0_a64_i8mm(float *c, const void *a_q8, const void *b_q4,
+                                                const asmie_gemm_params_t *p);
+
+/* ---- ASMIE v0.5.0 Extended Microkernels (aarch64_v5_kernels.S) ---- */
+/* Tier 1: Baseline ARMv8.0 NEON */
+extern void asmie_apply_token_mask_f32_a64_neon(float *logits, const uint64_t *bitset,
+                                                uint32_t vocab_size);
+extern int32_t asmie_argmax_f32_a64_neon(const float *x, uint32_t n);
+extern void asmie_turboquant_dot_3bit_a64_neon(float *out, const float *q_rot,
+                                               const uint8_t *k_packed, uint32_t d);
+extern void asmie_turboquant_dot_qjl_1bit_a64_neon(float *out, const float *q_s,
+                                                   const uint8_t *z_bits, uint32_t d);
+extern void asmie_rmsnorm_quant_q8_k_a64_neon(void *out_q8k, const float *x, const float *w,
+                                              size_t n, float eps);
+extern void asmie_add_rmsnorm_quant_q8_0_a64_neon(float *x_inout, const float *res,
+                                                  void *out_q8, const float *w,
+                                                  size_t n, float eps);
+extern void asmie_add_rmsnorm_quant_q8_k_a64_neon(float *x_inout, const float *res,
+                                                  void *out_q8k, const float *w,
+                                                  size_t n, float eps);
+extern void asmie_flash_attn_q8_0_head_f32_a64_neon(float *out, const float *q,
+                                                    const asmie_attn_params_t *p);
+extern void asmie_flash_attn_q4_0_head_f32_a64_neon(float *out, const float *q,
+                                                    const asmie_attn_params_t *p);
+extern void asmie_gemv_q4_0_r4_q8_0_a64_neon(float *y, const void *w_r4, const void *x_q8,
+                                             size_t m, size_t k);
+extern void asmie_gemv_q4_0_r8_q8_0_a64_neon(float *y, const void *w_r8, const void *x_q8,
+                                             size_t m, size_t k);
+extern void asmie_gemv_q8_0_r8_q8_0_a64_neon(float *y, const void *w_r8, const void *x_q8,
+                                             size_t m, size_t k);
+extern void asmie_gemv_q4_k_r4_q8_k_a64_neon(float *y, const void *w_r4, const void *x_q8k,
+                                             size_t m, size_t k);
+extern void asmie_gemv_q4_k_r8_q8_k_a64_neon(float *y, const void *w_r8, const void *x_q8k,
+                                             size_t m, size_t k);
+extern void asmie_gemv_mxfp4_q8_0_a64_neon(float *y, const void *w_mxfp4, const void *x_q8,
+                                           size_t m, size_t k);
+extern void asmie_fused_gate_up_swiglu_q4_k_a64_neon(float *out, const void *w_gate,
+                                                     const void *w_up, const void *x_q8k,
+                                                     size_t m, size_t k);
+extern void asmie_gemm_tiled_tq1_58_lut_a64_neon(float *c, const void *a_lut,
+                                                 const void *b_tiles,
+                                                 const asmie_gemm_params_t *p);
+extern void asmie_gemm_tiled_mxfp4_q8_0_a64_neon(float *c, const void *a_q8,
+                                                 const void *b_mxfp4,
+                                                 const asmie_gemm_params_t *p);
+extern void asmie_gemm_tiled_q4_k_q8_k_a64_neon(float *c, const void *a_q8k,
+                                                const void *b_q4k,
+                                                const asmie_gemm_params_t *p);
+extern void asmie_gemm_tiled_q6_k_q8_k_a64_neon(float *c, const void *a_q8k,
+                                                const void *b_q6k,
+                                                const asmie_gemm_params_t *p);
+
+/* Tier 2: ARMv8.2 DotProd (sdot) */
+extern void asmie_gemv_q4_0_r4_q8_0_a64_dotprod(float *y, const void *w_r4, const void *x_q8,
+                                                size_t m, size_t k);
+extern void asmie_gemv_q4_0_r8_q8_0_a64_dotprod(float *y, const void *w_r8, const void *x_q8,
+                                                size_t m, size_t k);
+extern void asmie_gemv_q8_0_r8_q8_0_a64_dotprod(float *y, const void *w_r8, const void *x_q8,
+                                                size_t m, size_t k);
+extern void asmie_gemv_q4_k_r4_q8_k_a64_dotprod(float *y, const void *w_r4, const void *x_q8k,
+                                                size_t m, size_t k);
+extern void asmie_gemv_q4_k_r8_q8_k_a64_dotprod(float *y, const void *w_r8, const void *x_q8k,
+                                                size_t m, size_t k);
+extern void asmie_gemv_mxfp4_q8_0_a64_dotprod(float *y, const void *w_mxfp4, const void *x_q8,
+                                              size_t m, size_t k);
+extern void asmie_fused_gate_up_swiglu_q4_k_a64_dotprod(float *out, const void *w_gate,
+                                                        const void *w_up, const void *x_q8k,
+                                                        size_t m, size_t k);
+extern void asmie_gemm_tiled_q4_k_q8_k_a64_dotprod(float *c, const void *a_q8k,
+                                                   const void *b_q4k,
+                                                   const asmie_gemm_params_t *p);
+extern void asmie_gemm_tiled_q6_k_q8_k_a64_dotprod(float *c, const void *a_q8k,
+                                                   const void *b_q6k,
+                                                   const asmie_gemm_params_t *p);
+extern void asmie_gemm_tiled_mxfp4_q8_0_a64_dotprod(float *c, const void *a_q8,
+                                                    const void *b_mxfp4,
+                                                    const asmie_gemm_params_t *p);
+
+/* Tier 3: ARMv8.6 I8MM (smmla) */
+extern void asmie_gemm_tiled_mxfp4_q8_0_a64_i8mm(float *c, const void *a_q8,
+                                                 const void *b_mxfp4,
+                                                 const asmie_gemm_params_t *p);
+extern void asmie_gemm_tiled_q4_k_q8_k_a64_i8mm(float *c, const void *a_q8k,
+                                                const void *b_q4k,
                                                 const asmie_gemm_params_t *p);
 
 /* ---- SVE2 (VLA) Extension (Linux / ELF) ---- */
@@ -208,16 +292,27 @@ __attribute__((visibility("hidden")))
 #endif
 void asmie_rope_f32_a64_fallback(float *x, const asmie_rope_params_t *p);
 
-/* Safe thread-local-free FlashAttention trampoline: NEON fast path for
- * F32 / F16 / I8 KV caches; portable fallback for Q8_0 / Q4_0 KV caches. */
+/* Safe thread-local-free FlashAttention trampoline: NEON fast paths for
+ * F32 / F16 / I8 AND Q8_0 / Q4_0 KV caches; portable fallback otherwise. */
 static void asmie_flash_attn_f32_a64_trampoline(float *out, const float *q,
                                                 const asmie_attn_params_t *p) {
-    if (ASMIE_LIKELY(out != NULL && q != NULL && p != NULL &&
-                     (p->kv_dtype == (uint32_t)ASMIE_DTYPE_F32 ||
-                      p->kv_dtype == (uint32_t)ASMIE_DTYPE_F16 ||
-                      p->kv_dtype == (uint32_t)ASMIE_DTYPE_I8))) {
-        asmie_flash_attn_head_f32_neon(out, q, p);
-        return;
+    if (ASMIE_LIKELY(out != NULL && q != NULL && p != NULL)) {
+        if (p->kv_dtype == (uint32_t)ASMIE_DTYPE_F32 ||
+            p->kv_dtype == (uint32_t)ASMIE_DTYPE_F16 ||
+            p->kv_dtype == (uint32_t)ASMIE_DTYPE_I8) {
+            asmie_flash_attn_head_f32_neon(out, q, p);
+            return;
+        }
+        if (p->kv_dtype == (uint32_t)ASMIE_DTYPE_Q8_0 &&
+            (out != q || p->scratch != NULL)) {
+            asmie_flash_attn_q8_0_head_f32_a64_neon(out, q, p);
+            return;
+        }
+        if (p->kv_dtype == (uint32_t)ASMIE_DTYPE_Q4_0 &&
+            (out != q || p->scratch != NULL)) {
+            asmie_flash_attn_q4_0_head_f32_a64_neon(out, q, p);
+            return;
+        }
     }
     asmie_portable_flash_attn_head_f32(out, q, p);
 }
@@ -372,11 +467,90 @@ void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
 #endif
 }
 
+void asmie_kops_v5_register_aarch64(asmie_kops_v5_t *v5, uint64_t isa_flags) {
+    if (v5 == NULL) {
+        return;
+    }
+
+    /* Tier 1: Baseline ARMv8.0 NEON v0.5 microkernels */
+    if ((isa_flags & ASMIE_ISA_ARM64_NEON) != 0U) {
+        v5->gemv_q4_0_r4_q8_0         = asmie_gemv_q4_0_r4_q8_0_a64_neon;
+        v5->gemv_q4_0_r8_q8_0         = asmie_gemv_q4_0_r8_q8_0_a64_neon;
+        v5->gemv_q8_0_r8_q8_0         = asmie_gemv_q8_0_r8_q8_0_a64_neon;
+        v5->gemv_q4_k_r4_q8_k         = asmie_gemv_q4_k_r4_q8_k_a64_neon;
+        v5->gemv_q4_k_r8_q8_k         = asmie_gemv_q4_k_r8_q8_k_a64_neon;
+
+        v5->gemm_tiled_q4_k_q8_k      = asmie_gemm_tiled_q4_k_q8_k_a64_neon;
+        v5->gemm_tiled_q6_k_q8_k      = asmie_gemm_tiled_q6_k_q8_k_a64_neon;
+        v5->gemm_tiled_mxfp4_q8_0     = asmie_gemm_tiled_mxfp4_q8_0_a64_neon;
+        v5->gemm_tiled_tq1_58_lut     = asmie_gemm_tiled_tq1_58_lut_a64_neon;
+
+        v5->gemv_mxfp4_q8_0           = asmie_gemv_mxfp4_q8_0_a64_neon;
+
+        v5->rmsnorm_quant_q8_k        = asmie_rmsnorm_quant_q8_k_a64_neon;
+        v5->add_rmsnorm_quant_q8_0    = asmie_add_rmsnorm_quant_q8_0_a64_neon;
+        v5->add_rmsnorm_quant_q8_k    = asmie_add_rmsnorm_quant_q8_k_a64_neon;
+        v5->fused_gate_up_swiglu_q4_k = asmie_fused_gate_up_swiglu_q4_k_a64_neon;
+
+        v5->flash_attn_q8_0_head_f32  = asmie_flash_attn_q8_0_head_f32_a64_neon;
+        v5->flash_attn_q4_0_head_f32  = asmie_flash_attn_q4_0_head_f32_a64_neon;
+        v5->turboquant_dot_3bit_simd  = asmie_turboquant_dot_3bit_a64_neon;
+        v5->turboquant_dot_qjl_1bit   = asmie_turboquant_dot_qjl_1bit_a64_neon;
+        v5->apply_token_mask_f32      = asmie_apply_token_mask_f32_a64_neon;
+        v5->argmax_f32                = asmie_argmax_f32_a64_neon;
+
+        v5->active_isa  |= ASMIE_ISA_ARM64_NEON;
+        v5->backend_name = "aarch64-neon-v5";
+    }
+
+    /* Tier 2: ARMv8.2 DotProd (sdot) v0.5 microkernels */
+    if ((isa_flags & ASMIE_ISA_ARM64_DOTPROD) != 0U) {
+        v5->gemv_q4_0_r4_q8_0         = asmie_gemv_q4_0_r4_q8_0_a64_dotprod;
+        v5->gemv_q4_0_r8_q8_0         = asmie_gemv_q4_0_r8_q8_0_a64_dotprod;
+        v5->gemv_q8_0_r8_q8_0         = asmie_gemv_q8_0_r8_q8_0_a64_dotprod;
+        v5->gemv_q4_k_r4_q8_k         = asmie_gemv_q4_k_r4_q8_k_a64_dotprod;
+        v5->gemv_q4_k_r8_q8_k         = asmie_gemv_q4_k_r8_q8_k_a64_dotprod;
+        v5->gemv_mxfp4_q8_0           = asmie_gemv_mxfp4_q8_0_a64_dotprod;
+        v5->fused_gate_up_swiglu_q4_k = asmie_fused_gate_up_swiglu_q4_k_a64_dotprod;
+        v5->gemm_tiled_q4_k_q8_k      = asmie_gemm_tiled_q4_k_q8_k_a64_dotprod;
+        v5->gemm_tiled_q6_k_q8_k      = asmie_gemm_tiled_q6_k_q8_k_a64_dotprod;
+        v5->gemm_tiled_mxfp4_q8_0     = asmie_gemm_tiled_mxfp4_q8_0_a64_dotprod;
+
+        v5->active_isa  |= ASMIE_ISA_ARM64_DOTPROD;
+        v5->backend_name = "aarch64-dotprod-v5";
+    }
+
+    /* Tier 3: ARMv8.6 I8MM (smmla) KleidiAI-grade tiled GEMMs */
+    if ((isa_flags & ASMIE_ISA_ARM64_I8MM) != 0U) {
+        v5->gemm_tiled_mxfp4_q8_0     = asmie_gemm_tiled_mxfp4_q8_0_a64_i8mm;
+        v5->gemm_tiled_q4_k_q8_k      = asmie_gemm_tiled_q4_k_q8_k_a64_i8mm;
+
+        v5->active_isa  |= ASMIE_ISA_ARM64_I8MM;
+        v5->backend_name = "aarch64-i8mm-v5";
+    }
+
+    /* Tier 4: ARMv9 SVE2 (Linux / ELF; require BOTH SVE and SVE2 flags) */
+#if !defined(__APPLE__)
+    if (((isa_flags & ASMIE_ISA_ARM64_SVE) != 0U) &&
+        ((isa_flags & ASMIE_ISA_ARM64_SVE2) != 0U)) {
+        v5->active_isa  |= (ASMIE_ISA_ARM64_SVE | ASMIE_ISA_ARM64_SVE2);
+        v5->backend_name = "aarch64-sve2-v5";
+    }
+#endif
+}
+
 #else
 
 void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
     ASMIE_UNUSED(kops);
     ASMIE_UNUSED(isa_flags);
 }
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+void asmie_kops_v5_register_aarch64(asmie_kops_v5_t *v5, uint64_t isa_flags) {
+    ASMIE_UNUSED(v5);
+    ASMIE_UNUSED(isa_flags);
+}
+#endif
 
 #endif /* __aarch64__ || _M_ARM64 */

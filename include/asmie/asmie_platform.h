@@ -20,9 +20,9 @@
  * ============================================================================ */
 
 #define ASMIE_VERSION_MAJOR 0
-#define ASMIE_VERSION_MINOR 4
-#define ASMIE_VERSION_PATCH 1
-#define ASMIE_VERSION_STRING "0.4.1"
+#define ASMIE_VERSION_MINOR 5
+#define ASMIE_VERSION_PATCH 0
+#define ASMIE_VERSION_STRING "0.5.0"
 
 #ifdef __cplusplus
 #  define ASMIE_EXTERN_C_BEGIN extern "C" {
@@ -328,6 +328,7 @@ ASMIE_STATIC_ASSERT(sizeof(void *) == ASMIE_PTR_SIZE, ptr_size_matches);
 #define ASMIE_ISA_X86_AVX512_BF16  (UINT64_C(1) << 12)
 #define ASMIE_ISA_X86_AVX512_FP16  (UINT64_C(1) << 13)
 #define ASMIE_ISA_X86_AMX_INT8     (UINT64_C(1) << 14)
+#define ASMIE_ISA_X86_AVX_VNNI     (UINT64_C(1) << 15)
 
 /* AArch64 (bits 16..23) */
 #define ASMIE_ISA_ARM64_NEON       (UINT64_C(1) << 16)

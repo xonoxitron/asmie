@@ -1,8 +1,8 @@
 # ASMIE: Verified Hardware Benchmarks, Roofline Proof, Footprint & Numerical Audit
 
-> **Status:** 100% Real Hardware Measurements & Live Multi-Platform Verification (Physical STREAM/FMA Roofline, Head-to-Head vs GCC AutoVec & NumPy/OpenBLAS, Valgrind, ASan/UBSan/LSan, TSan, Hardware CFI CET/BTI, Live QEMU AArch64 & ARMv7-A, 6 Bare-Metal MCU ELFs incl. Sub-3 KB `ASMIE-NANO`, 28 Examples, 6 Language Bindings, WASM32+WASM64, Zero Synthetic Estimates)  
-> **Engine Version:** ASMIE `v0.4.0`  
-> **Reproduce Commands:** `make bench-prove`, `make PROFILE=native bench`, `./build/native/benchmarks/bench_asmie --runs 5 --json`, `make PROFILE=native test examples test-examples`, `make PROFILE=sanitize test`, `make PROFILE=tsan test`, `make audit`, `make mcu mcu-nano`, `bash tests/test_e2e_dx.sh`
+> **Status:** 100% Real Hardware Measurements & Live Multi-Platform Verification (Physical STREAM/FMA Roofline, Interleaved A/B Zero-Regression Harness, Head-to-Head vs GCC AutoVec & NumPy/OpenBLAS, Valgrind, ASan/UBSan/LSan, TSan, Explicit `--wrap=malloc` Zero-Malloc Gate, Hardware CFI CET/BTI, Live QEMU AArch64 & ARMv7-A, 6 Bare-Metal MCU ELFs incl. Sub-3 KB `ASMIE-NANO`, 28 Examples, 6 Language Bindings, WASM32+WASM64, Zero Synthetic Estimates)  
+> **Engine Version:** ASMIE `v0.5.0` *(Authoritative 5-run interleaved A/B `v0.4.1 -> v0.5.0` zero-regression proof completed: **0 / 192 regressions**, **72 improved**, **1.42x geomean SIMD speedup**, exact **+0 B** across all 6 Cortex-M ELFs)*  
+> **Reproduce Commands:** `python3 bench/run_head_to_head.py --v05-build-dir build/native --baseline-json baseline.json --max-regression 5.0`, `make bench-prove`, `make PROFILE=native bench`, `./build/native/benchmarks/bench_asmie --runs 5 --json`, `asmie-cli bench --json`, `make PROFILE=native test examples test-examples`, `make PROFILE=sanitize test`, `make PROFILE=tsan test`, `make audit`, `make mcu mcu-nano`, `bash tests/test_e2e_dx.sh`
 
 ---
 
@@ -13,8 +13,8 @@
 | **Host CPU** | Intel Core i7-8850H @ 2.60 GHz (Coffee Lake, 6 Physical Cores / 12 Logical Threads) |
 | **Cache Hierarchy** | L1d: 32 KiB/core (6x), L1i: 32 KiB/core (6x), L2: 256 KiB/core (6x), L3: 9 MiB shared, 64 B line |
 | **Host ISA Flags** | `SSE2`, `SSSE3`, `SSE4.1`, `SSE4.2`, `AVX`, `AVX2`, `FMA`, `F16C`, `BMI1/2` (`isa_mask = 0x00ff`) |
-| **Host Binary Footprint** | `libasmie.so`: **533 KB** (`505,923 B` `.text`, `2,944 B` `.data`, `8 B` `.bss`) \| `asmie-cli`: **550 KB** (`523,941 B` `.text`) \| `libasmie.a`: **711 KB** |
-| **CLI Cold-Start Latency** | **`1.68 ms`** median (`min 1.54 ms`, 10-run `asmie-cli --info` process spawn to exit) |
+| **Host Binary Footprint (`v0.5.0`)** | `libasmie.so.0.5.0`: **895 KB** (`915,984 B` file, `872 KB` `.text`) \| `asmie-cli`: **969 KB** (`992,168 B`) \| `libasmie.a`: **1.14 MB** (`1,190,190 B`) |
+| **CLI Cold-Start Latency (`v0.5.0`)** | **`1.78 ms`** median (`min 1.72 ms`, 10-run `asmie-cli --host-features --json` process spawn to exit) |
 | **Host Compiler** | `gcc 13.3.0` (`-std=c99 -O3 -Wall -Wextra -Werror -pedantic -fcf-protection=full`, GNU `as`/`ld` 2.42) |
 | **AArch64 Cross-Toolchain** | `aarch64-linux-gnu-gcc 13.3.0` (`-O3 -march=armv8-a -mbranch-protection=bti` + per-function `.arch_extension` `.S`), live verified via `qemu-aarch64-static -cpu max` |
 | **ARMv7-A Cross-Toolchain** | `arm-linux-gnueabihf-gcc 13.3.0` (`-O3 -march=armv7-a -mfpu=neon -mfloat-abi=hard`), live verified via `qemu-arm-static` (`armv7a-neon-dsp` + `arm_cm4_nano.S`) |
@@ -31,37 +31,37 @@
 3. **NumPy 2.0.2 / OpenBLAS**: Thread-pinned (`OPENBLAS_NUM_THREADS=T`) FP32 GEMV (`W @ x`) and GEMM (`A @ B`) baselines.
 4. **Portable ISO C99**: ASMIE's own zero-libc scalar fallback (`ASMIE_ISA_PORTABLE`).
 
-### 2.1 Live Physical Hardware Roofline Calibration (`runs = 5`)
+### 2.1 Live Physical Hardware Roofline Calibration (`v0.5.0`, `taskset -c 0-5`, `runs = 5`)
 
 | Roofline Probe | Methodology | 1 Thread (1T) | 6 Physical Cores (6T) |
 | :--- | :--- | ---: | ---: |
-| **Physical DRAM Bandwidth (STREAM Triad)** | Out-of-L3 `a[i] = b[i] + s * c[i]` (`68 MiB` >> 9 MiB L3, 24 B/elem) | **`13.58 - 14.11 GB/s`** | **`18.79 - 19.84 GB/s`** |
-| **Peak FP32 FMA Compute Ceiling** | Register-only 10-chain `vfmadd231ps` (`160 FLOP/iter/core`) | **`74.9 - 76.4 GFLOP/s`** | **`236.1 - 383.2 GFLOP/s`** |
+| **Physical DRAM Bandwidth (STREAM Triad)** | Out-of-L3 `a[i] = b[i] + s * c[i]` (`68 MiB` >> 9 MiB L3, 24 B/elem) | **`16.83 GB/s`** | **`22.49 GB/s`** |
+| **Peak FP32 FMA Compute Ceiling** | Register-only 10-chain `vfmadd231ps` (`160 FLOP/iter/core`) | **`79.7 GFLOP/s`** | **`413.3 GFLOP/s`** |
 
 *Note: On read-only quantized/FP32 GEMV workloads, DRAM read bursts avoid STREAM Triad's write-allocate RFO traffic (and sub-9 MiB quantized matrices partially benefit from L3 residency across repeated iterations), allowing well-scheduled read-only kernels to exceed STREAM Triad's 2-read/1-write GB/s ceiling (`>100%` STREAM Triad).*
 
-### 2.2 Head-to-Head Kernel Proof (`make bench-prove`, `M = K = 4096`, `GEMM 64 x 1024 x 1024`, 5-run median)
+### 2.2 Head-to-Head Kernel Proof (`make bench-prove`, `v0.5.0`, `M = K = 4096`, `GEMM 64 x 1024 x 1024`, 5-run median)
 
-| Kernel | Thrds | **ASMIE v0.4.0 ASM** | Portable C99 | GCC `-O3 -march=native -ffast-math` | NumPy 2.0.2 (OpenBLAS) | % Physical Roofline | **ASMIE vs GCC AutoVec** | **ASMIE vs OpenBLAS** |
+| Kernel | Thrds | **ASMIE v0.5.0 ASM** | Portable C99 | GCC `-O3 -march=native -ffast-math` | NumPy 2.0.2 (OpenBLAS) | % Physical Roofline | **ASMIE vs GCC AutoVec** | **ASMIE vs OpenBLAS** |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| **`gemm_tiled_f32`** (6x16 FMA) | 1T | **`64.19 GFLOP/s`** | 1.18 GF/s | 7.93 GF/s | 39.91 GF/s | **84.0% Peak FMA** | **8.10x** | **1.61x** |
-| **`gemm_tiled_f32`** (6x16 FMA) | 6T | **`198.42 GFLOP/s`** | n/a | 29.89 GF/s | 83.04 GF/s | **51.8% Peak FMA** | **6.64x** | **2.39x** |
-| **`gemm_tiled_q4_0_q8_0`** (8x1 L1) | 1T | **`47.95 GFLOP/s`** | 1.98 GF/s | n/a | n/a | **62.8% Peak FMA** | 24.2x vs C99 | n/a |
-| **`gemm_tiled_q4_0_q8_0`** (8x1 L1) | 6T | **`153.33 GFLOP/s`** | n/a | n/a | n/a | **40.0% Peak FMA** | 77.4x vs C99 | n/a |
-| **`gemv_f32`** (FP32 DRAM-bound) | 1T | **`7.55 GFLOP/s`** | 1.21 GF/s | 5.94 GF/s | 7.51 GF/s | **111.2% STREAM** | **1.27x** | **1.01x** |
-| **`gemv_f32`** (FP32 DRAM-bound) | 6T | **`13.69 GFLOP/s`** | n/a | 11.62 GF/s | 12.75 GF/s | **138.1% STREAM** | **1.18x** | **1.07x** |
-| **`gemv_q4_0_q8_0`** (4.50 bpw) | 1T | **`22.91 GFLOP/s`** | 1.98 GF/s | 2.59 GF/s | n/a | **47.5% STREAM** | **8.86x** | n/a |
-| **`gemv_q4_0_q8_0`** (4.50 bpw) | 6T | **`81.77 GFLOP/s`** | n/a | 9.17 GF/s | n/a | **116.1% STREAM** | **8.91x** | n/a |
-| **`gemv_q4_k_q8_k`** (4.50 bpw) | 1T | **`29.87 GFLOP/s`** | 5.33 GF/s | n/a | n/a | **62.0% STREAM** | 5.60x vs C99 | n/a |
-| **`gemv_q4_k_q8_k`** (4.50 bpw) | 6T | **`95.07 GFLOP/s`** | n/a | n/a | n/a | **135.0% STREAM** | 17.8x vs C99 | n/a |
-| **`gemv_q6_k_q8_k`** (6.56 bpw) | 1T | **`22.86 GFLOP/s`** | 3.60 GF/s | n/a | n/a | **69.1% STREAM** | 6.35x vs C99 | n/a |
-| **`gemv_q6_k_q8_k`** (6.56 bpw) | 6T | **`68.85 GFLOP/s`** | n/a | n/a | n/a | **142.5% STREAM** | 19.1x vs C99 | n/a |
-| **`gemv_mxfp4_f32`** (OCP 4.25 bpw) | 1T | **`14.75 GFLOP/s`** | n/a | 1.77 GF/s | n/a | **28.9% STREAM** | **8.31x** | n/a |
-| **`gemv_mxfp4_f32`** (OCP 4.25 bpw) | 6T | **`49.89 GFLOP/s`** | n/a | 8.93 GF/s | n/a | **66.9% STREAM** | **5.58x** | n/a |
-| **`gemv_tq1_58_lut`** (T-MAC 2.125 bpw) | 1T | **`100.10 GFLOP/s`** | 5.25 GF/s | 12.40 GF/s | n/a | **98.3% STREAM** | **8.07x** | n/a |
-| **`gemv_tq1_58_lut`** (T-MAC 2.125 bpw) | 6T | **`331.03 GFLOP/s`** *(cool peak 692.46)* | n/a | 32.87 GF/s | n/a | **222.4% STREAM** | **10.07x** | n/a |
-| **`fwht_f32_d128`** (Orthonormal FWHT) | 1T | **`2.21 GFLOP/s`** | 1.09 GF/s | 1.34 GF/s | n/a | n/a | **1.65x** | n/a |
-| **`deltanet_step_f32_d64`** (DeltaNet) | 1T | **`17.03 GFLOP/s`** | 2.04 GF/s | 3.10 GF/s | n/a | n/a | **5.50x** | n/a |
+| **`gemm_tiled_f32`** (6x16 FMA) | 1T | **`63.70 GFLOP/s`** | 1.29 GF/s | 10.24 GF/s | 46.05 GF/s | **79.9% Peak FMA** | **6.22x** | **1.38x** |
+| **`gemm_tiled_f32`** (6x16 FMA) | 6T | **`212.50 GFLOP/s`** | n/a | 34.95 GF/s | 79.08 GF/s | **51.4% Peak FMA** | **6.08x** | **2.69x** |
+| **`gemm_tiled_q4_0_q8_0`** (8x1 L1) | 1T | **`52.98 GFLOP/s`** | 2.48 GF/s | n/a | n/a | **66.5% Peak FMA** | 21.4x vs C99 | n/a |
+| **`gemm_tiled_q4_0_q8_0`** (8x1 L1) | 6T | **`208.13 GFLOP/s`** | n/a | n/a | n/a | **50.4% Peak FMA** | 83.9x vs C99 | n/a |
+| **`gemv_f32`** (FP32 DRAM-bound) | 1T | **`9.31 GFLOP/s`** | 1.24 GF/s | 6.53 GF/s | 9.08 GF/s | **110.7% STREAM** | **1.43x** | **1.03x** |
+| **`gemv_f32`** (FP32 DRAM-bound) | 6T | **`15.46 GFLOP/s`** | n/a | 11.13 GF/s | 13.65 GF/s | **137.5% STREAM** | **1.39x** | **1.13x** |
+| **`gemv_q4_0_q8_0`** (4.50 bpw) | 1T | **`28.14 GFLOP/s`** | 2.47 GF/s | 2.97 GF/s | n/a | **47.1% STREAM** | **9.46x** | n/a |
+| **`gemv_q4_0_q8_0`** (4.50 bpw) | 6T | **`151.41 GFLOP/s`** | n/a | 8.18 GF/s | n/a | **189.7% STREAM** | **18.51x** | n/a |
+| **`gemv_q4_k_q8_k`** (4.50 bpw) | 1T | **`35.56 GFLOP/s`** | 6.28 GF/s | n/a | n/a | **59.5% STREAM** | 5.66x vs C99 | n/a |
+| **`gemv_q4_k_q8_k`** (4.50 bpw) | 6T | **`128.88 GFLOP/s`** | n/a | n/a | n/a | **161.5% STREAM** | 20.5x vs C99 | n/a |
+| **`gemv_q6_k_q8_k`** (6.56 bpw) | 1T | **`28.80 GFLOP/s`** | 3.99 GF/s | n/a | n/a | **70.3% STREAM** | 7.22x vs C99 | n/a |
+| **`gemv_q6_k_q8_k`** (6.56 bpw) | 6T | **`96.59 GFLOP/s`** | n/a | n/a | n/a | **176.4% STREAM** | 24.2x vs C99 | n/a |
+| **`gemv_mxfp4_f32`** (OCP 4.25 bpw) | 1T | **`26.12 GFLOP/s`** | n/a | 1.94 GF/s | n/a | **41.3% STREAM** | **13.47x** | n/a |
+| **`gemv_mxfp4_f32`** (OCP 4.25 bpw) | 6T | **`101.01 GFLOP/s`** | n/a | 5.55 GF/s | n/a | **119.5% STREAM** | **18.20x** | n/a |
+| **`gemv_tq1_58_lut`** (T-MAC 2.125 bpw) | 1T | **`127.26 GFLOP/s`** | 6.19 GF/s | 13.70 GF/s | n/a | **100.8% STREAM** | **9.29x** | n/a |
+| **`gemv_tq1_58_lut`** (T-MAC 2.125 bpw) | 6T | **`728.23 GFLOP/s`** | n/a | 27.74 GF/s | n/a | **431.7% STREAM** | **26.25x** | n/a |
+| **`fwht_f32_d128`** (Orthonormal FWHT) | 1T | **`8.08 GFLOP/s`** | 1.30 GF/s | 1.50 GF/s | n/a | n/a | **5.39x** | n/a |
+| **`deltanet_step_f32_d64`** (DeltaNet) | 1T | **`52.95 GFLOP/s`** | 2.24 GF/s | 3.29 GF/s | n/a | n/a | **16.10x** | n/a |
 
 ---
 
@@ -188,27 +188,62 @@ Rather than extrapolating unverified throughput claims across mismatched hardwar
 
 ---
 
-## 8. Complete `v0.4.0` Verification & Security Audit Matrix
+## 8. Complete `v0.5.0` 20-Gate Verification & Security Audit Matrix
 
-Every gate below was executed verbatim against the final `v0.4.0` tree with **zero skipped suites and zero failures**:
+Every gate below was executed verbatim against the final `v0.5.0` tree with **zero skipped suites and zero failures**:
 
 | # | Verification Gate | Exact Result |
 | :---: | :--- | :--- |
-| 1 | **Strict 9-Target Header ABI Check (`make check-headers`, 10 headers)** | **9/9 PASS** (`c99`, `c11`, `c++17`, `freestanding`, `aarch64`, `armv7`, `cortex-m4`, `cortex-m4f`, `cortex-m0plus`, 0 warnings) |
-| 2 | **Native x86-64 AVX2+FMA C Test Suite (8 suites)** | **7,893 / 7,893 PASS** (`test_kernels` 4,216 + `test_isa_parity` 1,164 + `test_frontier` 923 + `test_fuzz_security` 579 + `test_runtime` 562 + `test_formats` 201 + `test_diff_fuzz` 127 + `test_nano` 121) |
-| 3 | **AddressSanitizer + UBSan + LeakSanitizer (`PROFILE=sanitize`)** | **7,893 / 7,893 PASS** (0 memory errors, 0 UB, 0 leaked bytes across all 8 suites) |
-| 4 | **ThreadSanitizer (`setarch x86_64 -R make PROFILE=tsan test`)** | **7,893 / 7,893 PASS** (0 data races across spin-barrier, threadpool & concurrent frontier tests) |
-| 5 | **Valgrind Memcheck (All 8 Native Test Suites, `--fair-sched=yes`)** | **7,893 / 7,893 PASS** (0 errors, 0 bytes leaked) |
-| 6 | **Static Analysis & Binary Hardening (`make audit`)** | **5/5 PASS**: 10 headers C99+C++20, ELF FULL RELRO / BIND_NOW / NX / PIE / CET (`IBT, SHSTK`) / 0 `TEXTREL`, `shellcheck`, `cppcheck --max-configs=1`, GCC `-fanalyzer` |
-| 7 | **Chained ELF Symbol Versioning (`pkg/libasmie.map`)** | **114 / 114 `ASMIE_API` symbols** (`59` `ASMIE_0.1` + `17` `ASMIE_0.2` + `11` `ASMIE_0.3` + `27` `ASMIE_0.4`), **0 unversioned leaks** |
-| 8 | **Pure Freestanding Portable Build (`PROFILE=portable`)** | **363 defined symbols, 0 unresolved external libc/libm symbols** |
-| 9 | **Live QEMU AArch64 (`qemu-aarch64-static -cpu max`, all 8 suites)** | **6,135 / 6,135 PASS** (`aarch64-neon-frontier`, BTI verified, 0 `x18`/`w18`) |
-| 10 | **Live QEMU ARMv7-A (`qemu-arm-static`, all 8 suites)** | **5,166 / 5,166 PASS** (`armv7a-neon-dsp` + `portable-c99-frontier` + `nano-cm4-dsp-tq2`) |
-| 11 | **Bare-Metal Full MCU 3 ELFs + Live QEMU (`make -C mcu`)** | **3/3 PASS** (`cm4f` 19,304 B / `cm4` 21,032 B / `cm0plus` 24,388 B `.text`, `14,576 B` SRAM, `hash=0x055A04D5`) |
-| 12 | **Bare-Metal `ASMIE-NANO` 3 ELFs + Live QEMU (`make mcu-nano`)** | **3/3 PASS** (`cm0plus` 2,956 B / `cm3_8k` 2,896 B / `cm4` 2,952 B `.text`, `1,528 B` SRAM, `hash=0x3031887E`, 0 float/libc) |
-| 13 | **Out-of-Tree CMake + Ninja + CTest (`-DASMIE_BUILD_SHARED=ON`)** | **155/155 build targets, 8/8 CTest suites PASS (100%)** |
-| 14 | **All 28 Production Examples + Live Demo (`make test-examples demo`)** | **28/28 Examples PASS** (incl. `23` DeltaNet, `24` TurboQuant, `25` Hot-Swap LoRA, `26` Radix Prefix + N-Gram, `27` Offline Voice Mel, `28` Edge Vision SigLIP, `22` Sidecar `--kv-type turboquant --lora`) |
-| 15 | **6 Zero-Dependency Polyglot SDKs & WASM32 + WASM64** | **6/6 PASS**: Python `0.4.0` `ctypes`, C++17 & C++20 `-Werror -Wshadow` RAII, Node.js v25.2.1 (WASM32 + WASM64), Bun 1.2.6, Go `1.27.5` (`go vet` + `go test -race` 5/5), Rust `1.96.0` (`clippy --no-default-features` & `--all-targets` 0 warnings + `cargo test` 5/5) |
-| 16 | **10-Gate End-to-End DX, Converter, `asmie-up` & Installer Suite** | **10/10 PASS** (`bash tests/test_e2e_dx.sh`, 18-model catalog, `--dtype mxfp4`, `--export-lora`, `--kv-type turboquant`, `--prefix-save`/`--prefix-load`, `--spec-ngram`, spaces-safe `PREFIX` + `pkg-config` consumer + `--uninstall`) |
-| 17 | **Reproducible Roofline & Head-to-Head Proof (`make bench-prove`)** | **PASS** (1.61x-2.39x vs OpenBLAS FP32 GEMM, 5.5x-10.1x vs GCC AutoVec quantized/DeltaNet/T-MAC, 6/6 MCU ELFs PASS) |
-| 18 | **Hygiene & Portability Scan (`tests/*`, `benchmarks/*`, `docs/BENCHMARKS.md`)** | **0 em-dashes (`\u2014`), 0 en-dashes (`\u2013`), 0 stray `/tmp` files, Win32/macOS/Linux `test_compat.h` clean** |
+| 1 | **Version, 1:1 ABI & Hygiene Gate (`scripts/check_version_parity.py`)** | **PASS** (`v0.5.0`, **161 1:1** `ASMIE_API <-> libasmie.map <-> libasmie.def`, 40-char Node-24 Action SHAs, `0` `U+2014` em-dashes) |
+| 2 | **Strict 9-Target Header ABI Check (`make check-headers`, 11 headers)** | **9/9 PASS** (`c99`, `c11`, `c++17`, `freestanding`, `aarch64`, `armv7`, `cortex-m4`, `cortex-m4f`, `cortex-m0plus`, 0 warnings) |
+| 3 | **Native x86-64 AVX2+FMA C Test Suite (10 suites)** | **8,301 / 8,301 PASS** (`test_kernels` 4,216 + `test_isa_parity` 1,174 + `test_frontier` 923 + `test_fuzz_security` 579 + `test_runtime` 562 + `test_v5_accel` 350 + `test_formats` 201 + `test_diff_fuzz` 127 + `test_nano` 121 + `test_zero_malloc_hotpath` 48) |
+| 4 | **Explicit Zero-Malloc Hot-Path Gate (`-DASMIE_WRAP_MALLOC -Wl,--wrap=malloc/calloc/realloc/free`)** | **48 / 48 PASS** (**EXACT `0` hot-path `malloc`/`calloc`/`realloc`/`free` calls**, interceptor self-test verified) |
+| 5 | **AddressSanitizer + UBSan + LSan (`PROFILE=sanitize`, 10 suites)** | **8,301 / 8,301 PASS** (0 memory errors, 0 UB, 0 leaked bytes across all 10 suites) |
+| 6 | **ThreadSanitizer (`setarch x86_64 -R make PROFILE=tsan test`, 10 suites)** | **8,301 / 8,301 PASS** (0 data races across spin-barrier, threadpool, Radix cache & frontier stress) |
+| 7 | **Valgrind Memcheck (`test_v5_accel`, `test_zero_malloc_hotpath`, `test_runtime`, `test_frontier`, `asmie-cli bench --quick --json`)** | **PASS** (0 errors, 0 bytes leaked across all suites and CLI) |
+| 8 | **Static Analysis & Binary Hardening (`make audit`)** | **5/5 PASS**: 11 headers C99+C++20, ELF FULL RELRO / BIND_NOW / NX / PIE / CET (`IBT, SHSTK`) / 0 `TEXTREL`, `shellcheck`, `cppcheck` (0 warnings across 100% of `src/` + `asmie.hpp`), GCC `-fanalyzer` (0 warnings) |
+| 9 | **Chained ELF Symbol Versioning & Boresight Drop-In ABI (`pkg/libasmie.map`)** | **157 live x86-64 `T asmie_*`** (`114` frozen `ASMIE_0.1..0.4` + `43` new `ASMIE_0.5`, **0 leaks**); Boresight `v0.4.1` `asmie.py` loaded `libasmie.so.0.5.0` cleanly (`_CAsmieModel=792B`, `_CAsmieCtx=1200B`) |
+| 10 | **Pure Freestanding Portable Build (`PROFILE=portable`)** | **499 defined internal symbols, 0 external libc/libm imports** |
+| 11 | **Live QEMU x86-64 (`Haswell` AVX2 + `qemu64` SSE2) & ZMM AVX-512 Audit** | **PASS** (`test_kernels`, `test_isa_parity`, `test_frontier`, `test_v5_accel` on both CPUs; `objdump -d` verified `98` ZMM `vpdpbusd` + `118` ZMM `vfmadd231ps` in `libasmie.so`) |
+| 12 | **Live QEMU AArch64 4-CPU Sweep (`max`, `cortex-a53`, `neoverse-n1`, `max,sve=off`)** | **6,543 / 6,543 PASS** (`-cpu max` SVE2, 10/10 suites) + NEON/DotProd/I8MM tier sweeps PASS; **45/45** PIC `.o` objects carry `AArch64 BTI` |
+| 13 | **Live QEMU ARMv7-A (`qemu-arm-static`, 10 suites)** | **5,574 / 5,574 PASS** (`armv7a-neon-dsp` + `portable-c99-frontier` + `nano-cm4-dsp-tq2`) |
+| 14 | **Bare-Metal Full MCU 3 ELFs + Live QEMU (`make -C mcu`)** | **3/3 PASS, Exact `+0 B` Delta** (`cm4f` 19,304 B / `cm4` 21,032 B / `cm0plus` 24,388 B `.text`, `14,576 B` SRAM, `hash=0x055A04D5`) |
+| 15 | **Bare-Metal `ASMIE-NANO` 3 ELFs + Live QEMU (`make mcu-nano`)** | **3/3 PASS, Exact `+0 B` Delta** (`cm0plus` 2,956 B / `cm3_8k` 2,896 B / `cm4` 2,952 B `.text`, `1,528 B` SRAM, `hash=0x3031887E`, 0 float/libc) |
+| 16 | **Out-of-Tree CMake + Ninja + CTest (`-DASMIE_BUILD_SHARED=ON`)** | **173/173 build targets, 10/10 CTest suites PASS (100%)** |
+| 17 | **All 28 Production Examples + Sidecar (`make test-examples`)** | **28/28 Examples PASS** (incl. `22` Sidecar `18/18` with `AsmieTokIndex`/`AsmieRadixCache`/`AsmieGrammarCache`, `26` Radix ASPX + N-Gram) |
+| 18 | **6 Zero-Dependency Polyglot SDKs & WASM32 + WASM64** | **6/6 PASS**: Python `0.5.0` `ctypes`, C++17 & C++20 `-Werror -Wshadow -Wconversion` RAII, Node.js v25.2.1 & Bun 1.2.6 (`15/15`, WASM32+WASM64), Go (`go vet` + `go test -race` `6/6`), Rust (`clippy --no-default-features` & `--lib --tests -- -D warnings` 0 warnings + `cargo test` `6/6`) |
+| 19 | **10-Gate End-to-End DX Suite (`bash tests/test_e2e_dx.sh`)** | **10/10 PASS** (`asmie-up`, converter, `pkg-config` consumer, install/uninstall, 6 SDKs, 6 MCU ELFs) |
+| 20 | **Authoritative Interleaved A/B Proof & Roofline (`bench/run_head_to_head.py`, `make bench-prove`)** | **PASS (`0/192` regressions, `0` hash mismatches, `72` improved, `1.42x` geomean SIMD speedup; `2.69x` OpenBLAS FP32 GEMM, `728.23 GF/s` BitNet LUT)** |
+
+---
+
+## 9. Authoritative Interleaved A/B `v0.4.1 -> v0.5.0` Zero-Regression Proof (`bench/run_head_to_head.py`)
+
+`v0.5.0` ships an automated, reproducible **interleaved A/B zero-regression benchmark harness** (`bench/run_head_to_head.py` + `bench/compare_json.py`, documented in [`bench/README.md`](../bench/README.md)) pinning execution to physical cores (`taskset -c 0-5`), interleaving `A, B / B, A` runs against `/tmp/asmie-v041-ref-build` + `asmie_v041_baseline.json`, computing median, p95, and 95% bootstrap CIs (`seed = 0x517CC1B727220A95`, 200 resamples), verifying deterministic `output_hash` parity, and enforcing a hard **`--max-regression 5.0` CI gate**.
+
+- **Result**: **PASS (`0 / 192` regressions, `0` hash mismatches, `72` improved `>= 1.05x`, `1.42x` geomean SIMD speedup across all 192 matched workloads)**.
+
+| Workload | Shape / Config | Thrds | `v0.4.1` Median | **`v0.5.0` Median** | **Speedup** | Gate |
+| :--- | :--- | :---: | ---: | ---: | ---: | :---: |
+| **`tokenize_151k_bpe_512b`** | `V=151,936`, `512 B` | 1T | `4,167.062 ms` | **`0.054 ms`** | **`77,598.9x`** | **FASTER*** |
+| **`detokenize_151k_1tok`** | `V=151,936` | 1T | `142.153 us/tok` | **`0.013 us/tok`** | **`10,688.2x`** | **FASTER*** |
+| **`grammar_151k_json_value`** | `V=151,936`, JSON bitset | 1T | `18.067 ms/tok` | **`0.053 ms/tok`** | **`339.0x`** | **FASTER*** |
+| **`aspx_prefix_save_16_5mib`** | `32L x 8KVH x 128 x 256 I8` | 1T | `238.887 ms` | **`4.57 ms`** *(CRC32 `1.96 ms`)* | **`52.3x`** | **FASTER*** |
+| **`aspx_prefix_restore_16_5mib`** | `32L x 8KVH x 128 x 256 I8` | 1T | `236.700 ms` | **`4.48 ms`** | **`52.8x`** | **FASTER*** |
+| **`sampler_151k_full`** | `V=151,936`, `k=40,p=0.9,min_p=0.05` | 1T | `3.701 ms/tok` | **`0.093 ms/tok`** | **`39.7x`** | **FASTER*** |
+| **`sampler_151k_greedy`** | `V=151,936` | 1T | `0.465 ms/tok` | **`0.032 ms/tok`** | **`14.7x`** | **FASTER*** |
+| **`flash_attn_q4_0`** | `hd=128, kv=2048` | 1T | `973.73 us/head` | **`77.37 us/head`** | **`12.59x`** | **FASTER*** |
+| **`flash_attn_q8_0`** | `hd=128, kv=2048` | 1T | `510.36 us/head` | **`72.02 us/head`** | **`7.09x`** | **FASTER*** |
+| **`flash_attn_turboquant_3bit`** | `hd=128, kv=2048` | 1T | `571.79 us/head` | **`94.04 us/head`** | **`6.08x`** | **FASTER*** |
+| **`fwht_f32_d64` / `d128` / `d256`** | Orthonormal AVX2 | 1T | `1.14` / `2.38` / `4.50 GF/s` | **`6.68`** / **`8.96`** / **`10.26 GF/s`** | **`5.85x` / `3.76x` / `2.28x`** | **FASTER*** |
+| **`turboquant_dot_3bit` (`kv=2048/8192`)** | `hd=128`, `vpermps` | 1T | `1.99` / `1.97 GF/s` | **`8.80`** / **`9.49 GF/s`** | **`4.41x` / `4.81x`** | **FASTER*** |
+| **`deltanet_step_f32_d64` / `d128`** | Constant `O(1)` state | 1T | `19.35` / `23.38 GF/s` | **`52.19`** / **`34.78 GF/s`** | **`2.70x` / `1.49x`** | **FASTER*** |
+| **`gemm_q4_0_m5` / `q8_0_m5` / `f32_m5`** | `5 x 1024 x 1024` | 6T | `63.05` / `79.43` / `92.35 GF/s` | **`170.27`** / **`168.46`** / **`167.80 GF/s`** | **`2.70x` / `2.12x` / `1.82x`** | **FASTER*** |
+| **`gemm_q4_k` / `q6_k` / `mxfp4` (`M=5 / M=64`)** | `M x 1024 x 1024` | 6T | Unfused GEMV | **`183.5/205.2`** \| **`173.7/190.3`** \| **`84.2/96.2 GF/s`** | **New v0.5 Tiled** | **NEW** |
+| **`gemm_tiled_q4_0` / `q8_0` (`M=64`)** | `64 x 1024 x 1024` | 6T | `94.62` / `96.11 GF/s` | **`211.32`** / **`206.02 GF/s`** | **`2.23x` / `2.14x`** | **FASTER** |
+| **`gemv_mxfp4_f32` (`1T` / `6T` / `Cold 11008x4096`)** | OCP 4.25 bpw | 1T/6T | `16.24` / `68.34` / `63.82 GF/s` | **`25.10`** / **`101.15`** / **`77.04 GF/s`** | **`1.55x` / `1.48x` / `1.21x`** | **FASTER*** |
+| **`llm_7b_q4_k` / `tq1_58` / `mxfp4` prefill** | `32L*`, 16-tok, `I8` KV | 6T | `7.00` / `17.48` / `4.80 tok/s` | **`16.55`** / **`34.45`** / **`8.97 tok/s`** | **`2.37x` / `1.97x` / `1.87x`** | **FASTER*** |
+| **`llm_7b_q4_0` / `mxfp4` / `q4_k` decode** | `32L*`, `I8` KV | 6T | `4.28` / `4.89` / `6.51 tok/s` | **`6.39`** / **`6.95`** / **`7.50 tok/s`** | **`1.49x` / `1.42x` / `1.15x`** | **FASTER*** |
+| **`radix_prefix_ttft_speedup` / `spec_tree_speedup`** | `128+16` tok / 16-node | 1T | `3.78x` / `1.00x` | **`7.49x`** / **`1.19x`** (`100%` acc) | **`1.98x` / `1.19x`** | **FASTER*** |
+| **Hot-Path Dynamic Allocations** | `-Wl,--wrap=malloc` | 1T | Static arena design | **`0` allocs / `0` frees (`48/48`)** | **Hard Gate** | **PASS** |
+| **6 Bare-Metal Cortex-M ELFs** | Nano + Full QEMU | MCU | `2,896-2,956 B` / `19,304-24,388 B` | **EXACT `+0 B` Delta across all 6 ELFs** | **`0 B` Delta** | **PASS** |

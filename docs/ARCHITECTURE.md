@@ -196,7 +196,7 @@ Every block struct is **naturally aligned with zero compiler padding** (safe eve
 - **Fail-Closed ISA Dispatch**: `asmie_cpu_check_isa()` and `asmie_kernels_init_checked()` validate requested ISA override masks against host CPUID/HWCAP before installing assembly kernels, rejecting unsupported bits with `ASMIE_ERR_UNSUPPORTED` rather than risking `SIGILL`.
 - **Cryptographic Integrity, Zeroization & Sandboxing**: Freestanding FIPS 180-4 SHA-256 (`asmie_sha256`, `asmie_io_sha256`, `asmie_sha256_hex`), RFC 2104 HMAC-SHA256 (`asmie_hmac_sha256`), constant-time compare (`asmie_ct_memeq`), compiler-barrier memory erasure (`asmie_secure_zero`, `asmie_ctx_zeroize`, `ASMIE_CTX_FLAG_ZEROIZE_ON_FREE`), and opt-in Linux `PR_SET_NO_NEW_PRIVS` + `RLIMIT_*` + `seccomp-bpf` + `Landlock` confinement (`asmie_sandbox_lock`).
 - **Zero-Malloc Constrained Decoding & Per-Op Profiling**: Fixed-size freestanding RFC 8259 JSON / closed-set ENUM grammar FSM (`asmie_grammar_t`) + pre-sampling `asmie_logit_proc_cb` hook, plus opt-in `ASMIE_CTX_FLAG_PROFILE` per-op cycle/latency telemetry (`asmie_op_profile_t`, compiled out on Cortex-M for `0 B` MCU overhead).
-- **Chained ELF Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1`, `ASMIE_0.2`, and `ASMIE_0.3` frozen and chains `ASMIE_0.4` (`} ASMIE_0.3;`) across all **114** public `ASMIE_API` entrypoints.
+- **Chained ELF & Windows Symbol Versioning**: `pkg/libasmie.map` keeps `ASMIE_0.1..0.4` frozen and chains `ASMIE_0.5` (`} ASMIE_0.4;`) across all **161** public `ASMIE_API` entrypoints, kept in automated 1:1 parity with `include/asmie/*.h` and Windows DLL exports in `pkg/libasmie.def` via `scripts/check_version_parity.py`.
 
 ### 4.5 ASMIE-NANO Zero-Float Engine & Local Embeddings (`v0.3.0`)
 
@@ -210,6 +210,14 @@ Every block struct is **naturally aligned with zero compiler padding** (safe eve
 - **2026 Frontier Layer Primitives**: Qwen3-Next 3:1 Gated DeltaNet (`ASMIE_LAYER_GATED_DELTANET`, O(1) static-arena recurrent state via AVX2/NEON `asmie_deltanet_step_f32`), QK-Norm (`ASMIE_LAYER_FLAG_QK_NORM`), attention output sigmoid gating (`ASMIE_LAYER_FLAG_ATTN_OUT_GATE`), Llama-4 iRoPE/NoPE (`ASMIE_LAYER_FLAG_NOPE`), and Gemma-3 per-layer sliding window / local RoPE base, all guarded under `#if !ASMIE_ARCH_ARM_CORTEX_M` (`0 B` MCU delta).
 - **Hot-Swappable `.asml` LoRA, Radix Prefix `ASPX` & N-Gram Speculative**: Zero-malloc runtime adapter attach/detach across all 7 projections (`asmie_lora_*`, SHA-256 pinned), CRC32-verified KV+recurrent state snapshots (`asmie_ctx_prefix_*`), lossless training-free N-gram speculative generation (`asmie_generate_speculative_ngram`), and multimodal embedding injection (`asmie_eval_embedding`).
 - **Zero-Dep Multimodal Edge (`include/asmie/asmie_multimodal.h`)**: Self-contained freestanding C99 radix-2 FFT Whisper log-Mel spectrograms (FP32 & PCM16), SigLIP/ViT RGB888 patch embeddings, and cross-modal linear projection (`0` external libc/libm symbols in `PROFILE=portable`).
+
+### 4.7 SOTA CPU Acceleration ABI (`v0.5.0`, `include/asmie/asmie_accel.h`)
+
+To deliver full `v0.5.0` acceleration with **0 bytes of ABI breakage** to `v0.1..v0.4` structs (`sizeof(asmie_ctx_t) == 1200`, `sizeof(asmie_kops_t) == 472`, `sizeof(asmie_model_t) == 792`), `v0.5.0` introduces an 11th strictly acyclic freestanding header (`include/asmie/asmie_accel.h`, 43 `ASMIE_0.5` APIs) backed by two private extension mechanisms:
+
+- **Private Extended Kernel Vtable (`asmie_kops_v5_t`)**: Internal dispatch table populated alongside `asmie_kops_t` for `ASMIE_ISA_X86_AVX_VNNI` (`CPUID 7.1 EAX bit 4`), AVX-512 VNNI/BF16, AArch64 KleidiAI-style `smmla`/`sdot`, online weight repacking (`Q4_0_R4/R8`, `Q8_0_R8`, `Q4_K_R4/R8`), arbitrary-`M` tiled quantized GEMMs (`Q4_K`, `Q6_K`, `MXFP4`, `TQ1_58`), FlashAttention-2 GQA/tree kernels, and 1-bit QJL inner products.
+- **Private Context Extension Sidecar (`asmie_v5_ctx_ext_t`)**: Attached outside the frozen `asmie_ctx_t` struct for repacked weight tables, adaptive 2/3/4-bit TurboQuant+QJL KV configuration, `asmie_tok_index_t` (151K BPE/SPM O(1) index), `asmie_grammar_cache_t` (XGrammar bitset / JSON Schema / GBNF / `ff_tokens`), `asmie_radix_cache_t` (thread-safe Token-ID LRU prefix cache), and `asmie_sampler_ext_t` (Top-NSigma, DRY, XTC, DynaTemp, Mirostat v2, DoLa), all compiled out under `ASMIE_MCU=1` for exact `+0 B` Cortex-M Flash & SRAM delta.
+- **Explicit Zero-Malloc Hot-Path Guarantee**: `tests/test_zero_malloc_hotpath.c` links against `libasmie.a` with `-DASMIE_WRAP_MALLOC -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free` (plus cross-platform 64B `0xA5` static-arena guard canaries) to assert **EXACTLY `0` dynamic allocations or frees** across the entire decode hot path.
 
 ---
 

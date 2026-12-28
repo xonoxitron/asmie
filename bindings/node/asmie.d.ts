@@ -1,5 +1,5 @@
 /**
- * ASMIE - Assembly Inference Engine (v0.4.1)
+ * ASMIE - Assembly Inference Engine (v0.5.0)
  * bindings/node/asmie.d.ts - TypeScript Definitions for Zero-Dependency ESM SDK
  */
 
@@ -89,6 +89,8 @@ export interface CommonModelOptions extends RunOptions {
   sinkLen?: number;
   ringCap?: number;
   noFused?: boolean;
+  repack?: boolean;
+  adaptiveKv?: boolean;
 }
 
 export interface ModelInfo {
@@ -182,6 +184,10 @@ export interface GenerateOptions extends CommonModelOptions {
   jsonMode?: boolean;
   speculative?: SpeculativeMode;
   specNgram?: boolean;
+  specTree?: boolean;
+  dryMult?: number;
+  xtcProb?: number;
+  topNsigma?: number;
   draftModel?: string;
   draftK?: number;
   draftLayer?: number;
@@ -287,6 +293,53 @@ export interface NanoBenchResult {
   token_hash: string;
 }
 
+export interface BenchOptions extends RunOptions {
+  suite?:
+    | "all"
+    | "roofline"
+    | "gemm"
+    | "gemv"
+    | "quant"
+    | "attn"
+    | "tokenizer"
+    | "grammar"
+    | "spec"
+    | "radix"
+    | "kv"
+    | "e2e";
+  quick?: boolean;
+  runs?: number;
+  threads?: number;
+  isa?: IsaTier;
+  model?: string;
+}
+
+export interface BenchRecord {
+  name: string;
+  category: string;
+  isa: string;
+  threads: number;
+  unit: string;
+  cold: number;
+  median: number;
+  p95: number;
+  ci95_low: number;
+  ci95_high: number;
+  higher_is_better?: boolean;
+  output_hash?: string;
+}
+
+export interface BenchResult {
+  schema: string;
+  compat_schema?: string;
+  version: string;
+  runs: number;
+  quick: boolean;
+  host: Record<string, unknown>;
+  roofline?: Record<string, number>;
+  benchmarks: BenchRecord[];
+}
+
 export declare class AsmieClient {
   constructor(options?: ClientOptions);
   readonly cliPath: string;
@@ -312,6 +365,7 @@ export declare class AsmieClient {
   prefixRestore(options: GenerateOptions & { prefixLoad: string }): Promise<GenerateResult>;
   specNgram(options: GenerateOptions): Promise<GenerateResult>;
   lora(options: GenerateOptions & { lora: string }): Promise<GenerateResult>;
+  bench(options?: BenchOptions): Promise<BenchResult>;
 }
 
 /** Resolve `asmie-cli` path via explicit arg, `ASMIE_CLI_PATH`, `ASMIE_CLI`, or local build dir. */
@@ -346,6 +400,8 @@ export declare function prefixRestore(
 ): Promise<GenerateResult>;
 export declare function specNgram(options: GenerateOptions): Promise<GenerateResult>;
 export declare function lora(options: GenerateOptions & { lora: string }): Promise<GenerateResult>;
+export declare function bench(options?: BenchOptions): Promise<BenchResult>;
+export declare function turboquantPackedBytesNBits(d: number, bits?: 2 | 3 | 4, flags?: number): number;
 
 /* WebAssembly SIMD128 (WASM32 + Memory64) Kernel Bridge */
 

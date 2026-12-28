@@ -191,6 +191,19 @@ jobs:
           make -C mcu bin
           make mcu-nano
           make -C mcu nano-bin
+          for spec in \
+            "build/mcu/asmie_cm4f.elf:19304:14576" \
+            "build/mcu/asmie_cm4.elf:21032:14576" \
+            "build/mcu/asmie_cm0plus.elf:24388:14576" \
+            "build/mcu/asmie_nano_cm0plus.elf:2956:1528" \
+            "build/mcu/asmie_nano_cm3_8k.elf:2896:1528" \
+            "build/mcu/asmie_nano_cm4.elf:2952:1528"; do
+            IFS=':' read -r elf max_t max_s <<< "$spec"
+            TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
+            SRAM_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data"||$1==".bss" {sum+=$2} END {print sum+0}')
+            test "$TEXT_B" -le "$max_t"
+            test "$SRAM_B" -le "$max_s"
+          done
           cp build/mcu/asmie_*.elf build/mcu/asmie_*.bin build/mcu/asmie_*.hex "${STAGE}/"
           cp LICENSE mcu/README.md "${STAGE}/"
 

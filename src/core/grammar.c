@@ -845,4 +845,41 @@ int asmie_grammar_is_terminal(const asmie_grammar_t *g) {
     }
     return 0;
 }
+
+int asmie_grammar_step_bytes_internal(asmie_grammar_t *g,
+                                      const uint8_t *bytes,
+                                      size_t len);
+int asmie_grammar_step_bytes_internal(asmie_grammar_t *g,
+                                      const uint8_t *bytes,
+                                      size_t len) {
+    if (!g || (len > 0U && !bytes)) {
+        return 0;
+    }
+    if (g->mode == ASMIE_GRAMMAR_NONE) {
+        return 1;
+    }
+    if (g->failed != 0U) {
+        return 0;
+    }
+    if (g->mode == ASMIE_GRAMMAR_JSON) {
+        asmie_grammar_t tmp = *g;
+        if (!json_step_bytes(&tmp, bytes, len)) {
+            return 0;
+        }
+        *g = tmp;
+        return 1;
+    }
+    if (g->mode == ASMIE_GRAMMAR_ENUM) {
+        uint32_t first_idx = 0U;
+        uint32_t is_exact  = 0U;
+        if (!enum_match_prefix(g, bytes, len, &first_idx, &is_exact)) {
+            return 0;
+        }
+        g->matched_choice_idx  = first_idx;
+        g->matched_prefix_len += (uint32_t)len;
+        g->complete            = is_exact;
+        return 1;
+    }
+    return 0;
+}
 #endif

@@ -11,6 +11,19 @@
 
 #include "core_internal.h"
 
+#if !ASMIE_ARCH_ARM_CORTEX_M
+#  include "../accel/accel_internal.h"
+#  if !ASMIE_FREESTANDING && ASMIE_USE_ASM && \
+      (defined(__x86_64__) || defined(_M_X64) || defined(__amd64__)) && \
+      (ASMIE_CC_GCC || ASMIE_CC_CLANG)
+#    include <immintrin.h>
+#    include <string.h>
+#    define ASMIE_KV_X86_AVX2 1
+#  else
+#    define ASMIE_KV_X86_AVX2 0
+#  endif
+#endif
+
 static int kv_dtype_supported(asmie_dtype_t dt) {
 #if ASMIE_ARCH_ARM_CORTEX_M
     return (dt == ASMIE_DTYPE_F32 || dt == ASMIE_DTYPE_I8);
@@ -78,6 +91,331 @@ static size_t kv_tq_token_stride(uint32_t head_dim, uint32_t v_head_dim) {
     size_t   sv = (size_t)(2U + ((dv * 3U + 7U) >> 3U));
     return (sk >= sv) ? sk : sv;
 }
+
+static size_t kv_tq_adaptive_stride(uint32_t head_dim, uint32_t v_head_dim) {
+    uint32_t dk = kv_tq_pad_dim(head_dim);
+    uint32_t dv = kv_tq_pad_dim(v_head_dim);
+    size_t   sk = 1U + (size_t)asmie_turboquant_packed_bytes_nbits(
+                           dk, 4U, ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL);
+    size_t   sv = 1U + (size_t)asmie_turboquant_packed_bytes_nbits(
+                           dv, 4U, ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL);
+    size_t   mx = (sk >= sv) ? sk : sv;
+    return asmie_align_up(mx, 4U);
+}
+
+static float kv_inv_sqrt_pow2(uint32_t d) {
+    switch (d) {
+        case 1U:   return 1.0f;
+        case 2U:   return asmie_bits_to_f32(UINT32_C(0x3F3504F3));
+        case 4U:   return 0.5f;
+        case 8U:   return asmie_bits_to_f32(UINT32_C(0x3EB504F3));
+        case 16U:  return 0.25f;
+        case 32U:  return asmie_bits_to_f32(UINT32_C(0x3E3504F3));
+        case 64U:  return 0.125f;
+        case 128U: return asmie_bits_to_f32(UINT32_C(0x3DB504F3));
+        case 256U: return 0.0625f;
+        default:   return asmie_fs_rsqrtf((float)d);
+    }
+}
+
+#if ASMIE_USE_ASM && (ASMIE_CC_GCC || ASMIE_CC_CLANG)
+typedef struct kv_accel_cache_s {
+    asmie_kops_t    kops;
+    asmie_kops_v5_t v5;
+    int             has_avx2_fma_f16c;
+} kv_accel_cache_t;
+
+static const kv_accel_cache_t *kv_get_accel_cache(void) {
+    static kv_accel_cache_t s_cache;
+    static uint32_t         s_state = 0U;
+    uint32_t st = __atomic_load_n(&s_state, __ATOMIC_ACQUIRE);
+
+    if (ASMIE_LIKELY(st == 2U)) {
+        return &s_cache;
+    }
+    for (;;) {
+        uint32_t expected = 0U;
+        if (__atomic_compare_exchange_n(&s_state, &expected, 1U, 0,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            uint64_t isa = asmie_cpu_detect_isa() | ASMIE_ISA_PORTABLE;
+            const uint64_t req = ASMIE_ISA_X86_AVX2 | ASMIE_ISA_X86_FMA | ASMIE_ISA_X86_F16C;
+            asmie_kops_v5_t v5_port;
+            asmie_kernels_init(&s_cache.kops, 0U);
+            asmie_kops_v5_init(&v5_port, ASMIE_ISA_PORTABLE);
+            asmie_kops_v5_init(&s_cache.v5, isa);
+            if (s_cache.v5.turboquant_dot_3bit_simd == v5_port.turboquant_dot_3bit_simd) {
+                s_cache.v5.turboquant_dot_3bit_simd = NULL;
+            }
+            s_cache.has_avx2_fma_f16c = ((isa & req) == req) ? 1 : 0;
+            __atomic_store_n(&s_state, 2U, __ATOMIC_RELEASE);
+            return &s_cache;
+        }
+        while (__atomic_load_n(&s_state, __ATOMIC_ACQUIRE) == 1U) {
+            /* wait for first thread */
+        }
+        if (__atomic_load_n(&s_state, __ATOMIC_ACQUIRE) == 2U) {
+            return &s_cache;
+        }
+    }
+}
+#endif
+
+#if ASMIE_KV_X86_AVX2
+static const float k_kv_tq3_centroids[8];
+/* Single-instruction AVX2 vpermps 3-bit TurboQuant K-dot over a tile of tokens.
+ * Decodes 8 3-bit coordinates per vpermps using all 8 centroids in 1 YMM reg! */
+__attribute__((target("avx2,fma,f16c")))
+static void kv_tq3_kdot_chunk_avx2(float *scores,
+                                   const float *q_rot,
+                                   const uint8_t *k_head,
+                                   size_t k_stride,
+                                   const uint32_t *phys_arr,
+                                   uint32_t tile_n,
+                                   uint32_t dk_pad,
+                                   float q_scale) {
+    const __m256  c3  = _mm256_loadu_ps(k_kv_tq3_centroids);
+    const __m256i sh  = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    const __m256i m7  = _mm256_set1_epi32(7);
+    const uint32_t n_blk8 = dk_pad >> 3;
+    uint32_t j = 0U;
+
+    /* 2-token parallel outer loop shares q_rot loads 2x across L1d */
+    for (; j + 2U <= tile_n; j += 2U) {
+        const uint8_t *kp0 = (phys_arr != NULL)
+                                 ? (k_head + (size_t)phys_arr[j + 0U] * k_stride)
+                                 : (k_head + (size_t)(j + 0U) * k_stride);
+        const uint8_t *kp1 = (phys_arr != NULL)
+                                 ? (k_head + (size_t)phys_arr[j + 1U] * k_stride)
+                                 : (k_head + (size_t)(j + 1U) * k_stride);
+        uint16_t nf0, nf1;
+        memcpy(&nf0, kp0, 2U);
+        memcpy(&nf1, kp1, 2U);
+        float kn0 = ((nf0 & 0x7C00U) != 0x7C00U)
+                        ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)nf0))) : 0.0f;
+        float kn1 = ((nf1 & 0x7C00U) != 0x7C00U)
+                        ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)nf1))) : 0.0f;
+        const uint8_t *b0 = kp0 + 2U;
+        const uint8_t *b1 = kp1 + 2U;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        uint32_t b = 0U;
+        for (; b + 2U < n_blk8; b += 2U) {
+            uint32_t w00, w01, w10, w11;
+            memcpy(&w00, b0 + 0U, 4U);
+            memcpy(&w01, b0 + 3U, 4U);
+            memcpy(&w10, b1 + 0U, 4U);
+            memcpy(&w11, b1 + 3U, 4U);
+            b0 += 6U;
+            b1 += 6U;
+            __m256 qv0 = _mm256_loadu_ps(q_rot + (size_t)b * 8U);
+            __m256 qv1 = _mm256_loadu_ps(q_rot + (size_t)b * 8U + 8U);
+            a0 = _mm256_fmadd_ps(qv0, _mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w00), sh), m7)), a0);
+            a2 = _mm256_fmadd_ps(qv1, _mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w01), sh), m7)), a2);
+            a1 = _mm256_fmadd_ps(qv0, _mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w10), sh), m7)), a1);
+            a3 = _mm256_fmadd_ps(qv1, _mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w11), sh), m7)), a3);
+        }
+        for (; b < n_blk8; b++) {
+            uint32_t w0 = (uint32_t)b0[0] | ((uint32_t)b0[1] << 8) | ((uint32_t)b0[2] << 16);
+            uint32_t w1 = (uint32_t)b1[0] | ((uint32_t)b1[1] << 8) | ((uint32_t)b1[2] << 16);
+            b0 += 3U;
+            b1 += 3U;
+            __m256 qv = _mm256_loadu_ps(q_rot + (size_t)b * 8U);
+            a0 = _mm256_fmadd_ps(qv, _mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w0), sh), m7)), a0);
+            a1 = _mm256_fmadd_ps(qv, _mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w1), sh), m7)), a1);
+        }
+        a0 = _mm256_add_ps(a0, a2);
+        a1 = _mm256_add_ps(a1, a3);
+        {
+            __m128 l0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+            __m128 l1 = _mm_add_ps(_mm256_castps256_ps128(a1), _mm256_extractf128_ps(a1, 1));
+            l0 = _mm_add_ps(l0, _mm_movehl_ps(l0, l0));
+            l1 = _mm_add_ps(l1, _mm_movehl_ps(l1, l1));
+            l0 = _mm_add_ss(l0, _mm_shuffle_ps(l0, l0, 1));
+            l1 = _mm_add_ss(l1, _mm_shuffle_ps(l1, l1, 1));
+            scores[j + 0U] = (kn0 > 0.0f) ? (_mm_cvtss_f32(l0) * kn0 * q_scale) : 0.0f;
+            scores[j + 1U] = (kn1 > 0.0f) ? (_mm_cvtss_f32(l1) * kn1 * q_scale) : 0.0f;
+        }
+    }
+    for (; j < tile_n; j++) {
+        const uint8_t *kp = (phys_arr != NULL)
+                                ? (k_head + (size_t)phys_arr[j] * k_stride)
+                                : (k_head + (size_t)j * k_stride);
+        uint16_t nf;
+        memcpy(&nf, kp, 2U);
+        float kn = ((nf & 0x7C00U) != 0x7C00U)
+                       ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)nf))) : 0.0f;
+        if (!(kn > 0.0f)) {
+            scores[j] = 0.0f;
+            continue;
+        }
+        const uint8_t *bp = kp + 2U;
+        __m256 a0 = _mm256_setzero_ps();
+        uint32_t b;
+        for (b = 0U; b + 1U < n_blk8; b++) {
+            uint32_t w0;
+            memcpy(&w0, bp, 4U);
+            bp += 3U;
+            __m256i i0 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w0), sh), m7);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_rot + (size_t)b * 8U),
+                                 _mm256_permutevar8x32_ps(c3, i0), a0);
+        }
+        {
+            uint32_t w0 = (uint32_t)bp[0] | ((uint32_t)bp[1] << 8) | ((uint32_t)bp[2] << 16);
+            __m256i i0 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w0), sh), m7);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_rot + (size_t)(n_blk8 - 1U) * 8U),
+                                 _mm256_permutevar8x32_ps(c3, i0), a0);
+        }
+        __m128 l0 = _mm_add_ps(_mm256_castps256_ps128(a0), _mm256_extractf128_ps(a0, 1));
+        l0 = _mm_add_ps(l0, _mm_movehl_ps(l0, l0));
+        l0 = _mm_add_ss(l0, _mm_shuffle_ps(l0, l0, 1));
+        scores[j] = _mm_cvtss_f32(l0) * kn * q_scale;
+    }
+}
+
+/* 8-YMM register-tiled AVX2 vpermps 3-bit TurboQuant V-accum (zero store-forwarding!) */
+__attribute__((target("avx2,fma,f16c")))
+static void kv_tq3_vaccum_chunk_avx2(float *o_rot,
+                                     const float *w_tile,
+                                     const uint8_t *v_head,
+                                     size_t v_stride,
+                                     const uint32_t *phys_arr,
+                                     uint32_t tile_n,
+                                     uint32_t dv_pad,
+                                     float inv_sqrt_dv) {
+    const __m256  c3  = _mm256_loadu_ps(k_kv_tq3_centroids);
+    const __m256i sh  = _mm256_setr_epi32(0, 3, 6, 9, 12, 15, 18, 21);
+    const __m256i m7  = _mm256_set1_epi32(7);
+    const uint32_t n_blk8 = dv_pad >> 3;
+    float ws_pre[2048];
+    uint32_t j, b;
+
+    /* Pre-decode FP16 V norms once for the chunk */
+    for (j = 0U; j < tile_n; j++) {
+        float w = w_tile[j];
+        if (w > 0.0f) {
+            const uint8_t *vp = (phys_arr != NULL)
+                                    ? (v_head + (size_t)phys_arr[j] * v_stride)
+                                    : (v_head + (size_t)j * v_stride);
+            uint16_t nf;
+            memcpy(&nf, vp, 2U);
+            float vn = ((nf & 0x7C00U) != 0x7C00U)
+                           ? _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)nf))) : 0.0f;
+            ws_pre[j] = (vn > 0.0f) ? (w * vn * inv_sqrt_dv) : 0.0f;
+        } else {
+            ws_pre[j] = 0.0f;
+        }
+    }
+
+    /* 64-dim strips (8 YMM accumulators pinned in registers across entire tile_n!) */
+    for (b = 0U; b + 8U <= n_blk8; b += 8U) {
+        float *op = o_rot + (size_t)b * 8U;
+        __m256 a0 = _mm256_loadu_ps(op +  0U);
+        __m256 a1 = _mm256_loadu_ps(op +  8U);
+        __m256 a2 = _mm256_loadu_ps(op + 16U);
+        __m256 a3 = _mm256_loadu_ps(op + 24U);
+        __m256 a4 = _mm256_loadu_ps(op + 32U);
+        __m256 a5 = _mm256_loadu_ps(op + 40U);
+        __m256 a6 = _mm256_loadu_ps(op + 48U);
+        __m256 a7 = _mm256_loadu_ps(op + 56U);
+        size_t boff    = 2U + (size_t)b * 3U;
+        int    is_last = ((b + 8U) == n_blk8);
+
+        for (j = 0U; j < tile_n; j++) {
+            float ws = ws_pre[j];
+            if (!(ws > 0.0f)) {
+                continue;
+            }
+            __m256 wv = _mm256_set1_ps(ws);
+            const uint8_t *bp = ((phys_arr != NULL)
+                                     ? (v_head + (size_t)phys_arr[j] * v_stride)
+                                     : (v_head + (size_t)j * v_stride)) + boff;
+            uint32_t w0, w1, w2, w3, w4, w5, w6, w7;
+            memcpy(&w0, bp +  0U, 4U);
+            memcpy(&w1, bp +  3U, 4U);
+            memcpy(&w2, bp +  6U, 4U);
+            memcpy(&w3, bp +  9U, 4U);
+            memcpy(&w4, bp + 12U, 4U);
+            memcpy(&w5, bp + 15U, 4U);
+            memcpy(&w6, bp + 18U, 4U);
+            if (!is_last) {
+                memcpy(&w7, bp + 21U, 4U);
+            } else {
+                w7 = (uint32_t)bp[21] | ((uint32_t)bp[22] << 8) | ((uint32_t)bp[23] << 16);
+            }
+            a0 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w0), sh), m7)), wv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w1), sh), m7)), wv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w2), sh), m7)), wv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w3), sh), m7)), wv, a3);
+            a4 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w4), sh), m7)), wv, a4);
+            a5 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w5), sh), m7)), wv, a5);
+            a6 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w6), sh), m7)), wv, a6);
+            a7 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w7), sh), m7)), wv, a7);
+        }
+        _mm256_storeu_ps(op +  0U, a0);
+        _mm256_storeu_ps(op +  8U, a1);
+        _mm256_storeu_ps(op + 16U, a2);
+        _mm256_storeu_ps(op + 24U, a3);
+        _mm256_storeu_ps(op + 32U, a4);
+        _mm256_storeu_ps(op + 40U, a5);
+        _mm256_storeu_ps(op + 48U, a6);
+        _mm256_storeu_ps(op + 56U, a7);
+    }
+
+    /* Tail blocks for dv_pad not divisible by 64 (e.g., dv_pad == 8, 16, 32) */
+    for (; b < n_blk8; b++) {
+        float *op = o_rot + (size_t)b * 8U;
+        __m256 a0 = _mm256_loadu_ps(op);
+        size_t boff    = 2U + (size_t)b * 3U;
+        int    is_last = ((b + 1U) == n_blk8);
+        for (j = 0U; j < tile_n; j++) {
+            float ws = ws_pre[j];
+            if (!(ws > 0.0f)) {
+                continue;
+            }
+            const uint8_t *bp = ((phys_arr != NULL)
+                                     ? (v_head + (size_t)phys_arr[j] * v_stride)
+                                     : (v_head + (size_t)j * v_stride)) + boff;
+            uint32_t w0;
+            if (!is_last) {
+                memcpy(&w0, bp, 4U);
+            } else {
+                w0 = (uint32_t)bp[0] | ((uint32_t)bp[1] << 8) | ((uint32_t)bp[2] << 16);
+            }
+            __m256i i0 = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)w0), sh), m7);
+            a0 = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(c3, i0), _mm256_set1_ps(ws), a0);
+        }
+        _mm256_storeu_ps(op, a0);
+    }
+}
+#endif
+
+static const float k_kv_tq3_centroids[8] = {
+    -2.1520f, -1.3440f, -0.7560f, -0.2451f,
+    +0.2451f, +0.7560f, +1.3440f, +2.1520f
+};
+
+/* 2-coordinate 6-bit centroid pair LUT (512 B, 100% L1d-hot):
+ * entry[(c1 << 3) | c0] = { C[c0], C[c1] }. */
+static const float k_kv_tq3_pair[64][2] = {
+    {-2.1520f, -2.1520f}, {-1.3440f, -2.1520f}, {-0.7560f, -2.1520f}, {-0.2451f, -2.1520f},
+    {+0.2451f, -2.1520f}, {+0.7560f, -2.1520f}, {+1.3440f, -2.1520f}, {+2.1520f, -2.1520f},
+    {-2.1520f, -1.3440f}, {-1.3440f, -1.3440f}, {-0.7560f, -1.3440f}, {-0.2451f, -1.3440f},
+    {+0.2451f, -1.3440f}, {+0.7560f, -1.3440f}, {+1.3440f, -1.3440f}, {+2.1520f, -1.3440f},
+    {-2.1520f, -0.7560f}, {-1.3440f, -0.7560f}, {-0.7560f, -0.7560f}, {-0.2451f, -0.7560f},
+    {+0.2451f, -0.7560f}, {+0.7560f, -0.7560f}, {+1.3440f, -0.7560f}, {+2.1520f, -0.7560f},
+    {-2.1520f, -0.2451f}, {-1.3440f, -0.2451f}, {-0.7560f, -0.2451f}, {-0.2451f, -0.2451f},
+    {+0.2451f, -0.2451f}, {+0.7560f, -0.2451f}, {+1.3440f, -0.2451f}, {+2.1520f, -0.2451f},
+    {-2.1520f, +0.2451f}, {-1.3440f, +0.2451f}, {-0.7560f, +0.2451f}, {-0.2451f, +0.2451f},
+    {+0.2451f, +0.2451f}, {+0.7560f, +0.2451f}, {+1.3440f, +0.2451f}, {+2.1520f, +0.2451f},
+    {-2.1520f, +0.7560f}, {-1.3440f, +0.7560f}, {-0.7560f, +0.7560f}, {-0.2451f, +0.7560f},
+    {+0.2451f, +0.7560f}, {+0.7560f, +0.7560f}, {+1.3440f, +0.7560f}, {+2.1520f, +0.7560f},
+    {-2.1520f, +1.3440f}, {-1.3440f, +1.3440f}, {-0.7560f, +1.3440f}, {-0.2451f, +1.3440f},
+    {+0.2451f, +1.3440f}, {+0.7560f, +1.3440f}, {+1.3440f, +1.3440f}, {+2.1520f, +1.3440f},
+    {-2.1520f, +2.1520f}, {-1.3440f, +2.1520f}, {-0.7560f, +2.1520f}, {-0.2451f, +2.1520f},
+    {+0.2451f, +2.1520f}, {+0.7560f, +2.1520f}, {+1.3440f, +2.1520f}, {+2.1520f, +2.1520f}
+};
 #endif
 
 static size_t kv_calc_ssm_bytes(const asmie_model_config_t *cfg) {
@@ -133,8 +471,10 @@ size_t asmie_kv_calc_bytes(const asmie_model_config_t *cfg,
 
 #if !ASMIE_ARCH_ARM_CORTEX_M
     int is_tq = (params && (params->flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U) ? 1 : 0;
-    size_t tok_stride = is_tq ? kv_tq_token_stride(head_dim, v_head_dim)
-                              : kv_token_stride(dt, head_dim, v_head_dim);
+    int is_atq = (is_tq && (params->flags & ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT) != 0U) ? 1 : 0;
+    size_t tok_stride = is_atq ? kv_tq_adaptive_stride(head_dim, v_head_dim)
+                               : (is_tq ? kv_tq_token_stride(head_dim, v_head_dim)
+                                        : kv_token_stride(dt, head_dim, v_head_dim));
 #else
     size_t tok_stride = kv_token_stride(dt, head_dim, v_head_dim);
 #endif
@@ -209,8 +549,10 @@ asmie_status_t asmie_kv_init_static(asmie_kv_cache_t *kv,
         if (is_tq && (head_dim > 256U || v_head_dim > 256U)) {
             return ASMIE_ERR_UNSUPPORTED;
         }
-        size_t tok_stride = is_tq ? kv_tq_token_stride(head_dim, v_head_dim)
-                                  : kv_token_stride(dt, head_dim, v_head_dim);
+        int is_atq = (is_tq && (params->flags & ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT) != 0U) ? 1 : 0;
+        size_t tok_stride = is_atq ? kv_tq_adaptive_stride(head_dim, v_head_dim)
+                                   : (is_tq ? kv_tq_token_stride(head_dim, v_head_dim)
+                                            : kv_token_stride(dt, head_dim, v_head_dim));
 #else
         size_t tok_stride = kv_token_stride(dt, head_dim, v_head_dim);
 #endif
@@ -659,6 +1001,22 @@ asmie_status_t asmie_kv_write_layer_tq(asmie_kv_cache_t *kv,
         return ASMIE_ERR_UNSUPPORTED;
     }
 
+    int is_adaptive = (kv->token_stride_k > kv_tq_token_stride(kv->head_dim, kv->v_head_dim))
+                          ? 1 : 0;
+    uint32_t tier_bits  = 3U;
+    uint32_t tier_flags = 0U;
+    if (is_adaptive) {
+        uint32_t sink_cut = (kv->sink_len > 0U) ? kv->sink_len : 4U;
+        tier_flags = ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL;
+        if (phys_slot < sink_cut) {
+            tier_bits = 4U; /* Pinned attention sink: highest precision + QJL */
+        } else if (kv->seq_len <= 64U || phys_slot + 64U >= kv->seq_len) {
+            tier_bits = 4U; /* Recent window: 4-bit + QJL */
+        } else {
+            tier_bits = 3U; /* Mid/H2O tier: 3-bit + QJL */
+        }
+    }
+
     uint64_t seed_k = seed ^ ((uint64_t)layer_idx * UINT64_C(0x9E3779B97F4A7C15));
     uint64_t seed_v = seed_k ^ UINT64_C(0xBF58476D1CE4E5B9);
     uint8_t *k_layer = (uint8_t *)kv->k_data + (size_t)layer_idx * kv->layer_stride_k;
@@ -677,7 +1035,13 @@ asmie_status_t asmie_kv_write_layer_tq(asmie_kv_cache_t *kv,
                         (size_t)kv->head_dim * sizeof(float));
         asmie_status_t st = asmie_fwht_f32(rot_buf, dk_pad, seed_k ^ (uint64_t)h);
         if (st != ASMIE_OK) return st;
-        st = asmie_turboquant_pack_3bit(k_dst, rot_buf, dk_pad);
+        if (is_adaptive) {
+            k_dst[0] = (uint8_t)((tier_bits & 0x0FU) |
+                                 ((tier_flags != 0U) ? 0x80U : 0x00U));
+            st = asmie_turboquant_pack_nbits(k_dst + 1U, rot_buf, dk_pad, tier_bits, tier_flags);
+        } else {
+            st = asmie_turboquant_pack_3bit(k_dst, rot_buf, dk_pad);
+        }
         if (st != ASMIE_OK) return st;
 
         asmie_fs_memzero(rot_buf, (size_t)dv_pad * sizeof(float));
@@ -685,10 +1049,113 @@ asmie_status_t asmie_kv_write_layer_tq(asmie_kv_cache_t *kv,
                         (size_t)kv->v_head_dim * sizeof(float));
         st = asmie_fwht_f32(rot_buf, dv_pad, seed_v ^ (uint64_t)h);
         if (st != ASMIE_OK) return st;
-        st = asmie_turboquant_pack_3bit(v_dst, rot_buf, dv_pad);
+        if (is_adaptive) {
+            v_dst[0] = (uint8_t)((tier_bits & 0x0FU) |
+                                 ((tier_flags != 0U) ? 0x80U : 0x00U));
+            st = asmie_turboquant_pack_nbits(v_dst + 1U, rot_buf, dv_pad, tier_bits, tier_flags);
+        } else {
+            st = asmie_turboquant_pack_3bit(v_dst, rot_buf, dv_pad);
+        }
         if (st != ASMIE_OK) return st;
     }
     return ASMIE_OK;
+}
+
+static float kv_tq3_dot_with_pair_lut(const float *pair_lut,
+                                      const uint8_t *kp,
+                                      uint32_t n_groups8) {
+    uint16_t nf16 = (uint16_t)((uint16_t)kp[0] | ((uint16_t)kp[1] << 8));
+    float    norm = asmie_f16_to_f32(nf16);
+    if (!(norm > 0.0f) || !asmie_fs_isfinitef(norm)) {
+        return 0.0f;
+    }
+    const uint8_t *bits = kp + 2U;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
+    uint32_t g;
+
+    for (g = 0U; g < n_groups8; g++) {
+        uint32_t b_off = g * 3U;
+        const float *lut_g = pair_lut + ((size_t)g << 8);
+        uint32_t w24   = (uint32_t)bits[b_off + 0U]
+                       | ((uint32_t)bits[b_off + 1U] << 8)
+                       | ((uint32_t)bits[b_off + 2U] << 16);
+        acc0 += lut_g[  0U + ((w24 >>  0) & 63U)];
+        acc1 += lut_g[ 64U + ((w24 >>  6) & 63U)];
+        acc2 += lut_g[128U + ((w24 >> 12) & 63U)];
+        acc3 += lut_g[192U + ((w24 >> 18) & 63U)];
+    }
+    return ((acc0 + acc1) + (acc2 + acc3)) * norm;
+}
+
+static void kv_tq3_accum_v_tile(float *o_rot,
+                                const uint8_t *const *v_bits_ptrs,
+                                const float *ws,
+                                uint32_t n_nz,
+                                uint32_t dv_pad) {
+    uint32_t i = 0U;
+    uint32_t g = 0U;
+
+    /* Hold 8 output accumulators in registers across the entire B_c tile! */
+    for (; i + 8U <= dv_pad; i += 8U, g++) {
+        uint32_t b_off = g * 3U;
+        float o0 = o_rot[i + 0U];
+        float o1 = o_rot[i + 1U];
+        float o2 = o_rot[i + 2U];
+        float o3 = o_rot[i + 3U];
+        float o4 = o_rot[i + 4U];
+        float o5 = o_rot[i + 5U];
+        float o6 = o_rot[i + 6U];
+        float o7 = o_rot[i + 7U];
+        uint32_t j;
+
+        for (j = 0U; j < n_nz; j++) {
+            const uint8_t *bp = v_bits_ptrs[j] + b_off;
+            float w = ws[j];
+            uint32_t w24 = (uint32_t)bp[0]
+                         | ((uint32_t)bp[1] << 8)
+                         | ((uint32_t)bp[2] << 16);
+            const float *p0 = k_kv_tq3_pair[(w24 >>  0) & 63U];
+            const float *p1 = k_kv_tq3_pair[(w24 >>  6) & 63U];
+            const float *p2 = k_kv_tq3_pair[(w24 >> 12) & 63U];
+            const float *p3 = k_kv_tq3_pair[(w24 >> 18) & 63U];
+            o0 += w * p0[0];
+            o1 += w * p0[1];
+            o2 += w * p1[0];
+            o3 += w * p1[1];
+            o4 += w * p2[0];
+            o5 += w * p2[1];
+            o6 += w * p3[0];
+            o7 += w * p3[1];
+        }
+        o_rot[i + 0U] = o0;
+        o_rot[i + 1U] = o1;
+        o_rot[i + 2U] = o2;
+        o_rot[i + 3U] = o3;
+        o_rot[i + 4U] = o4;
+        o_rot[i + 5U] = o5;
+        o_rot[i + 6U] = o6;
+        o_rot[i + 7U] = o7;
+    }
+
+    for (; i < dv_pad; i++) {
+        uint32_t bit_pos  = i * 3U;
+        uint32_t byte_idx = bit_pos >> 3;
+        uint32_t bit_off  = bit_pos & 7U;
+        float oi = o_rot[i];
+        uint32_t j;
+        for (j = 0U; j < n_nz; j++) {
+            const uint8_t *bp = v_bits_ptrs[j];
+            uint32_t raw = (uint32_t)bp[byte_idx] >> bit_off;
+            if (bit_off > 5U) {
+                raw |= (uint32_t)bp[byte_idx + 1U] << (8U - bit_off);
+            }
+            oi += ws[j] * k_kv_tq3_centroids[raw & 7U];
+        }
+        o_rot[i] = oi;
+    }
 }
 
 void asmie_kv_attn_head_tq(const asmie_kv_cache_t *kv,
@@ -719,7 +1186,6 @@ void asmie_kv_attn_head_tq(const asmie_kv_cache_t *kv,
                       (uint64_t)kv_head_idx;
 
     float q_rot[256];
-    float v_rot[256];
     float o_rot[256];
     asmie_fs_memzero(q_rot, (size_t)dk_pad * sizeof(float));
     asmie_fs_memcpy(q_rot, q, (size_t)kv->head_dim * sizeof(float));
@@ -747,47 +1213,264 @@ void asmie_kv_attn_head_tq(const asmie_kv_cache_t *kv,
         t_start = kv_len - sliding_window;
     }
 
+    int is_adaptive = (kv->token_stride_k > kv_tq_token_stride(kv->head_dim, kv->v_head_dim))
+                          ? 1 : 0;
+    const asmie_kops_t    *kops = NULL;
+    const asmie_kops_v5_t *v5   = NULL;
+    int                    has_avx2_tq = 0;
+#if ASMIE_USE_ASM && (ASMIE_CC_GCC || ASMIE_CC_CLANG)
+    {
+        const kv_accel_cache_t *ac = kv_get_accel_cache();
+        kops        = &ac->kops;
+        v5          = &ac->v5;
+        has_avx2_tq = ac->has_avx2_fma_f16c;
+    }
+#endif
+    ASMIE_UNUSED(has_avx2_tq);
+
+    float inv_sqrt_dk = kv_inv_sqrt_pow2(dk_pad);
+    float inv_sqrt_dv = kv_inv_sqrt_pow2(dv_pad);
+    float inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
+
+    /* Pre-build L1-hot 6-bit 2-coordinate query pair LUT when no SIMD dot is active */
+    int use_v5_dot = (!is_adaptive && v5 != NULL && v5->turboquant_dot_3bit_simd != NULL) ? 1 : 0;
+#if ASMIE_KV_X86_AVX2
+    int use_avx2_k = (!is_adaptive && !use_v5_dot && has_avx2_tq &&
+                      dk_pad >= 8U && (dk_pad & 7U) == 0U) ? 1 : 0;
+    int use_avx2_v = (!is_adaptive && has_avx2_tq &&
+                      dv_pad >= 8U && (dv_pad & 7U) == 0U) ? 1 : 0;
+#else
+    int use_avx2_k = 0;
+    int use_avx2_v = 0;
+#endif
+    int use_pair_lut = (!is_adaptive && !use_v5_dot && !use_avx2_k &&
+                        dk_pad >= 8U && dk_pad <= 128U && (dk_pad & 7U) == 0U &&
+                        (kv_len - t_start) >= 16U) ? 1 : 0;
+    float q_pair_lut[64][64];
+    if (use_pair_lut) {
+        uint32_t n_pairs = dk_pad >> 1;
+        float q_sc = inv_sqrt_dk * scale;
+        uint32_t p, c0, c1;
+        for (p = 0U; p < n_pairs; p++) {
+            float qa = q_rot[p * 2U + 0U] * q_sc;
+            float qb = q_rot[p * 2U + 1U] * q_sc;
+            float ta[8];
+            for (c0 = 0U; c0 < 8U; c0++) {
+                ta[c0] = qa * k_kv_tq3_centroids[c0];
+            }
+            for (c1 = 0U; c1 < 8U; c1++) {
+                float tb = qb * k_kv_tq3_centroids[c1];
+                float *dst_row = &q_pair_lut[p][c1 << 3];
+                for (c0 = 0U; c0 < 8U; c0++) {
+                    dst_row[c0] = ta[c0] + tb;
+                }
+            }
+        }
+    }
+
     float max_s = -3.402823466e+38f;
     float sum_e = 0.0f;
-    int   first = 1;
-    uint32_t t, j;
+    int   have_any = 0;
+    uint32_t t0, j;
+    const uint32_t chunk_sz = (!is_adaptive && (use_avx2_k || use_avx2_v || use_v5_dot))
+                                  ? 2048U : 32U;
+    const int is_linear = (kv->sink_len == 0U || ring_cap == 0U) ? 1 : 0;
 
-    for (t = t_start; t < kv_len; t++) {
-        uint32_t phys = t;
-        if (kv->sink_len > 0U && ring_cap > 0U && t >= kv->sink_len) {
-            uint32_t off = (ring_start + (t - kv->sink_len)) % ring_cap;
-            phys = kv->sink_len + off;
+    /* Chunked online-tiled FlashAttention over compressed TurboQuant KV (zero malloc!) */
+    for (t0 = t_start; t0 < kv_len; t0 += chunk_sz) {
+        uint32_t tile_n = kv_len - t0;
+        if (tile_n > chunk_sz) {
+            tile_n = chunk_sz;
+        }
+        float           scores[2048];
+        float           probs[2048];
+        uint32_t        phys_arr[2048];
+        const uint32_t *phys_ptr = NULL;
+        float           m_tile   = -3.402823466e+38f;
+        uint32_t        idx_max  = 0U;
+
+        if (!is_linear) {
+            for (j = 0U; j < tile_n; j++) {
+                uint32_t t = t0 + j;
+                phys_arr[j] = (t >= kv->sink_len)
+                                  ? (kv->sink_len + ((ring_start + (t - kv->sink_len)) % ring_cap))
+                                  : t;
+            }
+            phys_ptr = phys_arr;
         }
 
-        const uint8_t *kp = k_head + (size_t)phys * kv->token_stride_k;
-        const uint8_t *vp = v_head + (size_t)phys * kv->token_stride_v;
-
-        float s = asmie_turboquant_dot_3bit(q_rot, kp, dk_pad) * scale;
-        if (softcap > 0.0f) {
-            s = softcap * asmie_fs_tanhf(s / softcap);
+#if ASMIE_KV_X86_AVX2
+        if (use_avx2_k) {
+            kv_tq3_kdot_chunk_avx2(scores, q_rot,
+                                   (phys_ptr == NULL)
+                                       ? (k_head + (size_t)t0 * kv->token_stride_k)
+                                       : k_head,
+                                   kv->token_stride_k,
+                                   phys_ptr,
+                                   tile_n, dk_pad, scale * inv_sqrt_dk);
+            if (softcap > 0.0f) {
+                for (j = 0U; j < tile_n; j++) {
+                    float s = softcap * asmie_fs_tanhf(scores[j] * inv_softcap);
+                    scores[j] = s;
+                    if (j == 0U || s > m_tile) {
+                        m_tile  = s;
+                        idx_max = j;
+                    }
+                }
+            } else if (t0 > t_start || (t0 + tile_n) < kv_len ||
+                       tile_n < 4U || kops == NULL || kops->softmax_f32 == NULL) {
+                for (j = 0U; j < tile_n; j++) {
+                    float s = scores[j];
+                    if (j == 0U || s > m_tile) {
+                        m_tile  = s;
+                        idx_max = j;
+                    }
+                }
+            }
+        } else
+#endif
+        {
+            for (j = 0U; j < tile_n; j++) {
+                uint32_t phys = (phys_ptr != NULL) ? phys_ptr[j] : (t0 + j);
+                const uint8_t *kp = k_head + (size_t)phys * kv->token_stride_k;
+                float s;
+                if (is_adaptive) {
+                    uint8_t  tag  = kp[0];
+                    uint32_t bits = (uint32_t)(tag & 0x0FU);
+                    uint32_t flg  = ((tag & 0x80U) != 0U)
+                                        ? ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL : 0U;
+                    float    dot  = 0.0f;
+                    if (bits != 2U && bits != 3U && bits != 4U) {
+                        bits = 3U;
+                    }
+                    (void)asmie_turboquant_dot_nbits(&dot, q_rot, kp + 1U, dk_pad, bits, flg);
+                    s = dot * scale;
+                } else if (use_v5_dot) {
+                    float dot = 0.0f;
+                    v5->turboquant_dot_3bit_simd(&dot, q_rot, kp, dk_pad);
+                    s = dot * scale;
+                } else if (use_pair_lut) {
+                    s = kv_tq3_dot_with_pair_lut(&q_pair_lut[0][0], kp, dk_pad >> 3);
+                } else {
+                    s = asmie_turboquant_dot_3bit(q_rot, kp, dk_pad) * scale;
+                }
+                if (softcap > 0.0f) {
+                    s = softcap * asmie_fs_tanhf(s * inv_softcap);
+                }
+                scores[j] = s;
+                if (j == 0U || s > m_tile) {
+                    m_tile  = s;
+                    idx_max = j;
+                }
+            }
         }
 
-        (void)asmie_turboquant_unpack_3bit(v_rot, vp, dv_pad);
-
-        if (first) {
-            max_s = s;
-            sum_e = 1.0f;
-            for (j = 0U; j < dv_pad; j++) {
-                o_rot[j] = v_rot[j];
-            }
-            first = 0;
-        } else if (s > max_s) {
-            float corr = asmie_fs_expf(max_s - s);
-            sum_e = sum_e * corr + 1.0f;
-            for (j = 0U; j < dv_pad; j++) {
-                o_rot[j] = o_rot[j] * corr + v_rot[j];
-            }
-            max_s = s;
+        const float *w_use = probs;
+        float        w_tile[2048];
+        if (t0 == t_start && (t0 + tile_n) == kv_len &&
+            kops != NULL && kops->softmax_f32 != NULL && tile_n >= 4U) {
+            /* Single-chunk fast path: softmax_f32 yields exact final probabilities directly! */
+            kops->softmax_f32(probs, scores, (size_t)tile_n);
+            sum_e    = 1.0f;
+            have_any = 1;
+            w_use    = probs;
         } else {
-            float w = asmie_fs_expf(s - max_s);
-            sum_e += w;
-            for (j = 0U; j < dv_pad; j++) {
-                o_rot[j] += w * v_rot[j];
+            /* Multi-chunk online softmax rescaling */
+            float m_new = (!have_any || m_tile > max_s) ? m_tile : max_s;
+            if (have_any && m_new > max_s) {
+                float alpha = asmie_fs_expf(max_s - m_new);
+                sum_e *= alpha;
+                for (j = 0U; j < dv_pad; j++) {
+                    o_rot[j] *= alpha;
+                }
+            }
+            have_any = 1;
+            if (kops != NULL && kops->softmax_f32 != NULL && tile_n >= 4U) {
+                kops->softmax_f32(probs, scores, (size_t)tile_n);
+                float p_max  = probs[idx_max];
+                float s_tile = (p_max > 0.0f) ? (1.0f / p_max) : 1.0f;
+                float beta   = (m_tile == m_new) ? 1.0f : asmie_fs_expf(m_tile - m_new);
+                float w_sc   = s_tile * beta;
+                sum_e += w_sc;
+                for (j = 0U; j < tile_n; j++) {
+                    w_tile[j] = probs[j] * w_sc;
+                }
+            } else {
+                for (j = 0U; j < tile_n; j++) {
+                    float diff = (scores[j] == m_new) ? 0.0f : (scores[j] - m_new);
+                    float w = asmie_fs_expf(diff);
+                    w_tile[j] = w;
+                    sum_e += w;
+                }
+            }
+            max_s = m_new;
+            w_use = w_tile;
+        }
+
+        /* Accumulate weighted V chunk */
+#if ASMIE_KV_X86_AVX2
+        if (use_avx2_v) {
+            kv_tq3_vaccum_chunk_avx2(o_rot, w_use,
+                                     (phys_ptr == NULL)
+                                         ? (v_head + (size_t)t0 * kv->token_stride_v)
+                                         : v_head,
+                                     kv->token_stride_v,
+                                     phys_ptr,
+                                     tile_n, dv_pad, inv_sqrt_dv);
+        } else
+#endif
+        if (!is_adaptive) {
+            uint32_t j0;
+            for (j0 = 0U; j0 < tile_n; j0 += 32U) {
+                uint32_t sub_n = tile_n - j0;
+                if (sub_n > 32U) {
+                    sub_n = 32U;
+                }
+                const uint8_t *v_bits_ptrs[32];
+                float          ws_nz[32];
+                uint32_t       n_nz = 0U;
+                for (j = 0U; j < sub_n; j++) {
+                    float w = w_use[j0 + j];
+                    if (w > 0.0f) {
+                        uint32_t phys = (phys_ptr != NULL) ? phys_ptr[j0 + j] : (t0 + j0 + j);
+                        const uint8_t *vp = v_head + (size_t)phys * kv->token_stride_v;
+                        uint16_t nf16 = (uint16_t)((uint16_t)vp[0] | ((uint16_t)vp[1] << 8));
+                        float vnorm = asmie_f16_to_f32(nf16);
+                        if (vnorm > 0.0f && asmie_fs_isfinitef(vnorm)) {
+                            v_bits_ptrs[n_nz] = vp + 2U;
+                            ws_nz[n_nz]       = w * vnorm * inv_sqrt_dv;
+                            n_nz++;
+                        }
+                    }
+                }
+                if (n_nz > 0U) {
+                    kv_tq3_accum_v_tile(o_rot, v_bits_ptrs, ws_nz, n_nz, dv_pad);
+                }
+            }
+        } else {
+            float v_rot[256];
+            for (j = 0U; j < tile_n; j++) {
+                float w = w_use[j];
+                if (w > 0.0f) {
+                    uint32_t phys = (phys_ptr != NULL) ? phys_ptr[j] : (t0 + j);
+                    const uint8_t *vp = v_head + (size_t)phys * kv->token_stride_v;
+                    uint8_t  tag  = vp[0];
+                    uint32_t bits = (uint32_t)(tag & 0x0FU);
+                    uint32_t flg  = ((tag & 0x80U) != 0U)
+                                        ? ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL : 0U;
+                    if (bits != 2U && bits != 3U && bits != 4U) {
+                        bits = 3U;
+                    }
+                    (void)asmie_turboquant_unpack_nbits(v_rot, vp + 1U, dv_pad, bits, flg);
+                    if (kops != NULL && kops->vec_fma_scale_f32 != NULL) {
+                        kops->vec_fma_scale_f32(o_rot, v_rot, (size_t)dv_pad, w);
+                    } else {
+                        uint32_t d;
+                        for (d = 0U; d < dv_pad; d++) {
+                            o_rot[d] += w * v_rot[d];
+                        }
+                    }
+                }
             }
         }
     }

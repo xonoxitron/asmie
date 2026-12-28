@@ -90,7 +90,7 @@ jobs:
           make PROFILE=native all shared
           make PROFILE=native examples
 
-      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1/0.2/0.3/0.4 symbol visibility
+      - name: Verify ELF binary hardening, CET hardware CFI & chained ASMIE_0.1..0.5 symbol visibility
         run: |
           set -euo pipefail
           SHLIB="build/native/libasmie.so"
@@ -106,9 +106,9 @@ jobs:
           ! grep -q "TEXTREL" <<< "$SHLIB_DYN"
           grep -qE "x86 feature:.*IBT.*SHSTK" <<< "$SHLIB_NOTE"
 
-          # Verify chained ASMIE_0.1..0.4 symbol version tags (114 symbols) & zero non-ASMIE_API leaks
+          # Verify chained ASMIE_0.1..0.5 symbol version tags & zero non-ASMIE_API leaks
           NM_OUT=$(nm -D --defined-only "$SHLIB")
-          for ver in 0.1 0.2 0.3 0.4; do
+          for ver in 0.1 0.2 0.3 0.4 0.5; do
             grep -qE " A ASMIE_${ver//./\\.}$" <<< "$NM_OUT"
           done
           LEAKS=$(awk '$2 != "A" {print $3}' <<< "$NM_OUT" | grep -Ev '^asmie_|^_' || true)
@@ -129,9 +129,18 @@ jobs:
           awk '/GNU_STACK/ { if ($7 != "RW") exit 1; found=1 } END { exit !found }' <<< "$CLI_PHDR"
           ! grep -q "TEXTREL" <<< "$CLI_DYN"
           grep -qE "x86 feature:.*IBT.*SHSTK" <<< "$CLI_NOTE"
-          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1..0.4 symbol visibility checks PASSED!"
+          echo "ELF hardening, x86-64 CET (IBT+SHSTK) & ASMIE_0.1..0.5 symbol visibility checks PASSED!"
 
-      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, nano, frontier, fuzzers, parity & CLI
+      - name: Enforce explicit 0-malloc decode hot-path gate (-Wl,--wrap=malloc/calloc/realloc/free)
+        run: |
+          set -euo pipefail
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -DASMIE_WRAP_MALLOC \
+            -Iinclude -Itests tests/test_zero_malloc_hotpath.c build/native/libasmie.a \
+            -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
+            -lm -lpthread -o build/native/tests/test_zero_malloc_wrapped
+          build/native/tests/test_zero_malloc_wrapped
+
+      - name: Run Valgrind Memcheck on x86_64 ASM kernels, runtime, formats, nano, frontier, v5 accel, zero-malloc, fuzzers, parity & CLI
         run: |
           set -euo pipefail
           make PROFILE=native test
@@ -149,6 +158,12 @@ jobs:
           fi
           if [ -x build/native/tests/test_frontier ]; then
             $VG build/native/tests/test_frontier
+          fi
+          if [ -x build/native/tests/test_v5_accel ]; then
+            $VG build/native/tests/test_v5_accel
+          fi
+          if [ -x build/native/tests/test_zero_malloc_hotpath ]; then
+            $VG build/native/tests/test_zero_malloc_hotpath
           fi
           $VG build/native/asmie-cli --host-features --json
           $VG build/native/asmie-cli --nano-bench --json

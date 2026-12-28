@@ -562,3 +562,67 @@ fn test_frontier_runtime_lora_prefix_spec_ngram_and_eval_embedding() {
     let emb_logits = tq_ctx.eval_embedding(&emb_vec, 0).expect("eval_embedding");
     assert_eq!(emb_logits.len(), cfg.vocab_size as usize);
 }
+
+#[test]
+fn test_v5_accel_apis() {
+    assert!(!asmie::accel_backend_name().is_empty());
+    assert_eq!(asmie::turboquant_packed_bytes_nbits(128, 2, 0), 34);
+    assert_eq!(asmie::turboquant_packed_bytes_nbits(128, 3, 0), 50);
+    assert_eq!(asmie::turboquant_packed_bytes_nbits(128, 4, 0), 66);
+    assert_eq!(
+        asmie::turboquant_packed_bytes_nbits(128, 3, ffi::ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL),
+        68
+    );
+    assert_eq!(
+        asmie::repack_bytes_required(ffi::ASMIE_DTYPE_Q4_0, 8, 256, ffi::ASMIE_REPACK_Q4_0_R8),
+        1152
+    );
+
+    let tmp = TempDir::new("asmie_rust_v05");
+    let models = gen_test_models(tmp.path());
+    let model_path = models.join("tiny_llama_f32.asmie");
+    let m = Model::load_file(&model_path, &LoadOptions::new()).expect("load f32 model");
+
+    let tidx = asmie::TokIndex::new(&m).expect("TokIndex::new");
+    let ids = tidx.tokenize("Hi", true).expect("TokIndex::tokenize");
+    assert!(!ids.is_empty());
+    let decoded = tidx.detokenize_batch(&ids[1..]).expect("detokenize_batch");
+    assert!(!decoded.is_empty());
+
+    let gcache = asmie::GrammarCache::json(&m).expect("GrammarCache::json");
+    let mut rcache = asmie::RadixCache::new(None).expect("RadixCache::new");
+
+    let mut ctx = Context::new(&m, &ContextParams::new().n_threads(1)).expect("Context::new");
+    ctx.set_tok_index(Some(&tidx)).expect("set_tok_index");
+    ctx.set_grammar_cache(Some(&gcache)).expect("set_grammar_cache");
+    let akv = asmie::adaptive_kv_cfg_default();
+    ctx.set_adaptive_kv(Some(&akv)).expect("set_adaptive_kv");
+    let mut sext = asmie::sampler_ext_default();
+    sext.flags = ffi::ASMIE_SAMPLER_EXT_FLAG_TOP_NSIGMA | ffi::ASMIE_SAMPLER_EXT_FLAG_DRY;
+    sext.top_nsigma = 2.0;
+    sext.dry_multiplier = 0.5;
+    ctx.set_sampler_ext(Some(&sext)).expect("set_sampler_ext");
+
+    let _ = ctx.eval_batch(&ids, 0).expect("eval_batch");
+    rcache.insert(&ctx, &ids).expect("radix insert");
+    let stats = rcache.stats().expect("radix stats");
+    assert_eq!(stats.struct_size as usize, core::mem::size_of::<asmie::RadixStats>());
+
+    ctx.reset_kv();
+    let tcfg = asmie::spec_tree_cfg_default();
+    let (_out, sstat) = ctx
+        .generate_speculative_tree(
+            &ids,
+            6,
+            Some(&tcfg),
+            &GenParams::new().temperature(0.0).seed(42),
+            |_, _| true,
+        )
+        .expect("generate_speculative_tree");
+    assert!(sstat.total_generated > 0);
+
+    ctx.set_tok_index(None).expect("detach tok_index");
+    ctx.set_grammar_cache(None).expect("detach grammar_cache");
+    ctx.set_adaptive_kv(None).expect("detach adaptive_kv");
+    ctx.set_sampler_ext(None).expect("detach sampler_ext");
+}

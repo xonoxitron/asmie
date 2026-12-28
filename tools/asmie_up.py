@@ -33,7 +33,7 @@ import urllib.request
 TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(TOOLS_DIR, ".."))
 CATALOG_PATH = os.path.join(TOOLS_DIR, "model_catalog.json")
-ASMIE_UP_VERSION = "0.4.1"
+ASMIE_UP_VERSION = "0.5.0"
 
 VALID_TIERS = (
     "nano-mcu",

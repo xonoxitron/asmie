@@ -1,11 +1,11 @@
-# ASMIE - Assembly Inference Engine v0.4.1
+# ASMIE - Assembly Inference Engine v0.5.0
 # Multi-Stage Hardened Container Image (Zero External Runtime Dependencies)
 #
 # Build sidecar image (default, OpenAI + Ollama + K8s API on :11434):
-#   docker build -f deploy/Dockerfile -t asmie-sidecar:0.4.1 .
+#   docker build -f deploy/Dockerfile -t asmie-sidecar:0.5.0 .
 #
 # Build ultra-minimal CLI-only image:
-#   docker build -f deploy/Dockerfile --target runtime-cli -t asmie-cli:0.4.1 .
+#   docker build -f deploy/Dockerfile --target runtime-cli -t asmie-cli:0.5.0 .
 
 # ============================================================================
 # Stage 1: Native Assembly & C99 Builder
@@ -53,11 +53,11 @@ CMD ["--host-features", "--json"]
 # ============================================================================
 # Stage 2B: Production OpenAI + Ollama + K8s Sidecar Runtime (Default)
 # ============================================================================
-FROM python:3.12-slim-bookworm AS runtime-sidecar
+FROM python:3.13-slim-bookworm AS runtime-sidecar
 
 LABEL org.opencontainers.image.title="ASMIE OpenAI + Ollama + K8s Sidecar" \
       org.opencontainers.image.description="Zero-dependency pure Assembly LLM inference sidecar" \
-      org.opencontainers.image.version="0.4.1" \
+      org.opencontainers.image.version="0.5.0" \
       org.opencontainers.image.licenses="MIT"
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """
-ASMIE v0.4.1 - Reproducible Hardware Roofline & Head-to-Head Proof Suite
+ASMIE v0.5.0 - Reproducible Hardware Roofline & Head-to-Head Proof Suite
 
 Zero-pip Python 3 stdlib harness that proves ASMIE's real hardware efficiency
 on the local CPU through apples-to-apples live measurements:
   1. Invokes `bench_asmie --json` (live Physical STREAM Triad DRAM & Peak FMA
-     Roofline + ASMIE Hand-Tuned ASM + Portable ISO C99 + v0.4.0 Frontier + LLM).
+     Roofline + ASMIE Hand-Tuned ASM + Portable ISO C99 + v0.4.0 Frontier +
+     v0.5.0 Acceleration Suite + LLM).
   2. Live-compiles a fair `gcc -O3 -march=native -ffast-math -funroll-loops`
      auto-vectorized C99 baseline with identical dims, threads, and 5-run median
      + 95% bootstrap CI on the exact same machine.
   3. Auto-detects local NumPy/OpenBLAS (optional, zero pip requirement) and runs
      matching 1T & MT FP32 GEMV and GEMM baselines when installed.
   4. Reads live bare-metal Cortex-M ELF footprints via `arm-none-eabi-size` when
-     available in `build/mcu/`.
+     available in `build/mcu/` and enforces exact <= v0.4.1 byte locks.
 
 Usage:
   python3 benchmarks/bench_prove.py [--bench-bin PATH] [--runs N] [--quick] [--json FILE]
@@ -483,12 +484,12 @@ def collect_mcu_sizes(repo_root):
     if not size_bin or not os.path.isdir(mcu_dir):
         return []
     targets = [
-        ("asmie_nano_cm0plus.elf", "Cortex-M0+ (NANO)", 3072, 2048),
-        ("asmie_nano_cm3_8k.elf",  "Cortex-M3 8K (NANO)", 3072, 2048),
-        ("asmie_nano_cm4.elf",     "Cortex-M4 (NANO)", 3072, 2048),
-        ("asmie_cm4f.elf",         "Cortex-M4F (Full)", 24576, 16384),
-        ("asmie_cm4.elf",          "Cortex-M4 (Full)", 24576, 16384),
-        ("asmie_cm0plus.elf",      "Cortex-M0+ (Full)", 24576, 16384),
+        ("asmie_nano_cm0plus.elf", "Cortex-M0+ (NANO)", 2956, 1528),
+        ("asmie_nano_cm3_8k.elf",  "Cortex-M3 8K (NANO)", 2896, 1528),
+        ("asmie_nano_cm4.elf",     "Cortex-M4 (NANO)", 2952, 1528),
+        ("asmie_cm4f.elf",         "Cortex-M4F (Full)", 19304, 14576),
+        ("asmie_cm4.elf",          "Cortex-M4 (Full)", 21032, 14576),
+        ("asmie_cm0plus.elf",      "Cortex-M0+ (Full)", 24388, 14576),
     ]
     rows = []
     for fname, label, flash_cap, sram_cap in targets:
@@ -521,7 +522,7 @@ def collect_mcu_sizes(repo_root):
             "sram_bytes": sram_b,
             "flash_cap": flash_cap,
             "sram_cap": sram_cap,
-            "within_budget": (text_b < flash_cap and sram_b < sram_cap),
+            "within_budget": (text_b <= flash_cap and sram_b <= sram_cap),
         })
     return rows
 
@@ -542,7 +543,7 @@ def find_rec(recs, name, threads, isa_substr=None, exclude_isa=None):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ASMIE v0.4.0 Roofline & Head-to-Head Proof Suite")
+    ap = argparse.ArgumentParser(description="ASMIE v0.5.0 Roofline & Head-to-Head Proof Suite")
     ap.add_argument("--bench-bin", default="build/native/benchmarks/bench_asmie",
                     help="Path to compiled bench_asmie binary")
     ap.add_argument("--runs", type=int, default=5, help="Warm runs per benchmark (default 5)")
@@ -655,13 +656,19 @@ def main():
         sp_str = f"{(a_val / g_rec['median']):6.2f}x" if (g_rec and g_rec["median"] > 0.0) else "    n/a"
         print(f"   {name:<22} | {th:>2}T | {a_val:7.2f} GF | {p_str} | {g_str} | {n_str} | {r_str} | {sp_str}")
 
-    print("\n3. v0.4.0 Frontier Feature Proofs")
+    print("\n3. v0.4.0 & v0.5.0 Frontier / Acceleration Proofs")
     for fn in ("turboquant_dot_3bit", "turboquant_dot_3bit_kv8192",
-               "radix_prefix_ttft_speedup", "spec_ngram_speedup"):
+               "radix_prefix_ttft_speedup", "spec_ngram_speedup",
+               "gemv_q4_0_r8_repacked", "gemv_q4_k_r4_repacked",
+               "gemm_q4_0_m5", "gemm_tiled_q4_k_q8_k", "gemm_tiled_mxfp4_f32",
+               "flash_attn_v2_gqa", "tokenize_151k_bpe_512b", "detokenize_151k_1tok",
+               "grammar_151k_json_value", "sampler_151k_full",
+               "spec_tree_speedup", "turboquant_dot_2bit_qjl", "turboquant_dot_4bit"):
         r = find_rec(recs, fn, 1, exclude_isa="portable")
         if r:
             aux = f" ({r['aux_value']:.2f} {r['aux_unit']})" if "aux_unit" in r else ""
-            print(f"   - {fn:<28}: {r['median']:8.2f} {r['unit']}{aux}")
+            oh = f" #{r['output_hash']}" if r.get("output_hash") else ""
+            print(f"   - {fn:<28}: {r['median']:8.3f} {r['unit']}{aux}{oh}")
 
     if mcu_rows:
         print("\n4. Bare-Metal ARM Cortex-M Flash & SRAM Footprint Proof (Zero malloc, Zero libc)")

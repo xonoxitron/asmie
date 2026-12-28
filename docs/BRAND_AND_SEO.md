@@ -1,6 +1,6 @@
 # ASMIE: Brand Identity, Visual System & SEO/SEM Launch Playbook
 
-This guide codifies the visual identity, messaging architecture, GitHub discoverability metadata, and launch copy for **ASMIE (Assembly Inference Engine)** (`v0.4.1`) so every touchpoint (GitHub, docs, social previews, conference talks, and release announcements) is unmistakable, high-signal, and 100% grounded in verified engineering reality.
+This guide codifies the visual identity, messaging architecture, GitHub discoverability metadata, and launch copy for **ASMIE (Assembly Inference Engine)** (`v0.5.0`) so every touchpoint (GitHub, docs, social previews, conference talks, and release announcements) is unmistakable, high-signal, and 100% grounded in verified engineering reality.
 
 ---
 
@@ -8,7 +8,7 @@ This guide codifies the visual identity, messaging architecture, GitHub discover
 
 - **Full Name**: **ASMIE** (*Assembly Inference Engine*)
 - **Core Promise**: *Unlock & Unleash Bare-Metal AI on Every Chip on Earth.*
-- **Category Creation**: The first **pure-assembly, zero-dependency, freestanding universal LLM inference engine** spanning seven orders of magnitude in hardware: from **2.9 KB Flash / 1.5 KB SRAM zero-float Nano-MCUs & cellular IoT modems** (ATmega328P, $0.10 CH32V003, Cortex-M0+/M3/M4, nRF9160, ESP32-C3) up to **671B+ Sparse MoE frontier models** streamed on multi-core servers (beating OpenBLAS by **2.39x** on 6T FP32 GEMM and reaching **692.5 GFLOP/s** 6T BitNet LUT peak), with ICLR 2026 TurboQuant 3-bit KV (`10.24x` compression), OCP `MXFP4`, Qwen3-Next Gated DeltaNet (`O(1)` state), sub-microsecond `.asml` LoRA hot-swapping, `ASPX` Radix Prefix caching, offline Whisper Mel audio + SigLIP vision frontends, one-command `asmie-up` onboarding, drop-in OpenAI + Ollama sidecar serving, hardware CFI (`IBT`/`SHSTK`/`BTI`), SHA-256/HMAC receipts, Linux sandboxing, and 6 zero-dep language SDKs.
+- **Category Creation**: The first **pure-assembly, zero-dependency, freestanding universal LLM inference engine** spanning seven orders of magnitude in hardware: from **2.9 KB Flash / 1.5 KB SRAM zero-float Nano-MCUs & cellular IoT modems** (ATmega328P, $0.10 CH32V003, Cortex-M0+/M3/M4, nRF9160, ESP32-C3) up to **671B+ Sparse MoE frontier models** streamed on multi-core servers (beating OpenBLAS by **2.69x** on 6T FP32 GEMM and reaching **728.2 GFLOP/s** 6T BitNet LUT peak, **`0/192` regressions** vs `v0.4.1`), with O(1) 151K BPE tokenizer (`77,599x`), XGrammar bitset/JSON-Schema/GBNF (`339x`), FlashAttention-2 quantized KV (`12.59x` Q4_0), Adaptive 2/3/4-bit TurboQuant+QJL KV (`10.24x-12.8x` compression), OCP `MXFP4`, Qwen3-Next Gated DeltaNet (`O(1)` state), sub-microsecond `.asml` LoRA hot-swapping, `ASPX` Radix Prefix caching (`52.8x` restore), offline Whisper Mel audio + SigLIP vision frontends, one-command `asmie-up` onboarding, drop-in OpenAI + Ollama sidecar serving, hardware CFI (`IBT`/`SHSTK`/`BTI`), SHA-256/HMAC receipts, Linux sandboxing, and 6 zero-dep language SDKs.
 - **Voice & Tone**:
   - **Technical & Verifiable**: Lead with instructions (`vpshufb`, `tbl`, `sdot`, `smlad`, `vrgather.vv`, `endbr64`, `bti c`), exact byte counts, and reproducible benchmarks; zero AI hype or vaporware.
   - **Liberating & Empowering**: Frame ASMIE as removing every bloated dependency wall (Python runtimes, CUDA stacks, C++ mega-frameworks, `malloc` heaps) so developers own their silicon down to the last clock cycle.
@@ -26,8 +26,8 @@ ASMIE uses the **Swiss Architectural Silicon** brand system: disciplined neutral
 | Asset File | Dimensions | Format | Primary Usage |
 | :--- | :---: | :---: | :--- |
 | [`assets/asmie-logo.svg`](../assets/asmie-logo.svg) | `512 × 512` | Vector SVG | Flat 2-polygon Swiss Slice "A" monolith emblem, favicon, 1-color print/docs mark |
-| [`assets/asmie-banner-dark.svg`](../assets/asmie-banner-dark.svg) | `1280 × 320` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: dark`, `v0.4.1`, `692 GFLOP/s`) |
-| [`assets/asmie-banner-light.svg`](../assets/asmie-banner-light.svg) | `1280 × 320` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: light`, `v0.4.1`, `692 GFLOP/s`) |
+| [`assets/asmie-banner-dark.svg`](../assets/asmie-banner-dark.svg) | `1280 × 320` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: dark`, `v0.5.0`, `728 GFLOP/s`) |
+| [`assets/asmie-banner-light.svg`](../assets/asmie-banner-light.svg) | `1280 × 320` | Vector SVG | GitHub README `<picture>` hero banner (`prefers-color-scheme: light`, `v0.5.0`, `728 GFLOP/s`) |
 | [`assets/asmie-arch-dark.svg`](../assets/asmie-arch-dark.svg) | `1280 × 580` | Vector SVG | GitHub README `<picture>` 4-tier Swiss architecture schematic (`dark`) |
 | [`assets/asmie-arch-light.svg`](../assets/asmie-arch-light.svg) | `1280 × 580` | Vector SVG | GitHub README `<picture>` 4-tier Swiss architecture schematic (`light`) |
 | [`assets/asmie-social-preview.png`](../assets/asmie-social-preview.png) | `1280 × 640` | Lossless PNG | **GitHub Repository Social Preview** (*Settings -> General -> Social preview*, exact 2:1 OpenGraph, `v0.4.0`), 2× HiDPI Chrome render |
@@ -74,7 +74,7 @@ ASMIE uses the **Swiss Architectural Silicon** brand system: disciplined neutral
 ### GitHub "About" Description (232 characters, strictly <= 350 chars)
 
 ```text
-⚡ Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.39x OpenBLAS).
+⚡ Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.69x OpenBLAS).
 ```
 
 ### Exact 20 High-Intent GitHub Topics
@@ -106,7 +106,7 @@ Apply these exact 20 topics in **Repository Settings -> Topics** (GitHub's maxim
 
 ```bash
 gh repo edit xonoxitron/asmie \
-  --description "⚡ Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.39x OpenBLAS)." \
+  --description "⚡ Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.69x OpenBLAS)." \
   --add-topic llm --add-topic inference-engine --add-topic assembly \
   --add-topic gguf --add-topic onnx --add-topic safetensors \
   --add-topic bitnet --add-topic quantization --add-topic simd \
@@ -141,21 +141,42 @@ gh repo edit xonoxitron/asmie \
 
 *(All numbers below stay synced verbatim to verified measurements in [`docs/BENCHMARKS.md`](BENCHMARKS.md) and [`mcu/README.md`](../mcu/README.md).)*
 
-### Verified Headline Proof Points (Safe to Cite Anywhere, `v0.4.0`)
+### Verified Headline Proof Points (Safe to Cite Anywhere; `v0.5.0` Live Verified Hardware Measurements)
 
-- **Live Roofline & Head-to-Head (`make bench-prove`, 6-core Intel i7-8850H, 5-run median)**:
-  - **FP32 Tiled GEMM (`64x1024x1024`)**: **`64.19 GFLOP/s` (1T = `84.0%` Peak FMA, `1.61x` vs OpenBLAS `39.91`, `8.10x` vs GCC AutoVec `7.93`)** | **`198.42 GFLOP/s` (6T, `2.39x` vs OpenBLAS `83.04`, `6.64x` vs GCC AutoVec `29.89`)**.
-  - **T-MAC `TQ1_58` Register-LUT (`vpshufb`)**: **`100.10 GFLOP/s` (1T, cool `127.76`, `8.07x` vs GCC)** | **`331.03 GFLOP/s` (6T, cool peak `692.46 GFLOP/s` / `92.31 GB/s`, `10.07x` vs GCC AutoVec)**.
-  - **Quantized GEMV (`4096x4096`, `116%-143%` STREAM Triad)**: `gemv_q4_0_q8_0` **`81.77 GF/s` (6T, `8.91x` vs GCC)**, `gemv_q4_k_q8_k` **`95.07 GF/s`** (cool `134.60`), `gemv_q6_k_q8_k` **`68.85 GF/s`** (cool `124.52`), **OCP `MXFP4` (`17 B / 32 weights`)** **`14.75 GF/s` (1T, `8.31x` vs GCC) / `49.89 GF/s` (6T, `5.58x` vs GCC)**.
-- **2026 Frontier Primitives (`x86_64-avx2-frontier` & `aarch64-neon-frontier`)**:
-  - **ICLR 2026 TurboQuant 3-Bit FWHT KV**: **`10.24x` KV RAM compression** (`50 B` vs `512 B` at `d=128`; `400 KB` vs `4,096 KB` at `kv=8192`), score cosine **`0.9816-0.9858`** on 6x outlier keys; AVX2 FWHT **`410 ns`** (`d=128`, `1.65x` vs GCC) / **`490 ns`** (`d=256`, `4.00x`).
-  - **Qwen3-Next Gated DeltaNet (`O(1)` State)**: **`17.43 GF/s` (`5.50x` vs GCC, `16 KB` state)** at `64x64` and **`21.70 GF/s` (`15.3x` vs C99, `64 KB` state)** at `128x128`.
-  - **Radix Prefix `ASPX` + Hot-Swap `.asml` LoRA**: **`3.87x` TTFT speedup** (`8.29 ms -> 2.27 ms`, `0.0e+00` bit-exact) and **`0.339 us/swap`** zero-malloc multi-tenant LoRA switching.
-- **Host Footprint & Cold Start**: `libasmie.so` **`533 KB`**, `asmie-cli` **`550 KB`**, CLI cold-start median **`1.68 ms`** (`min 1.54 ms`), synthetic **LLM-7B** (`32L*`) in **`3.27 MB` static arena** (`13.0 tok/s` `TQ1_58` / `5.7 tok/s` `Q4_0` / `3.8 tok/s` `MXFP4` on 6T laptop).
-- **Bare-Metal `ASMIE-NANO` + Full-Float MCU Proof (`arm-none-eabi-size`, `0 B` `v0.4.0` Regression)**:
+- **`v0.5.0` ABI, Zero-Malloc Gate & Interleaved A/B Zero-Regression Proof (`include/asmie/asmie_accel.h`, `bench/run_head_to_head.py`)**: **11** strictly acyclic freestanding headers, **161** chained `ASMIE_0.1..0.5` `ASMIE_API` symbols with automated 1:1 `include/asmie/*.h <-> pkg/libasmie.map <-> pkg/libasmie.def` parity, explicit GNU `-Wl,--wrap=malloc` gate proving **EXACTLY `0` hot-path allocations/frees (`48/48` PASS)**, **PASS (`0/192` regressions, `72` improved, `1.42x` geomean SIMD speedup)** across interleaved A/B `v0.4.1 -> v0.5.0`, **`77,599x`** 151K BPE tokenizer (`0.054 ms`), **`10,688x`** 151K detok (`0.013 us/tok`), **`339.0x`** XGrammar JSON bitset (`0.053 ms/tok`), **`52.8x`** 16.5 MiB `ASPX` restore (`4.48 ms`), **`39.7x`** 151K full sampler (`0.093 ms`), **`12.59x`** FlashAttention-2 `Q4_0` KV (`77.4 us`), **`2.37x`** 7B `Q4_K` prefill, **`1.49x`** 7B `Q4_0` decode, and **exact `+0 B` Cortex-M delta** across all 6 QEMU ELFs.
+
+- **Live Roofline & Head-to-Head (`make bench-prove`, 6-core Intel i7-8850H, 5-run median, `v0.5.0`)**:
+  - **FP32 Tiled GEMM (`64x1024x1024`)**: **`63.70 GFLOP/s` (1T = `79.9%` Peak FMA, `1.38x` vs OpenBLAS `46.05`, `6.22x` vs GCC AutoVec `10.24`)** | **`212.50 GFLOP/s` (6T, `2.69x` vs OpenBLAS `79.08`, `6.08x` vs GCC AutoVec `34.95`)**.
+  - **T-MAC `TQ1_58` Register-LUT (`vpshufb`)**: **`127.26 GFLOP/s` (1T, `9.29x` vs GCC)** | **`728.23 GFLOP/s` (6T, `26.25x` vs GCC AutoVec)**.
+  - **Quantized GEMV (`4096x4096`)**: `gemv_q4_0_q8_0` **`151.41 GF/s` (6T, `18.51x` vs GCC)**, `gemv_q4_k_q8_k` **`128.88 GF/s`**, `gemv_q6_k_q8_k` **`96.59 GF/s`**, **OCP `MXFP4` (`17 B / 32 weights`)** **`26.12 GF/s` (1T, `13.47x` vs GCC) / `101.01 GF/s` (6T, `18.20x` vs GCC)**.
+- **2026 Frontier & `v0.5.0` Primitives (`x86_64-avx2-fma` & `aarch64-neon-frontier`)**:
+  - **Adaptive 2/3/4-Bit TurboQuant+QJL FWHT KV**: **`10.24x-12.8x` KV RAM compression**, score cosine **`0.9816-0.9858`** on 6x outlier keys; AVX2 FWHT **`8.96 GF/s`** (`d=128`, `3.76x` vs `v0.4.1`) / **`10.26 GF/s`** (`d=256`, `2.28x`); TurboQuant 3-bit dot **`4.41x-4.81x`** faster.
+  - **Qwen3-Next Gated DeltaNet (`O(1)` State)**: **`52.19 GF/s` (`2.70x` vs `v0.4.1`, `16.10x` vs GCC, `16 KB` state)** at `64x64` and **`34.78 GF/s` (`1.49x` vs `v0.4.1`, `64 KB` state)** at `128x128`.
+  - **Radix Prefix `ASPX` + Hot-Swap `.asml` LoRA**: **`7.49x` TTFT speedup** (`1.98x` vs `v0.4.1`), **`52.3x/52.8x`** 16.5 MiB save/restore, and **`0.339 us/swap`** zero-malloc multi-tenant LoRA switching.
+- **Host Footprint & Cold Start**: `libasmie.so.0.5.0` **`895 KB`**, `asmie-cli` **`969 KB`**, CLI cold-start median **`1.78 ms`** (`min 1.72 ms`), synthetic **LLM-7B** (`32L*`) in **`3.27-3.34 MB` static arena** (`16.7 tok/s` `TQ1_58` / `7.5 tok/s` `Q4_K` / `7.0 tok/s` `MXFP4` decode; `34.4 / 16.5 / 9.0 tok/s` prefill on 6T laptop).
+- **Bare-Metal `ASMIE-NANO` + Full-Float MCU Proof (`arm-none-eabi-size`, Exact `+0 B` `v0.5.0` Lock)**:
   - **ASMIE-NANO (3 ELFs, 0 `float`/`libgcc`/`libc`/`malloc`, live QEMU `hash=0x3031887E`)**: Cortex-M3 8 KB `lm3s811evb` `2,896 B` (`755 tok/s @ 64 MHz`), Cortex-M4 `mps2-an386` `2,952 B` (`825 tok/s @ 64 MHz`), Cortex-M0+ `microbit` `2,956 B` (`652 tok/s @ 64 MHz`), static SRAM `1,528 B < 2 KB`, plus board targets for ATmega328P, $0.10 CH32V003, nRF9160 cellular modem, and ESP32-C3.
   - **Full-Float MCU (3 ELFs, `hash=0x055A04D5`)**: Cortex-M4F `19,304 B`, Cortex-M4 `21,032 B`, Cortex-M0+ `24,388 B < 24 KB`, static SRAM `14,576 B < 16 KB`.
-- **18-Gate Verification, Security & Polyglot DX (`v0.4.0`)**: **7,893 / 7,893** native, ASan+UBSan+LSan, TSan & Valgrind Memcheck checks PASS (0 errors/leaks/races), **6,135 / 6,135** live QEMU AArch64, **5,166 / 5,166** live QEMU ARMv7-A, **28 / 28** production examples, **10 / 10** E2E DX gates, **114** chained `ASMIE_0.1..0.4` symbols (`0` leaks), **10** strictly freestanding headers (`9/9`), **155/155** out-of-tree CMake targets (`8/8` CTest), **6 zero-dep SDKs** (C99, C++17/20, Python `0.4.0`, Node/Bun `13/13`, Go `-race` `5/5`, Rust `#![no_std]` `5/5`), and `asmie-up` **18-model** 2026 catalog (`98/98`).
+- **20-Gate Verification, Security & Polyglot DX (`v0.5.0`)**: **8,301 / 8,301** native, ASan+UBSan+LSan, TSan & Valgrind Memcheck checks PASS (0 errors/leaks/races), **48/48** explicit `-Wl,--wrap=malloc` zero-malloc gate, **6,543 / 6,543** live QEMU AArch64 (`45/45` BTI), **5,574 / 5,574** live QEMU ARMv7-A, **28 / 28** production examples, **10 / 10** E2E DX gates, **161** 1:1 declared `ASMIE_API <-> libasmie.map <-> libasmie.def` chained `ASMIE_0.1..0.5` symbols (`0` leaks), **11** strictly freestanding headers (`9/9`), **173/173** out-of-tree CMake targets (`10/10` CTest), **6 zero-dep SDKs** (C99, C++17/20, Python `0.5.0`, Node/Bun `15/15`, Go `-race` `6/6`, Rust `#![no_std]` `6/6`), and `asmie-up` **18-model** 2026 catalog (`98/98`).
+
+---
+
+## 7. Unified 8-Pillar `xonoxitron` Cybersecurity Suite Positioning
+
+`⚡ ASMIE` is **Pillar 0A** of the canonical **8-Pillar `xonoxitron` Cybersecurity Suite** (every tool 100% standalone on Day 1; keep standalone companion tools like `🛡️ bounty-report-studio` outside the 8-pillar table):
+
+| Pillar | Repository | Emoji | Tag / Release | Role |
+| :---: | :--- | :---: | :---: | :--- |
+| `0A` | [**`ASMIE`**](https://github.com/xonoxitron/asmie) | `⚡` | `v0.5.0` | Bare-metal Assembly/C99 LLM inference engine (2.9 KB MCU to 671B MoE) |
+| `0B` | [`BORESIGHT`](https://github.com/xonoxitron/boresight) | `🎯` | `v0.6.0` | Offline threat intelligence, int8 vector search & SARIF enricher |
+| `0C` | [`METAMORPH`](https://github.com/xonoxitron/metamorph) | `💀` | `v3.2.0` | Autonomous zero-day research & PoV factory |
+| `1` | [`IRONFORGE`](https://github.com/xonoxitron/ironforge) | `🔥` | `v0.4.0` | Pre-deploy build, TR39/MCP context.lock, Datalog SBM & ProofLock foundry |
+| `2` | [`CAISSON`](https://github.com/xonoxitron/caisson) | `🏗️` | `v0.1.1` | Watertight LangSec parser & Wasm sandbox foundry (`.bee` & C7 WASI) |
+| `3` | [`CAPLOCK`](https://github.com/xonoxitron/caplock) | `🔐` | `v0.4.0` | Cross-OS L7 Biscuit capability proxy, FIDES taint & keyless LLM/MCP broker |
+| `4` | [`BULKHEAD`](https://github.com/xonoxitron/bulkhead) | `⚓` | `v0.4.0` | Linux eBPF CO-RE flight recorder, Dinic min-cut containment & RAM-KEV |
+| `5` | [`SHEARWALL`](https://github.com/xonoxitron/shearwall) | `🧱` | `v0.1.0` | Silicon-to-Supercluster dynamic hardening engine, live probe & global compliance |
+
+> Cross-pillar playbooks: [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md)
 
 ### Hacker News: "Show HN"
 

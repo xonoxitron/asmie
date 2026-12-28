@@ -95,3 +95,37 @@ void asmie_kernels_init(asmie_kops_t *kops, uint64_t isa_override) {
     }
     asmie_kernels_apply_arch(kops, isa);
 }
+
+#if ASMIE_OS_WINDOWS
+/* Ensure 100% 1:1 pkg/libasmie.def DLL export linkage on both MSVC (ASM=OFF) and MinGW (ASM=ON). */
+#  if !ASMIE_USE_ASM || !ASMIE_ARCH_X86_64
+void asmie_kernels_register_x86_64(asmie_kops_t *kops, uint64_t isa_flags) {
+    ASMIE_UNUSED(kops);
+    ASMIE_UNUSED(isa_flags);
+}
+#  endif
+#  if !ASMIE_USE_ASM || !ASMIE_ARCH_AARCH64
+void asmie_kernels_register_aarch64(asmie_kops_t *kops, uint64_t isa_flags) {
+    ASMIE_UNUSED(kops);
+    ASMIE_UNUSED(isa_flags);
+}
+#  endif
+#  if !ASMIE_USE_ASM || !(ASMIE_ARCH_ARM_CORTEX_M || ASMIE_ARCH_ARM32)
+void asmie_kernels_register_arm_mcu(asmie_kops_t *kops, uint64_t isa_flags) {
+    ASMIE_UNUSED(kops);
+    ASMIE_UNUSED(isa_flags);
+}
+#  endif
+#  if !ASMIE_USE_ASM || !(ASMIE_ARCH_RISCV64 || ASMIE_ARCH_RISCV32)
+void asmie_kernels_register_riscv(asmie_kops_t *kops, uint64_t isa_flags) {
+    ASMIE_UNUSED(kops);
+    ASMIE_UNUSED(isa_flags);
+}
+#  endif
+#  if !ASMIE_USE_ASM || !(ASMIE_ARCH_WASM32 || ASMIE_ARCH_WASM64)
+void asmie_kernels_register_wasm(asmie_kops_t *kops, uint64_t isa_flags) {
+    ASMIE_UNUSED(kops);
+    ASMIE_UNUSED(isa_flags);
+}
+#  endif
+#endif

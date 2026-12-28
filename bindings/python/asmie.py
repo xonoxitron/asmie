@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE (Assembly Inference Engine) v0.4.1 - Zero-Dependency Python 3 ctypes Binding.
+ASMIE (Assembly Inference Engine) v0.5.0 - Zero-Dependency Python 3 ctypes Binding.
 
 Requires ZERO pip packages (100% Python 3 standard library). Loads `libasmie.so`
 (Linux/BSD), `libasmie.dylib` (macOS), or `libasmie.dll` / `asmie.dll` (Windows).
@@ -26,7 +26,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 __all__ = [
     "AsmieError",
     "CpuInfo",
@@ -45,6 +45,13 @@ __all__ = [
     "AsmieNanoModel",
     "AsmieNanoContext",
     "AsmieLora",
+    "RadixStats",
+    "SamplerExt",
+    "AdaptiveKvConfig",
+    "SpecTreeConfig",
+    "AsmieTokIndex",
+    "AsmieGrammarCache",
+    "AsmieRadixCache",
     "load_library",
     "cpu_info",
     "detect_isa",
@@ -79,6 +86,15 @@ __all__ = [
     "audio_mel_spectrogram_pcm16",
     "vision_patch_embed",
     "linear_project",
+    "accel_backend_name",
+    "turboquant_packed_bytes_nbits",
+    "turboquant_pack_nbits",
+    "turboquant_dot_nbits",
+    "turboquant_unpack_nbits",
+    "repack_bytes_required",
+    "repack_weights",
+    "gemv_repacked",
+    "sampler_apply_ext",
     "generate",
     # Status codes
     "OK",
@@ -128,6 +144,32 @@ __all__ = [
     "CTX_FLAG_ZEROIZE_ON_FREE",
     "CTX_FLAG_PROFILE",
     "CTX_FLAG_TURBOQUANT_KV",
+    "CTX_FLAG_ADAPTIVE_TURBOQUANT",
+    "CTX_FLAG_REPACK_WEIGHTS",
+    "CTX_FLAG_FAST_TOKENIZER",
+    "CTX_FLAG_FLASH_ATTN_V2",
+    "GRAMMAR_V5_JSON",
+    "GRAMMAR_V5_ENUM",
+    "GRAMMAR_V5_JSON_SCHEMA",
+    "GRAMMAR_V5_GBNF",
+    "SPEC_TREE_FLAG_USE_SAM",
+    "SPEC_TREE_FLAG_USE_LAYERSKIP",
+    "SPEC_TREE_FLAG_USE_TREE",
+    "ADAPTIVE_KV_FLAG_QJL_RESIDUAL",
+    "ADAPTIVE_KV_FLAG_H2O_EVICT",
+    "SAMPLER_EXT_FLAG_TOP_NSIGMA",
+    "SAMPLER_EXT_FLAG_DRY",
+    "SAMPLER_EXT_FLAG_XTC",
+    "SAMPLER_EXT_FLAG_DYNATEMP",
+    "SAMPLER_EXT_FLAG_MIROSTAT_V2",
+    "SAMPLER_EXT_FLAG_DOLA",
+    "REPACK_AUTO",
+    "REPACK_Q4_0_R4",
+    "REPACK_Q4_0_R8",
+    "REPACK_Q4_K_R4",
+    "REPACK_Q8_0_R8",
+    "REPACK_Q4_K_R8",
+    "ISA_X86_AVX_VNNI",
     "KV_TURBOQUANT",
     "LORA_MAGIC",
     "LORA_FLAG_HAS_SHA256",
@@ -246,6 +288,37 @@ GRAMMAR_MAX_DEPTH = 32
 CTX_FLAG_ZEROIZE_ON_FREE = 1 << 0
 CTX_FLAG_PROFILE = 1 << 1
 CTX_FLAG_TURBOQUANT_KV = 1 << 2
+CTX_FLAG_ADAPTIVE_TURBOQUANT = 1 << 3
+CTX_FLAG_REPACK_WEIGHTS = 1 << 4
+CTX_FLAG_FAST_TOKENIZER = 1 << 5
+CTX_FLAG_FLASH_ATTN_V2 = 1 << 6
+
+# v0.5.0 Acceleration ABI constants (include/asmie/asmie_accel.h)
+GRAMMAR_V5_JSON = 1
+GRAMMAR_V5_ENUM = 2
+GRAMMAR_V5_JSON_SCHEMA = 3
+GRAMMAR_V5_GBNF = 4
+
+SPEC_TREE_FLAG_USE_SAM = 1 << 0
+SPEC_TREE_FLAG_USE_LAYERSKIP = 1 << 1
+SPEC_TREE_FLAG_USE_TREE = 1 << 2
+
+ADAPTIVE_KV_FLAG_QJL_RESIDUAL = 1 << 0
+ADAPTIVE_KV_FLAG_H2O_EVICT = 1 << 1
+
+SAMPLER_EXT_FLAG_TOP_NSIGMA = 1 << 0
+SAMPLER_EXT_FLAG_DRY = 1 << 1
+SAMPLER_EXT_FLAG_XTC = 1 << 2
+SAMPLER_EXT_FLAG_DYNATEMP = 1 << 3
+SAMPLER_EXT_FLAG_MIROSTAT_V2 = 1 << 4
+SAMPLER_EXT_FLAG_DOLA = 1 << 5
+
+REPACK_AUTO = 0
+REPACK_Q4_0_R4 = 1
+REPACK_Q4_0_R8 = 2
+REPACK_Q4_K_R4 = 3
+REPACK_Q8_0_R8 = 4
+REPACK_Q4_K_R8 = 5
 
 # asmie_io_flags
 IO_FLAG_READONLY = 1 << 0
@@ -305,6 +378,7 @@ ISA_X86_AVX512_VNNI = 1 << 11
 ISA_X86_AVX512_BF16 = 1 << 12
 ISA_X86_AVX512_FP16 = 1 << 13
 ISA_X86_AMX_INT8 = 1 << 14
+ISA_X86_AVX_VNNI = 1 << 15
 ISA_ARM64_NEON = 1 << 16
 ISA_ARM64_FP16 = 1 << 17
 ISA_ARM64_DOTPROD = 1 << 18
@@ -790,6 +864,89 @@ class _CAsmieVisionConfig(ctypes.Structure):
         ("embed_dim", ctypes.c_uint32),
         ("mean", ctypes.c_float * 3),
         ("std", ctypes.c_float * 3),
+    ]
+
+
+class _CAsmieRadixCfg(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("max_entries", ctypes.c_uint32),
+        ("max_bytes", ctypes.c_size_t),
+        ("min_prefix_len", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
+class _CAsmieRadixStats(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("active_entries", ctypes.c_uint32),
+        ("used_bytes", ctypes.c_size_t),
+        ("hits", ctypes.c_uint64),
+        ("misses", ctypes.c_uint64),
+        ("evictions", ctypes.c_uint64),
+        ("tokens_saved", ctypes.c_uint64),
+    ]
+
+
+class _CAsmieSpecTreeCfg(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("max_draft_nodes", ctypes.c_uint32),
+        ("max_branch_width", ctypes.c_uint32),
+        ("min_match_len", ctypes.c_uint32),
+        ("draft_exit_layer", ctypes.c_uint32),
+    ]
+
+
+class _CAsmieAdaptiveKvCfg(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("sink_tokens", ctypes.c_uint32),
+        ("recent_tokens", ctypes.c_uint32),
+        ("heavy_hitter_k", ctypes.c_uint32),
+        ("sink_bits", ctypes.c_uint8),
+        ("mid_bits", ctypes.c_uint8),
+        ("tail_bits", ctypes.c_uint8),
+        ("reserved0", ctypes.c_uint8),
+        ("h2o_decay", ctypes.c_float),
+    ]
+
+
+class _CAsmieSamplerExt(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("top_nsigma", ctypes.c_float),
+        ("dry_multiplier", ctypes.c_float),
+        ("dry_base", ctypes.c_float),
+        ("dry_allowed_length", ctypes.c_uint32),
+        ("dry_penalty_last_n", ctypes.c_uint32),
+        ("xtc_probability", ctypes.c_float),
+        ("xtc_threshold", ctypes.c_float),
+        ("dynatemp_range", ctypes.c_float),
+        ("dynatemp_exponent", ctypes.c_float),
+        ("mirostat_tau", ctypes.c_float),
+        ("mirostat_eta", ctypes.c_float),
+        ("mirostat_mu", ctypes.c_float),
+        ("dola_early_layer", ctypes.c_uint32),
+        ("dola_alpha", ctypes.c_float),
+        ("dola_beta", ctypes.c_float),
+    ]
+
+
+class _CAsmieFa2Params(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("n_q_heads", ctypes.c_uint32),
+        ("q_stride_floats", ctypes.c_uint32),
+        ("tree_nodes", ctypes.c_uint32),
+        ("tree_mask", ctypes.c_uint32 * 16),
+        ("h2o_scores", ctypes.POINTER(ctypes.c_float)),
+        ("h2o_decay", ctypes.c_float),
+        ("flags", ctypes.c_uint32),
     ]
 
 
@@ -1400,6 +1557,313 @@ def _bind_functions(lib: ctypes.CDLL) -> ctypes.CDLL:
             ctypes.c_uint32,
         ]
         lib.asmie_linear_project_f32.restype = ctypes.c_int
+
+    # ASMIE v0.5.0 Acceleration APIs (43 symbols, lazily bound for v0.4.1 DSO compat)
+    if hasattr(lib, "asmie_tok_index_estimate_bytes"):
+        lib.asmie_tok_index_estimate_bytes.argtypes = [ctypes.POINTER(_CAsmieTokenizer)]
+        lib.asmie_tok_index_estimate_bytes.restype = ctypes.c_size_t
+    if hasattr(lib, "asmie_tok_index_init_static"):
+        lib.asmie_tok_index_init_static.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.asmie_tok_index_init_static.restype = ctypes.c_int
+    if hasattr(lib, "asmie_tok_index_create"):
+        lib.asmie_tok_index_create.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieTokenizer),
+        ]
+        lib.asmie_tok_index_create.restype = ctypes.c_int
+    if hasattr(lib, "asmie_tok_index_destroy"):
+        lib.asmie_tok_index_destroy.argtypes = [ctypes.c_void_p]
+        lib.asmie_tok_index_destroy.restype = None
+    if hasattr(lib, "asmie_tokenize_indexed"):
+        lib.asmie_tokenize_indexed.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_bool,
+        ]
+        lib.asmie_tokenize_indexed.restype = ctypes.c_int
+    if hasattr(lib, "asmie_detokenize_batch"):
+        lib.asmie_detokenize_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.asmie_detokenize_batch.restype = ctypes.c_int
+    if hasattr(lib, "asmie_ctx_set_tok_index"):
+        lib.asmie_ctx_set_tok_index.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.c_void_p,
+        ]
+        lib.asmie_ctx_set_tok_index.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_grammar_cache_estimate_bytes"):
+        lib.asmie_grammar_cache_estimate_bytes.argtypes = [
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_int,
+        ]
+        lib.asmie_grammar_cache_estimate_bytes.restype = ctypes.c_size_t
+    if hasattr(lib, "asmie_grammar_cache_init_static"):
+        lib.asmie_grammar_cache_init_static.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        lib.asmie_grammar_cache_init_static.restype = ctypes.c_int
+    if hasattr(lib, "asmie_grammar_cache_create"):
+        lib.asmie_grammar_cache_create.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_char_p),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_grammar_cache_create.restype = ctypes.c_int
+    if hasattr(lib, "asmie_grammar_cache_create_spec"):
+        lib.asmie_grammar_cache_create_spec.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_size_t,
+        ]
+        lib.asmie_grammar_cache_create_spec.restype = ctypes.c_int
+    if hasattr(lib, "asmie_grammar_cache_destroy"):
+        lib.asmie_grammar_cache_destroy.argtypes = [ctypes.c_void_p]
+        lib.asmie_grammar_cache_destroy.restype = None
+    if hasattr(lib, "asmie_grammar_cache_save_file"):
+        lib.asmie_grammar_cache_save_file.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lib.asmie_grammar_cache_save_file.restype = ctypes.c_int
+    if hasattr(lib, "asmie_grammar_cache_load_file"):
+        lib.asmie_grammar_cache_load_file.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieTokenizer),
+            ctypes.c_char_p,
+        ]
+        lib.asmie_grammar_cache_load_file.restype = ctypes.c_int
+    if hasattr(lib, "asmie_grammar_filter_logits_fast"):
+        lib.asmie_grammar_filter_logits_fast.argtypes = [
+            ctypes.POINTER(_CAsmieGrammar),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+        ]
+        lib.asmie_grammar_filter_logits_fast.restype = ctypes.c_int
+    if hasattr(lib, "asmie_grammar_ff_tokens"):
+        lib.asmie_grammar_ff_tokens.argtypes = [
+            ctypes.POINTER(_CAsmieGrammar),
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        lib.asmie_grammar_ff_tokens.restype = ctypes.c_int
+    if hasattr(lib, "asmie_ctx_set_grammar_cache"):
+        lib.asmie_ctx_set_grammar_cache.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.c_void_p,
+        ]
+        lib.asmie_ctx_set_grammar_cache.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_radix_cfg_default"):
+        lib.asmie_radix_cfg_default.argtypes = []
+        lib.asmie_radix_cfg_default.restype = _CAsmieRadixCfg
+    if hasattr(lib, "asmie_radix_cache_create"):
+        lib.asmie_radix_cache_create.argtypes = [
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(_CAsmieRadixCfg),
+        ]
+        lib.asmie_radix_cache_create.restype = ctypes.c_int
+    if hasattr(lib, "asmie_radix_cache_destroy"):
+        lib.asmie_radix_cache_destroy.argtypes = [ctypes.c_void_p]
+        lib.asmie_radix_cache_destroy.restype = None
+    if hasattr(lib, "asmie_radix_cache_clear"):
+        lib.asmie_radix_cache_clear.argtypes = [ctypes.c_void_p]
+        lib.asmie_radix_cache_clear.restype = None
+    if hasattr(lib, "asmie_radix_cache_insert"):
+        lib.asmie_radix_cache_insert.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+        ]
+        lib.asmie_radix_cache_insert.restype = ctypes.c_int
+    if hasattr(lib, "asmie_radix_cache_longest_match"):
+        lib.asmie_radix_cache_longest_match.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.asmie_radix_cache_longest_match.restype = ctypes.c_size_t
+    if hasattr(lib, "asmie_radix_cache_restore"):
+        lib.asmie_radix_cache_restore.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        lib.asmie_radix_cache_restore.restype = ctypes.c_int
+    if hasattr(lib, "asmie_radix_cache_stats"):
+        lib.asmie_radix_cache_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_CAsmieRadixStats),
+        ]
+        lib.asmie_radix_cache_stats.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_spec_tree_cfg_default"):
+        lib.asmie_spec_tree_cfg_default.argtypes = []
+        lib.asmie_spec_tree_cfg_default.restype = _CAsmieSpecTreeCfg
+    if hasattr(lib, "asmie_generate_speculative_tree"):
+        lib.asmie_generate_speculative_tree.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CAsmieSpecTreeCfg),
+            ctypes.POINTER(_CAsmieSamplerConfig),
+            _ASMIE_TOKEN_CB,
+            ctypes.c_void_p,
+            ctypes.POINTER(_CAsmieSpecStats),
+        ]
+        lib.asmie_generate_speculative_tree.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_adaptive_kv_cfg_default"):
+        lib.asmie_adaptive_kv_cfg_default.argtypes = []
+        lib.asmie_adaptive_kv_cfg_default.restype = _CAsmieAdaptiveKvCfg
+    if hasattr(lib, "asmie_ctx_set_adaptive_kv"):
+        lib.asmie_ctx_set_adaptive_kv.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(_CAsmieAdaptiveKvCfg),
+        ]
+        lib.asmie_ctx_set_adaptive_kv.restype = ctypes.c_int
+    if hasattr(lib, "asmie_turboquant_packed_bytes_nbits"):
+        lib.asmie_turboquant_packed_bytes_nbits.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_packed_bytes_nbits.restype = ctypes.c_uint32
+    if hasattr(lib, "asmie_turboquant_pack_nbits"):
+        lib.asmie_turboquant_pack_nbits.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_pack_nbits.restype = ctypes.c_int
+    if hasattr(lib, "asmie_turboquant_dot_nbits"):
+        lib.asmie_turboquant_dot_nbits.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_dot_nbits.restype = ctypes.c_int
+    if hasattr(lib, "asmie_turboquant_unpack_nbits"):
+        lib.asmie_turboquant_unpack_nbits.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_uint8),
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+        ]
+        lib.asmie_turboquant_unpack_nbits.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_sampler_ext_default"):
+        lib.asmie_sampler_ext_default.argtypes = []
+        lib.asmie_sampler_ext_default.restype = _CAsmieSamplerExt
+    if hasattr(lib, "asmie_sampler_apply_ext"):
+        lib.asmie_sampler_apply_ext.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_uint32,
+            ctypes.POINTER(_CAsmieSamplerExt),
+            ctypes.POINTER(ctypes.c_uint64),
+        ]
+        lib.asmie_sampler_apply_ext.restype = ctypes.c_int
+    if hasattr(lib, "asmie_ctx_set_sampler_ext"):
+        lib.asmie_ctx_set_sampler_ext.argtypes = [
+            ctypes.POINTER(_CAsmieCtx),
+            ctypes.POINTER(_CAsmieSamplerExt),
+        ]
+        lib.asmie_ctx_set_sampler_ext.restype = ctypes.c_int
+
+    if hasattr(lib, "asmie_repack_bytes_required"):
+        lib.asmie_repack_bytes_required.argtypes = [
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.asmie_repack_bytes_required.restype = ctypes.c_size_t
+    if hasattr(lib, "asmie_repack_weights"):
+        lib.asmie_repack_weights.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.asmie_repack_weights.restype = ctypes.c_int
+    if hasattr(lib, "asmie_gemv_repacked"):
+        lib.asmie_gemv_repacked.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_int,
+        ]
+        lib.asmie_gemv_repacked.restype = ctypes.c_int
+    if hasattr(lib, "asmie_gemm_tiled_mxfp4_f32"):
+        lib.asmie_gemm_tiled_mxfp4_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.asmie_gemm_tiled_mxfp4_f32.restype = ctypes.c_int
+    if hasattr(lib, "asmie_gemm_tiled_q4_k_q8_k"):
+        lib.asmie_gemm_tiled_q4_k_q8_k.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        lib.asmie_gemm_tiled_q4_k_q8_k.restype = ctypes.c_int
+    if hasattr(lib, "asmie_flash_attn_v2_f32"):
+        lib.asmie_flash_attn_v2_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_void_p,
+            ctypes.POINTER(_CAsmieFa2Params),
+        ]
+        lib.asmie_flash_attn_v2_f32.restype = ctypes.c_int
+    if hasattr(lib, "asmie_accel_backend_name"):
+        lib.asmie_accel_backend_name.argtypes = []
+        lib.asmie_accel_backend_name.restype = ctypes.c_char_p
 
     # Forward & Generation
     lib.asmie_eval_token.argtypes = [
@@ -2195,6 +2659,8 @@ class AsmieContext:
         zeroize_on_free: bool = False,
         profile: bool = False,
         turboquant_kv: bool = False,
+        adaptive_turboquant: bool = False,
+        repack_weights: bool = False,
         speculative: Union[int, str] = SPEC_NONE,
         spec_draft_k: int = 4,
         spec_exit_layer: int = 0,
@@ -2223,6 +2689,10 @@ class AsmieContext:
             ctx_flags |= CTX_FLAG_PROFILE
         if turboquant_kv:
             ctx_flags |= CTX_FLAG_TURBOQUANT_KV
+        if adaptive_turboquant:
+            ctx_flags |= CTX_FLAG_ADAPTIVE_TURBOQUANT | CTX_FLAG_TURBOQUANT_KV
+        if repack_weights:
+            ctx_flags |= CTX_FLAG_REPACK_WEIGHTS
         params.flags = ctx_flags
         params.spec.mode = _resolve_spec(speculative)
         params.spec.draft_k = int(spec_draft_k)
@@ -2634,6 +3104,105 @@ class AsmieContext:
         if cb_error:
             raise cb_error[0]
         _check(self._lib, st, "asmie_generate_speculative_ngram")
+        stats = SpecStats(
+            total_drafted=int(c_stats.total_drafted),
+            total_accepted=int(c_stats.total_accepted),
+            verify_steps=int(c_stats.verify_steps),
+            total_generated=int(c_stats.total_generated),
+            elapsed_ns=int(c_stats.elapsed_ns),
+        )
+        return (emitted, stats)
+
+    # ---- v0.5.0 Acceleration Context Attachments ----
+
+    def set_tok_index(self, tok_index: Optional["AsmieTokIndex"]) -> None:
+        self._ensure_open()
+        ptr = tok_index._ptr if tok_index is not None else None
+        st = self._lib.asmie_ctx_set_tok_index(self._ctx_ptr, ptr)
+        _check(self._lib, st, "asmie_ctx_set_tok_index")
+        self._attached_tok_index = tok_index
+
+    def set_grammar_cache(self, cache: Optional["AsmieGrammarCache"]) -> None:
+        self._ensure_open()
+        ptr = cache._ptr if cache is not None else None
+        st = self._lib.asmie_ctx_set_grammar_cache(self._ctx_ptr, ptr)
+        _check(self._lib, st, "asmie_ctx_set_grammar_cache")
+        self._attached_grammar_cache = cache
+
+    def set_adaptive_kv(self, cfg: Optional["AdaptiveKvConfig"]) -> None:
+        self._ensure_open()
+        if cfg is None:
+            st = self._lib.asmie_ctx_set_adaptive_kv(self._ctx_ptr, None)
+        else:
+            c_cfg = cfg.to_c()
+            st = self._lib.asmie_ctx_set_adaptive_kv(self._ctx_ptr, ctypes.byref(c_cfg))
+        _check(self._lib, st, "asmie_ctx_set_adaptive_kv")
+
+    def set_sampler_ext(self, ext: Optional["SamplerExt"]) -> None:
+        self._ensure_open()
+        if ext is None:
+            st = self._lib.asmie_ctx_set_sampler_ext(self._ctx_ptr, None)
+        else:
+            c_ext = ext.to_c()
+            st = self._lib.asmie_ctx_set_sampler_ext(self._ctx_ptr, ctypes.byref(c_ext))
+        _check(self._lib, st, "asmie_ctx_set_sampler_ext")
+
+    def generate_speculative_tree(
+        self,
+        prompt_tokens: Sequence[int],
+        *,
+        max_tokens: int = 64,
+        cfg: Optional["SpecTreeConfig"] = None,
+        temperature: float = 0.0,
+        seed: int = 42,
+        on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
+    ) -> Tuple[List[int], SpecStats]:
+        self._ensure_open()
+        n_prompt = len(prompt_tokens)
+        in_arr = (
+            (ctypes.c_int32 * n_prompt)(*(int(t) for t in prompt_tokens))
+            if n_prompt > 0
+            else (ctypes.c_int32 * 1)(0)
+        )
+        emitted: List[int] = []
+        cb_error: List[BaseException] = []
+
+        @_ASMIE_TOKEN_CB
+        def _cb(token_id: int, piece_ptr: int, piece_len: int, _uctx: int) -> int:
+            try:
+                emitted.append(int(token_id))
+                if on_token is not None:
+                    raw_b = (
+                        ctypes.string_at(piece_ptr, piece_len)
+                        if piece_ptr and piece_len > 0
+                        else b""
+                    )
+                    if on_token(int(token_id), raw_b.decode("utf-8", errors="replace")) is False:
+                        return 1
+                return 0
+            except BaseException as exc:
+                cb_error.append(exc)
+                return 1
+
+        tcfg = cfg.to_c() if cfg is not None else self._lib.asmie_spec_tree_cfg_default()
+        gp = self._lib.asmie_gen_default_params()
+        gp.sampler.temperature = float(temperature)
+        gp.sampler.seed = int(seed)
+        c_stats = _CAsmieSpecStats()
+        st = self._lib.asmie_generate_speculative_tree(
+            self._ctx_ptr,
+            in_arr,
+            n_prompt,
+            int(max_tokens),
+            ctypes.byref(tcfg),
+            ctypes.byref(gp.sampler),
+            _cb,
+            None,
+            ctypes.byref(c_stats),
+        )
+        if cb_error:
+            raise cb_error[0]
+        _check(self._lib, st, "asmie_generate_speculative_tree")
         stats = SpecStats(
             total_drafted=int(c_stats.total_drafted),
             total_accepted=int(c_stats.total_accepted),
@@ -3179,6 +3748,507 @@ def linear_project(
     )
     _check(c, st, "asmie_linear_project_f32")
     return [float(out_arr[i]) for i in range(int(n_tokens) * int(out_dim))]
+
+
+# ============================================================================
+# 8. ASMIE v0.5.0 Acceleration SDK Wrappers (ASMIE_0.5)
+# ============================================================================
+
+
+@dataclasses.dataclass(frozen=True)
+class RadixStats:
+    active_entries: int
+    used_bytes: int
+    hits: int
+    misses: int
+    evictions: int
+    tokens_saved: int
+
+
+@dataclasses.dataclass
+class SpecTreeConfig:
+    flags: int = SPEC_TREE_FLAG_USE_SAM | SPEC_TREE_FLAG_USE_TREE
+    max_draft_nodes: int = 8
+    max_branch_width: int = 2
+    min_match_len: int = 2
+    draft_exit_layer: int = 0
+
+    def to_c(self) -> _CAsmieSpecTreeCfg:
+        c = _CAsmieSpecTreeCfg()
+        c.struct_size = ctypes.sizeof(_CAsmieSpecTreeCfg)
+        c.flags = int(self.flags)
+        c.max_draft_nodes = int(self.max_draft_nodes)
+        c.max_branch_width = int(self.max_branch_width)
+        c.min_match_len = int(self.min_match_len)
+        c.draft_exit_layer = int(self.draft_exit_layer)
+        return c
+
+
+@dataclasses.dataclass
+class AdaptiveKvConfig:
+    flags: int = ADAPTIVE_KV_FLAG_QJL_RESIDUAL | ADAPTIVE_KV_FLAG_H2O_EVICT
+    sink_tokens: int = 4
+    recent_tokens: int = 64
+    heavy_hitter_k: int = 64
+    sink_bits: int = 4
+    mid_bits: int = 3
+    tail_bits: int = 2
+    h2o_decay: float = 0.99
+
+    def to_c(self) -> _CAsmieAdaptiveKvCfg:
+        c = _CAsmieAdaptiveKvCfg()
+        c.struct_size = ctypes.sizeof(_CAsmieAdaptiveKvCfg)
+        c.flags = int(self.flags)
+        c.sink_tokens = int(self.sink_tokens)
+        c.recent_tokens = int(self.recent_tokens)
+        c.heavy_hitter_k = int(self.heavy_hitter_k)
+        c.sink_bits = int(self.sink_bits)
+        c.mid_bits = int(self.mid_bits)
+        c.tail_bits = int(self.tail_bits)
+        c.reserved0 = 0
+        c.h2o_decay = float(self.h2o_decay)
+        return c
+
+
+@dataclasses.dataclass
+class SamplerExt:
+    flags: int = 0
+    top_nsigma: float = 0.0
+    dry_multiplier: float = 0.0
+    dry_base: float = 1.75
+    dry_allowed_length: int = 2
+    dry_penalty_last_n: int = 0
+    xtc_probability: float = 0.0
+    xtc_threshold: float = 0.1
+    dynatemp_range: float = 0.0
+    dynatemp_exponent: float = 1.0
+    mirostat_tau: float = 5.0
+    mirostat_eta: float = 0.1
+    mirostat_mu: float = 10.0
+    dola_early_layer: int = 0
+    dola_alpha: float = 0.1
+    dola_beta: float = 0.5
+
+    def to_c(self) -> _CAsmieSamplerExt:
+        c = _CAsmieSamplerExt()
+        c.struct_size = ctypes.sizeof(_CAsmieSamplerExt)
+        c.flags = int(self.flags)
+        c.top_nsigma = float(self.top_nsigma)
+        c.dry_multiplier = float(self.dry_multiplier)
+        c.dry_base = float(self.dry_base)
+        c.dry_allowed_length = int(self.dry_allowed_length)
+        c.dry_penalty_last_n = int(self.dry_penalty_last_n)
+        c.xtc_probability = float(self.xtc_probability)
+        c.xtc_threshold = float(self.xtc_threshold)
+        c.dynatemp_range = float(self.dynatemp_range)
+        c.dynatemp_exponent = float(self.dynatemp_exponent)
+        c.mirostat_tau = float(self.mirostat_tau)
+        c.mirostat_eta = float(self.mirostat_eta)
+        c.mirostat_mu = float(self.mirostat_mu)
+        c.dola_early_layer = int(self.dola_early_layer)
+        c.dola_alpha = float(self.dola_alpha)
+        c.dola_beta = float(self.dola_beta)
+        return c
+
+
+def accel_backend_name(lib: Optional[ctypes.CDLL] = None) -> str:
+    """Return active v0.5.0 acceleration backend label (e.g. 'x86_64-avx2-v5')."""
+    c = lib or load_library()
+    if not hasattr(c, "asmie_accel_backend_name"):
+        return "v0.4-compat"
+    raw = c.asmie_accel_backend_name()
+    return raw.decode("utf-8", errors="replace") if raw else "unknown"
+
+
+def turboquant_packed_bytes_nbits(
+    d: int, bits: int = 3, flags: int = 0, lib: Optional[ctypes.CDLL] = None
+) -> int:
+    c = lib or load_library()
+    return int(c.asmie_turboquant_packed_bytes_nbits(int(d), int(bits), int(flags)))
+
+
+def turboquant_pack_nbits(
+    src_rotated: Sequence[float],
+    bits: int = 3,
+    flags: int = 0,
+    lib: Optional[ctypes.CDLL] = None,
+) -> bytes:
+    c = lib or load_library()
+    d = len(src_rotated)
+    need = int(c.asmie_turboquant_packed_bytes_nbits(d, int(bits), int(flags)))
+    if need == 0:
+        raise AsmieError(ERR_INVALID_ARG, "Invalid turboquant_pack_nbits parameters")
+    src = (ctypes.c_float * d)(*(float(v) for v in src_rotated))
+    dst = (ctypes.c_uint8 * need)()
+    st = c.asmie_turboquant_pack_nbits(dst, src, d, int(bits), int(flags))
+    _check(c, st, "asmie_turboquant_pack_nbits")
+    return bytes(dst)
+
+
+def turboquant_dot_nbits(
+    q_rotated: Sequence[float],
+    k_packed: Union[bytes, bytearray, memoryview],
+    bits: int = 3,
+    flags: int = 0,
+    lib: Optional[ctypes.CDLL] = None,
+) -> float:
+    c = lib or load_library()
+    d = len(q_rotated)
+    raw = bytes(k_packed)
+    q_arr = (ctypes.c_float * d)(*(float(v) for v in q_rotated))
+    k_arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    out = ctypes.c_float(0.0)
+    st = c.asmie_turboquant_dot_nbits(ctypes.byref(out), q_arr, k_arr, d, int(bits), int(flags))
+    _check(c, st, "asmie_turboquant_dot_nbits")
+    return float(out.value)
+
+
+def turboquant_unpack_nbits(
+    src_packed: Union[bytes, bytearray, memoryview],
+    d: int,
+    bits: int = 3,
+    flags: int = 0,
+    lib: Optional[ctypes.CDLL] = None,
+) -> List[float]:
+    c = lib or load_library()
+    raw = bytes(src_packed)
+    s_arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    dst = (ctypes.c_float * int(d))()
+    st = c.asmie_turboquant_unpack_nbits(dst, s_arr, int(d), int(bits), int(flags))
+    _check(c, st, "asmie_turboquant_unpack_nbits")
+    return [float(dst[i]) for i in range(int(d))]
+
+
+def repack_bytes_required(
+    src_dtype: int, m: int, k: int, layout: int = REPACK_AUTO, lib: Optional[ctypes.CDLL] = None
+) -> int:
+    c = lib or load_library()
+    return int(c.asmie_repack_bytes_required(int(src_dtype), int(m), int(k), int(layout)))
+
+
+def repack_weights(
+    src: Union[bytes, bytearray, memoryview],
+    src_dtype: int,
+    m: int,
+    k: int,
+    layout: int = REPACK_AUTO,
+    lib: Optional[ctypes.CDLL] = None,
+) -> bytes:
+    c = lib or load_library()
+    need = int(c.asmie_repack_bytes_required(int(src_dtype), int(m), int(k), int(layout)))
+    if need == 0:
+        raise AsmieError(ERR_UNSUPPORTED, "Unsupported repack layout/dtype")
+    raw = bytes(src)
+    s_arr = (ctypes.c_uint8 * len(raw)).from_buffer_copy(raw)
+    dst = (ctypes.c_uint8 * need)()
+    st = c.asmie_repack_weights(dst, need, s_arr, int(src_dtype), int(m), int(k), int(layout))
+    _check(c, st, "asmie_repack_weights")
+    return bytes(dst)
+
+
+def gemv_repacked(
+    w_repacked: Union[bytes, bytearray, memoryview],
+    x_quant: Union[bytes, bytearray, memoryview],
+    m: int,
+    k: int,
+    layout: int,
+    lib: Optional[ctypes.CDLL] = None,
+) -> List[float]:
+    c = lib or load_library()
+    wr = bytes(w_repacked)
+    xq = bytes(x_quant)
+    w_arr = (ctypes.c_uint8 * len(wr)).from_buffer_copy(wr)
+    x_arr = (ctypes.c_uint8 * len(xq)).from_buffer_copy(xq)
+    y_arr = (ctypes.c_float * int(m))()
+    st = c.asmie_gemv_repacked(y_arr, w_arr, x_arr, int(m), int(k), int(layout))
+    _check(c, st, "asmie_gemv_repacked")
+    return [float(y_arr[i]) for i in range(int(m))]
+
+
+def sampler_apply_ext(
+    logits: Sequence[float],
+    ext: SamplerExt,
+    *,
+    recent_tokens: Sequence[int] = (),
+    rng_state: int = 0x517CC1B727220A95,
+    lib: Optional[ctypes.CDLL] = None,
+) -> Tuple[List[float], int]:
+    c = lib or load_library()
+    v = len(logits)
+    l_arr = (ctypes.c_float * v)(*(float(x) for x in logits))
+    n_rec = len(recent_tokens)
+    r_arr = (ctypes.c_int32 * n_rec)(*(int(t) for t in recent_tokens)) if n_rec > 0 else None
+    c_ext = ext.to_c()
+    c_rng = ctypes.c_uint64(int(rng_state) & 0xFFFFFFFFFFFFFFFF)
+    st = c.asmie_sampler_apply_ext(l_arr, v, r_arr, n_rec, ctypes.byref(c_ext), ctypes.byref(c_rng))
+    _check(c, st, "asmie_sampler_apply_ext")
+    ext.mirostat_mu = float(c_ext.mirostat_mu)
+    return ([float(l_arr[i]) for i in range(v)], int(c_rng.value))
+
+
+class AsmieTokIndex:
+    """O(1) Hash/Trie 151K-vocab fast tokenizer index (zero hot-path malloc)."""
+
+    def __init__(self, model: AsmieModel) -> None:
+        self._model = model
+        self._lib = model._lib
+        self._ptr = ctypes.c_void_p()
+        self._closed = True
+        st = self._lib.asmie_tok_index_create(
+            ctypes.byref(self._ptr), ctypes.byref(model._model.tokenizer)
+        )
+        _check(self._lib, st, "asmie_tok_index_create")
+        self._closed = False
+
+    def __enter__(self) -> "AsmieTokIndex":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not getattr(self, "_closed", True):
+            if self._ptr:
+                self._lib.asmie_tok_index_destroy(self._ptr)
+                self._ptr = ctypes.c_void_p()
+            self._closed = True
+
+    def tokenize(self, text: str, *, add_bos: bool = True) -> List[int]:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieTokIndex is closed")
+        raw = text.encode("utf-8")
+        cap = max(64, len(raw) + 16)
+        for _ in range(4):
+            out = (ctypes.c_int32 * cap)()
+            cnt = ctypes.c_size_t(0)
+            st = self._lib.asmie_tokenize_indexed(
+                self._ptr, raw, len(raw), out, cap, ctypes.byref(cnt), bool(add_bos)
+            )
+            if st == OK:
+                return [int(out[i]) for i in range(cnt.value)]
+            if st not in (ERR_BOUNDS, ERR_OOM):
+                _check(self._lib, st, "asmie_tokenize_indexed")
+            cap = max(cap * 2, int(cnt.value) + 16)
+        raise AsmieError(ERR_BOUNDS, "asmie_tokenize_indexed exceeded output capacity")
+
+    def detokenize_batch(self, token_ids: Sequence[int]) -> str:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieTokIndex is closed")
+        n = len(token_ids)
+        if n == 0:
+            return ""
+        arr = (ctypes.c_int32 * n)(*(int(t) for t in token_ids))
+        cap = max(256, n * 16)
+        for _ in range(4):
+            buf = ctypes.create_string_buffer(cap)
+            out_len = ctypes.c_size_t(0)
+            st = self._lib.asmie_detokenize_batch(
+                self._ptr, arr, n, buf, cap, ctypes.byref(out_len)
+            )
+            if st == OK:
+                return buf.raw[: out_len.value].decode("utf-8", errors="replace")
+            if st != ERR_BOUNDS:
+                _check(self._lib, st, "asmie_detokenize_batch")
+            cap = max(cap * 2, int(out_len.value) + 64)
+        raise AsmieError(ERR_BOUNDS, "asmie_detokenize_batch exceeded buffer capacity")
+
+
+class AsmieGrammarCache:
+    """Precomputed 151K-vocab bitset grammar cache (JSON, ENUM, JSON Schema, GBNF)."""
+
+    def __init__(
+        self,
+        model: AsmieModel,
+        *,
+        mode: int = GRAMMAR_JSON,
+        enum_choices: Optional[Sequence[str]] = None,
+        _raw_ptr: Optional[ctypes.c_void_p] = None,
+    ) -> None:
+        self._model = model
+        self._lib = model._lib
+        self._ptr = ctypes.c_void_p()
+        self._closed = True
+        if _raw_ptr is not None:
+            self._ptr = _raw_ptr
+            self._closed = False
+            return
+        if enum_choices is not None:
+            enc = [s.encode("utf-8") for s in enum_choices]
+            arr = (ctypes.c_char_p * len(enc))(*enc)
+            st = self._lib.asmie_grammar_cache_create(
+                ctypes.byref(self._ptr),
+                ctypes.byref(model._model.tokenizer),
+                int(mode),
+                arr,
+                len(enc),
+            )
+        else:
+            st = self._lib.asmie_grammar_cache_create(
+                ctypes.byref(self._ptr),
+                ctypes.byref(model._model.tokenizer),
+                int(mode),
+                None,
+                0,
+            )
+        _check(self._lib, st, "asmie_grammar_cache_create")
+        self._closed = False
+
+    @classmethod
+    def from_spec(cls, model: AsmieModel, kind: int, spec_text: str) -> "AsmieGrammarCache":
+        raw = spec_text.encode("utf-8")
+        ptr = ctypes.c_void_p()
+        st = model._lib.asmie_grammar_cache_create_spec(
+            ctypes.byref(ptr),
+            ctypes.byref(model._model.tokenizer),
+            int(kind),
+            raw,
+            len(raw),
+        )
+        _check(model._lib, st, "asmie_grammar_cache_create_spec")
+        return cls(model, _raw_ptr=ptr)
+
+    @classmethod
+    def load_file(cls, model: AsmieModel, path: Union[str, os.PathLike]) -> "AsmieGrammarCache":
+        ptr = ctypes.c_void_p()
+        st = model._lib.asmie_grammar_cache_load_file(
+            ctypes.byref(ptr),
+            ctypes.byref(model._model.tokenizer),
+            os.fsencode(str(path)),
+        )
+        _check(model._lib, st, "asmie_grammar_cache_load_file")
+        return cls(model, _raw_ptr=ptr)
+
+    def __enter__(self) -> "AsmieGrammarCache":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not getattr(self, "_closed", True):
+            if self._ptr:
+                self._lib.asmie_grammar_cache_destroy(self._ptr)
+                self._ptr = ctypes.c_void_p()
+            self._closed = True
+
+    def save_file(self, path: Union[str, os.PathLike]) -> None:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieGrammarCache is closed")
+        st = self._lib.asmie_grammar_cache_save_file(self._ptr, os.fsencode(str(path)))
+        _check(self._lib, st, "asmie_grammar_cache_save_file")
+
+    def ff_tokens(self, grammar: AsmieGrammar, max_tokens: int = 16) -> List[int]:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieGrammarCache is closed")
+        out = (ctypes.c_int32 * int(max_tokens))()
+        cnt = ctypes.c_uint32(0)
+        st = self._lib.asmie_grammar_ff_tokens(
+            ctypes.byref(grammar._grammar), self._ptr, out, int(max_tokens), ctypes.byref(cnt)
+        )
+        _check(self._lib, st, "asmie_grammar_ff_tokens")
+        return [int(out[i]) for i in range(cnt.value)]
+
+
+class AsmieRadixCache:
+    """Native Token-ID Radix Prefix Cache (zero Python copy, LRU + byte cap)."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = 64,
+        max_bytes: int = 256 * 1024 * 1024,
+        min_prefix_len: int = 16,
+        lib_path: Optional[Union[str, os.PathLike]] = None,
+    ) -> None:
+        self._lib = load_library(lib_path)
+        self._ptr = ctypes.c_void_p()
+        self._closed = True
+        cfg = self._lib.asmie_radix_cfg_default()
+        cfg.max_entries = int(max_entries)
+        cfg.max_bytes = int(max_bytes)
+        cfg.min_prefix_len = int(min_prefix_len)
+        st = self._lib.asmie_radix_cache_create(ctypes.byref(self._ptr), ctypes.byref(cfg))
+        _check(self._lib, st, "asmie_radix_cache_create")
+        self._closed = False
+
+    def __enter__(self) -> "AsmieRadixCache":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        if not getattr(self, "_closed", True):
+            if self._ptr:
+                self._lib.asmie_radix_cache_destroy(self._ptr)
+                self._ptr = ctypes.c_void_p()
+            self._closed = True
+
+    def clear(self) -> None:
+        if not self._closed:
+            self._lib.asmie_radix_cache_clear(self._ptr)
+
+    def insert(self, ctx: AsmieContext, tokens: Sequence[int]) -> None:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieRadixCache is closed")
+        ctx._ensure_open()
+        arr = (ctypes.c_int32 * len(tokens))(*(int(t) for t in tokens))
+        st = self._lib.asmie_radix_cache_insert(self._ptr, ctx._ctx_ptr, arr, len(tokens))
+        _check(self._lib, st, "asmie_radix_cache_insert")
+
+    def longest_match(self, tokens: Sequence[int]) -> Tuple[int, int]:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieRadixCache is closed")
+        arr = (ctypes.c_int32 * len(tokens))(*(int(t) for t in tokens))
+        mid = ctypes.c_uint64(0)
+        n = int(self._lib.asmie_radix_cache_longest_match(self._ptr, arr, len(tokens), ctypes.byref(mid)))
+        return (n, int(mid.value))
+
+    def restore(self, ctx: AsmieContext, tokens: Sequence[int]) -> int:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieRadixCache is closed")
+        ctx._ensure_open()
+        arr = (ctypes.c_int32 * len(tokens))(*(int(t) for t in tokens))
+        matched = ctypes.c_size_t(0)
+        st = self._lib.asmie_radix_cache_restore(
+            self._ptr, ctx._ctx_ptr, arr, len(tokens), ctypes.byref(matched)
+        )
+        _check(self._lib, st, "asmie_radix_cache_restore")
+        return int(matched.value)
+
+    def stats(self) -> RadixStats:
+        if self._closed:
+            raise AsmieError(ERR_STATE, "AsmieRadixCache is closed")
+        c_st = _CAsmieRadixStats()
+        c_st.struct_size = ctypes.sizeof(_CAsmieRadixStats)
+        st = self._lib.asmie_radix_cache_stats(self._ptr, ctypes.byref(c_st))
+        _check(self._lib, st, "asmie_radix_cache_stats")
+        return RadixStats(
+            active_entries=int(c_st.active_entries),
+            used_bytes=int(c_st.used_bytes),
+            hits=int(c_st.hits),
+            misses=int(c_st.misses),
+            evictions=int(c_st.evictions),
+            tokens_saved=int(c_st.tokens_saved),
+        )
 
 
 def generate(

@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if ASMIE_OS_WINDOWS
 #  include <fcntl.h>
 #  include <io.h>
@@ -38,6 +39,9 @@
 #  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <unistd.h>
+#  if defined(__APPLE__)
+#    include <sys/sysctl.h>
+#  endif
 #endif
 
 /* Sane CLI abuse-prevention limits */
@@ -123,6 +127,9 @@ static const char *arch_name(asmie_arch_type_t arch) {
 }
 
 static const char *kv_type_label(const asmie_ctx_params_t *cparams) {
+    if (cparams && (cparams->flags & ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT) != 0U) {
+        return "adaptive-tq";
+    }
     if (cparams && (cparams->flags & ASMIE_CTX_FLAG_TURBOQUANT_KV) != 0U) {
         return "turboquant";
     }
@@ -325,6 +332,9 @@ static void print_usage(const char *prog) {
         "ASMIE v%s - Pure Cross-Platform Assembly LLM Inference Engine\n"
         "\n"
         "Usage: %s [options]\n"
+        "       %s bench [--json] [--suite <all|roofline|gemm|gemv|quant|attn|tokenizer|grammar|spec|radix|kv|e2e>]\n"
+        "                [--quick] [--runs N] [--threads T] [--isa <tier>] [--model <path>]\n"
+        "                [--baseline <file.json>] [--max-regression <pct>]\n"
         "\n"
         "Model, Format & Integrity Options:\n"
         "  -m, --model <path>            Model file (.asmie, .gguf, .safetensors, .onnx, .bin)\n"
@@ -339,6 +349,7 @@ static void print_usage(const char *prog) {
         "  --host-features               Print detected host CPU/ISA capabilities and exit\n"
         "  --embed                       Emit L2-normalized prompt embedding vector (text or --json)\n"
         "  --nano-bench                  Run built-in ASMIE-NANO (<2 KB SRAM) integer benchmark\n"
+        "  --bench                       Alias for 'bench' subcommand (asmie-bench-v2 suite)\n"
         "  --json                        Emit strict machine-readable JSON on stdout\n"
         "\n"
         "Generation, Sampling & Constrained Decoding Options:\n"
@@ -348,14 +359,28 @@ static void print_usage(const char *prog) {
         "  --top-k <N>                   Top-K cutoff; 0 = disabled (default: 40)\n"
         "  --top-p <float>               Top-P nucleus threshold (default: 0.9)\n"
         "  --min-p <float>               Min-P threshold (default: 0.05)\n"
+        "  --top-nsigma <float>          Top-NSigma statistical logit cutoff (0 = off)\n"
+        "  --dry-mult <float>            DRY sequence repetition multiplier (0 = off)\n"
+        "  --dry-base <float>            DRY exponential base (default: 1.75)\n"
+        "  --xtc-prob <float>            XTC exclude-top-choices probability in [0,1] (0 = off)\n"
+        "  --xtc-thresh <float>          XTC probability threshold in (0,0.5] (default: 0.1)\n"
+        "  --dynatemp <float>            DynaTemp entropy-adaptive +/- range (0 = off)\n"
+        "  --mirostat-tau <float>        Mirostat v2 target surprise tau (0 = off)\n"
+        "  --dola                        Enable DoLa premature-layer contrastive decoding\n"
         "  --repeat-penalty <float>      Repetition penalty (default: 1.1)\n"
         "  --seed <u64>                  Deterministic PRNG seed (default: 42)\n"
         "  --json-mode                   Enforce strict zero-malloc RFC 8259 JSON grammar FSM\n"
-        "\n"
-        "Hardware, Security, Profiling & Receipt Options:\n"
-        "  -t, --threads <N>             Worker thread count; 0 = auto (default: 0)\n"
+        "\n",
+        ASMIE_VERSION_STRING, prog, prog);
+    fprintf(stderr,
+        "Hardware, Acceleration, Security, Profiling & Receipt Options:\n"
+        "  -t, --threads <N>             Worker thread count; 0 = auto physical cores (default: 0)\n"
         "  --isa <tier>                  Force ISA (fail-closed): auto|portable|sse2|avx2|avx512|neon|i8mm|sve2|armv7|rvv|wasm\n"
-        "  --kv-type <type>              KV cache format: f32|f16|i8|q8_0|q4_0|turboquant (alias: --kv-dtype)\n"
+        "  --kv-type <type>              KV cache: f32|f16|i8|q8_0|q4_0|turboquant|adaptive-tq (alias: --kv-dtype)\n"
+        "  --repack                      Enable online interleaved weight repacking for decode GEMV\n"
+        "  --adaptive-kv                 Enable adaptive mixed-bit TurboQuant + QJL + H2O KV cache\n"
+        "  --fast-tok                    Enable O(1) hash/trie fast tokenizer index on context\n"
+        "  --fa2                         Enable FlashAttention-2 GQA tiled attention path\n"
         "  --sink-len <N>                StreamingLLM pinned attention-sink tokens (default: 0)\n"
         "  --ring-cap <N>                Total KV cache sequence capacity (default: model max)\n"
         "  --lora <path>                 Attach zero-malloc runtime .asml LoRA adapter\n"
@@ -363,9 +388,10 @@ static void print_usage(const char *prog) {
         "  --prefix-save <path>          Save Radix Prefix KV + recurrent state snapshot (ASPX)\n"
         "  --prefix-load <path>          Restore Radix Prefix KV + recurrent state snapshot (ASPX)\n"
         "  --spec-ngram                  Use training-free N-gram/suffix speculative decoding\n"
+        "  --spec-tree                   Use O(1) SAM 16-node tree-verified speculative decoding\n"
         "  --speculative <mode>          Speculative decoding: off|ngram|layerskip|draft (default: off)\n"
         "  --draft-model <path>          External draft model path (for --speculative draft)\n"
-        "  --draft-k <N>                 Speculative draft tokens per step (default: 4)\n"
+        "  --draft-k <N>                 Speculative draft tokens/nodes per step (default: 4)\n"
         "  --draft-layer <N>             LayerSkip early-exit layer index (default: auto)\n"
         "  --no-fused                    Disable fused RMSNorm+Q8_0 & Gate+Up SwiGLU paths\n"
         "  --sandbox                     Apply irreversible OS sandbox after model load\n"
@@ -376,8 +402,7 @@ static void print_usage(const char *prog) {
         "  -v, --version                 Print version and exit\n"
         "  -h, --help                    Show this help message\n"
         "\n"
-        "Exit codes: 0 = ok, 1 = runtime/verify/ISA/sandbox error, 2 = CLI usage error\n",
-        ASMIE_VERSION_STRING, prog);
+        "Exit codes: 0 = ok, 1 = runtime/verify/ISA/sandbox error, 2 = CLI usage error\n");
 }
 
 static int parse_isa_flag(const char *s, uint64_t *mask_out) {
@@ -530,12 +555,24 @@ static int require_next_arg(int argc, char **argv, int *idx, const char *opt, co
 }
 
 static int parse_kv_dtype(const char *s, asmie_dtype_t *dt_out, uint32_t *flags_inout) {
-    if (strcmp(s, "turboquant") == 0 || strcmp(s, "tq3") == 0) {
+    if (strcmp(s, "adaptive-tq") == 0 || strcmp(s, "adaptive_tq") == 0) {
         *dt_out = ASMIE_DTYPE_U8;
-        if (flags_inout) *flags_inout |= ASMIE_CTX_FLAG_TURBOQUANT_KV;
+        if (flags_inout) {
+            *flags_inout |= (ASMIE_CTX_FLAG_TURBOQUANT_KV | ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT);
+        }
         return 1;
     }
-    if (flags_inout) *flags_inout &= ~ASMIE_CTX_FLAG_TURBOQUANT_KV;
+    if (strcmp(s, "turboquant") == 0 || strcmp(s, "tq3") == 0) {
+        *dt_out = ASMIE_DTYPE_U8;
+        if (flags_inout) {
+            *flags_inout &= ~ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT;
+            *flags_inout |= ASMIE_CTX_FLAG_TURBOQUANT_KV;
+        }
+        return 1;
+    }
+    if (flags_inout) {
+        *flags_inout &= ~(ASMIE_CTX_FLAG_TURBOQUANT_KV | ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT);
+    }
     if (strcmp(s, "f32") == 0)  { *dt_out = ASMIE_DTYPE_F32;  return 1; }
     if (strcmp(s, "f16") == 0)  { *dt_out = ASMIE_DTYPE_F16;  return 1; }
     if (strcmp(s, "i8") == 0)   { *dt_out = ASMIE_DTYPE_I8;   return 1; }
@@ -1209,10 +1246,1860 @@ static asmie_status_t cli_tokenize_prompt(const asmie_ctx_t *ctx,
 }
 
 /* ============================================================================
+ * 5b. First-Class `asmie-cli bench` Subcommand (`asmie-bench-v2` JSON Schema)
+ * ============================================================================ */
+
+#define CLI_BENCH_MAX_RUNS   64U
+#define CLI_BENCH_MAX_ROWS   64U
+#define CLI_BENCH_SUITE_ROOFLINE  (UINT32_C(1) << 0)
+#define CLI_BENCH_SUITE_GEMM      (UINT32_C(1) << 1)
+#define CLI_BENCH_SUITE_GEMV      (UINT32_C(1) << 2)
+#define CLI_BENCH_SUITE_QUANT     (UINT32_C(1) << 3)
+#define CLI_BENCH_SUITE_ATTN      (UINT32_C(1) << 4)
+#define CLI_BENCH_SUITE_TOKENIZER (UINT32_C(1) << 5)
+#define CLI_BENCH_SUITE_GRAMMAR   (UINT32_C(1) << 6)
+#define CLI_BENCH_SUITE_SPEC      (UINT32_C(1) << 7)
+#define CLI_BENCH_SUITE_RADIX     (UINT32_C(1) << 8)
+#define CLI_BENCH_SUITE_KV        (UINT32_C(1) << 9)
+#define CLI_BENCH_SUITE_E2E       (UINT32_C(1) << 10)
+#define CLI_BENCH_SUITE_ALL       UINT32_C(0x7FF)
+
+typedef struct cli_bench_stats_s {
+    double cold;
+    double median;
+    double p95;
+    double iqr;
+    double ci95_low;
+    double ci95_high;
+} cli_bench_stats_t;
+
+typedef struct cli_bench_row_s {
+    char              name[64];
+    char              category[24];
+    char              isa[40];
+    uint32_t          threads;
+    char              shape[48];
+    char              unit[16];
+    cli_bench_stats_t stats;
+    int               higher_is_better;
+    double            aux_value;
+    char              aux_unit[16];
+    double            roofline_pct;
+    char              roofline_kind[16];
+    uint32_t          hotpath_mallocs;
+    uint32_t          output_hash;
+} cli_bench_row_t;
+
+typedef struct cli_bench_cmp_s {
+    char     name[64];
+    uint32_t threads;
+    double   cur_med;
+    double   base_med;
+    double   speedup;
+    int      regressed;
+} cli_bench_cmp_t;
+
+typedef struct cli_bench_state_s {
+    cli_bench_row_t rows[CLI_BENCH_MAX_ROWS];
+    uint32_t        n_rows;
+    cli_bench_cmp_t cmps[CLI_BENCH_MAX_ROWS];
+    uint32_t        n_cmps;
+    double          stream_1t_gbps;
+    double          stream_mt_gbps;
+    double          fma_1t_gflops;
+    double          fma_mt_gflops;
+    double          vnni_mt_gops;
+} cli_bench_state_t;
+
+static void *cli_aligned_alloc(size_t align, size_t bytes) {
+    if (align < sizeof(void *)) align = sizeof(void *);
+    if (bytes == 0U) bytes = 1U;
+    size_t extra = align - 1U + sizeof(void *);
+    if (bytes > (~(size_t)0U) - extra) {
+        return NULL;
+    }
+    void *raw = malloc(bytes + extra);
+    if (!raw) {
+        return NULL;
+    }
+    uintptr_t addr = (uintptr_t)raw + sizeof(void *);
+    uintptr_t aligned = (addr + (uintptr_t)(align - 1U)) & ~(uintptr_t)(align - 1U);
+    ((void **)aligned)[-1] = raw;
+    return (void *)aligned;
+}
+
+static void cli_aligned_free(void *ptr) {
+    if (ptr) {
+        free(((void **)ptr)[-1]);
+    }
+}
+
+static uint32_t cli_detect_physical_cores(uint32_t logical_cores) {
+    uint32_t fallback = (logical_cores > 0U) ? logical_cores : 1U;
+#if defined(__APPLE__)
+    {
+        int32_t pcores = 0;
+        size_t  plen   = sizeof(pcores);
+        if (sysctlbyname("hw.physicalcpu", &pcores, &plen, NULL, 0) == 0 && pcores > 0) {
+            return (uint32_t)pcores;
+        }
+    }
+#elif defined(__linux__)
+    {
+        uint32_t keys[512];
+        uint32_t n_keys = 0U;
+        uint32_t cpu;
+        uint32_t limit = (logical_cores > 0U && logical_cores <= 512U) ? logical_cores : 128U;
+        for (cpu = 0U; cpu < limit; cpu++) {
+            char  path[128];
+            FILE *fp;
+            long  cid = -1;
+            long  pid = 0;
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/cpu%u/topology/core_id", cpu);
+            fp = fopen(path, "r");
+            if (!fp) {
+                continue;
+            }
+            if (fscanf(fp, "%ld", &cid) != 1) {
+                cid = -1;
+            }
+            fclose(fp);
+            if (cid < 0) {
+                continue;
+            }
+            snprintf(path, sizeof(path),
+                     "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", cpu);
+            fp = fopen(path, "r");
+            if (fp) {
+                if (fscanf(fp, "%ld", &pid) != 1) {
+                    pid = 0;
+                }
+                fclose(fp);
+            }
+            uint32_t key = (((uint32_t)(pid & 0xFFFF)) << 16) | ((uint32_t)(cid & 0xFFFF));
+            uint32_t k;
+            int      seen = 0;
+            for (k = 0U; k < n_keys; k++) {
+                if (keys[k] == key) {
+                    seen = 1;
+                    break;
+                }
+            }
+            if (!seen && n_keys < 512U) {
+                keys[n_keys++] = key;
+            }
+        }
+        if (n_keys > 0U) {
+            return n_keys;
+        }
+    }
+#endif
+    return fallback;
+}
+
+static void cli_detect_cpu_model(const asmie_cpu_info_t *ci, char *out, size_t cap) {
+    const char *fallback = (ci && ci->arch_name[0]) ? ci->arch_name : "generic";
+    snprintf(out, cap, "%s", fallback);
+#if defined(__APPLE__)
+    {
+        size_t len = cap;
+        if (sysctlbyname("machdep.cpu.brand_string", out, &len, NULL, 0) == 0 && out[0] != '\0') {
+            out[cap - 1U] = '\0';
+            return;
+        }
+    }
+#elif defined(__linux__)
+    {
+        FILE *fp = fopen("/proc/cpuinfo", "r");
+        if (fp) {
+            char line[256];
+            while (fgets(line, (int)sizeof(line), fp)) {
+                if (strncmp(line, "model name", 10U) == 0 ||
+                    strncmp(line, "Model", 5U) == 0) {
+                    const char *colon = strchr(line, ':');
+                    if (colon) {
+                        colon++;
+                        while (*colon == ' ' || *colon == '\t') colon++;
+                        size_t n = strlen(colon);
+                        while (n > 0U && (colon[n - 1U] == '\n' || colon[n - 1U] == '\r' ||
+                                          colon[n - 1U] == ' ')) {
+                            n--;
+                        }
+                        if (n > 0U) {
+                            if (n >= cap) n = cap - 1U;
+                            memcpy(out, colon, n);
+                            out[n] = '\0';
+                            fclose(fp);
+                            return;
+                        }
+                    }
+                }
+            }
+            fclose(fp);
+        }
+    }
+#endif
+}
+
+static void cli_detect_governor(char *out, size_t cap) {
+    snprintf(out, cap, "unknown");
+#if defined(__linux__)
+    {
+        FILE *fp = fopen("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "r");
+        if (fp) {
+            char buf[64];
+            if (fgets(buf, (int)sizeof(buf), fp)) {
+                size_t n = strlen(buf);
+                while (n > 0U && (buf[n - 1U] == '\n' || buf[n - 1U] == '\r' || buf[n - 1U] == ' ')) {
+                    n--;
+                }
+                if (n > 0U) {
+                    if (n >= cap) n = cap - 1U;
+                    memcpy(out, buf, n);
+                    out[n] = '\0';
+                }
+            }
+            fclose(fp);
+        }
+    }
+#endif
+}
+
+static void cli_utc_timestamp(char *out, size_t cap) {
+    time_t now = time(NULL);
+    struct tm tm_buf;
+    struct tm *tm_p = NULL;
+#if ASMIE_OS_WINDOWS
+    if (gmtime_s(&tm_buf, &now) == 0) {
+        tm_p = &tm_buf;
+    }
+#else
+    tm_p = gmtime_r(&now, &tm_buf);
+#endif
+    if (tm_p) {
+        (void)strftime(out, cap, "%Y-%m-%dT%H:%M:%SZ", tm_p);
+    } else {
+        snprintf(out, cap, "1970-01-01T00:00:00Z");
+    }
+}
+
+static int cli_cmp_double(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da < db) ? -1 : ((da > db) ? 1 : 0);
+}
+
+static double cli_sorted_quantile(const double *sorted, uint32_t n, double q) {
+    if (n == 0U) return 0.0;
+    if (n == 1U) return sorted[0];
+    double pos = q * (double)(n - 1U);
+    uint32_t lo = (uint32_t)pos;
+    uint32_t hi = (lo + 1U < n) ? (lo + 1U) : lo;
+    double frac = pos - (double)lo;
+    return sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+}
+
+static void cli_bench_compute_stats(double cold, const double *samples,
+                                    uint32_t n, cli_bench_stats_t *out) {
+    double s[CLI_BENCH_MAX_RUNS];
+    if (n == 0U) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    if (n > CLI_BENCH_MAX_RUNS) n = CLI_BENCH_MAX_RUNS;
+    memcpy(s, samples, (size_t)n * sizeof(double));
+    qsort(s, n, sizeof(double), cli_cmp_double);
+
+    out->cold   = isfinite(cold) ? cold : 0.0;
+    out->median = cli_sorted_quantile(s, n, 0.50);
+    out->p95    = cli_sorted_quantile(s, n, 0.95);
+    out->iqr    = cli_sorted_quantile(s, n, 0.75) - cli_sorted_quantile(s, n, 0.25);
+
+    /* Deterministic 200-resample bootstrap 95% CI (seed=0x517CC1B727220A95) */
+    if (n == 1U) {
+        out->ci95_low  = s[0];
+        out->ci95_high = s[0];
+        return;
+    }
+    uint64_t rng = UINT64_C(0x517CC1B727220A95);
+    double   boot_med[200];
+    double   draw[CLI_BENCH_MAX_RUNS];
+    memset(draw, 0, sizeof(draw));
+    uint32_t b;
+    for (b = 0U; b < 200U; b++) {
+        uint32_t j;
+        for (j = 0U; j < n; j++) {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            uint64_t r = rng * UINT64_C(0x2545F4914F6CDD1D);
+            draw[j] = samples[(uint32_t)(r % (uint64_t)n)];
+        }
+        qsort(draw, n, sizeof(double), cli_cmp_double);
+        boot_med[b] = cli_sorted_quantile(draw, n, 0.50);
+    }
+    qsort(boot_med, 200U, sizeof(double), cli_cmp_double);
+    out->ci95_low  = cli_sorted_quantile(boot_med, 200U, 0.025);
+    out->ci95_high = cli_sorted_quantile(boot_med, 200U, 0.975);
+}
+
+static uint32_t cli_bench_hash_f32(const float *v, size_t n) {
+    uint32_t h = UINT32_C(2166136261);
+    size_t i;
+    for (i = 0U; i < n; i++) {
+        double d = isfinite(v[i]) ? ((double)v[i] * 10000.0) : 0.0;
+        int32_t q = (int32_t)((d >= 0.0) ? floor(d + 0.5) : ceil(d - 0.5));
+        uint32_t u = (uint32_t)q;
+        h ^= (u & 0xFFU);         h *= UINT32_C(16777619);
+        h ^= ((u >> 8) & 0xFFU);  h *= UINT32_C(16777619);
+        h ^= ((u >> 16) & 0xFFU); h *= UINT32_C(16777619);
+        h ^= ((u >> 24) & 0xFFU); h *= UINT32_C(16777619);
+    }
+    return h;
+}
+
+static uint32_t cli_bench_hash_i32(const int32_t *v, size_t n) {
+    uint32_t h = UINT32_C(2166136261);
+    size_t i;
+    for (i = 0U; i < n; i++) {
+        uint32_t u = (uint32_t)v[i];
+        h ^= (u & 0xFFU);         h *= UINT32_C(16777619);
+        h ^= ((u >> 8) & 0xFFU);  h *= UINT32_C(16777619);
+        h ^= ((u >> 16) & 0xFFU); h *= UINT32_C(16777619);
+        h ^= ((u >> 24) & 0xFFU); h *= UINT32_C(16777619);
+    }
+    return h;
+}
+
+static float cli_bench_rng_f32(uint64_t *state, float lo, float hi) {
+    uint64_t x = *state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    float u = (float)((x * UINT64_C(0x2545F4914F6CDD1D)) >> 40) * (1.0f / 16777216.0f);
+    return lo + u * (hi - lo);
+}
+
+static void cli_bench_record(cli_bench_state_t *bs,
+                             const char *name, const char *category,
+                             const char *isa, uint32_t threads,
+                             const char *shape, const char *unit,
+                             const cli_bench_stats_t *st,
+                             int higher_is_better,
+                             double aux_val, const char *aux_unit,
+                             double roof_pct, const char *roof_kind,
+                             uint32_t hotpath_mallocs, uint32_t hash) {
+    if (bs->n_rows >= CLI_BENCH_MAX_ROWS) {
+        return;
+    }
+    cli_bench_row_t *r = &bs->rows[bs->n_rows++];
+    memset(r, 0, sizeof(*r));
+    snprintf(r->name, sizeof(r->name), "%s", name);
+    snprintf(r->category, sizeof(r->category), "%s", category);
+    snprintf(r->isa, sizeof(r->isa), "%s", isa ? isa : "portable-c99");
+    r->threads = threads;
+    snprintf(r->shape, sizeof(r->shape), "%s", shape ? shape : "");
+    snprintf(r->unit, sizeof(r->unit), "%s", unit ? unit : "");
+    r->stats            = *st;
+    r->higher_is_better = higher_is_better ? 1 : 0;
+    r->aux_value        = isfinite(aux_val) ? aux_val : 0.0;
+    snprintf(r->aux_unit, sizeof(r->aux_unit), "%s", aux_unit ? aux_unit : "");
+    r->roofline_pct     = isfinite(roof_pct) ? roof_pct : 0.0;
+    snprintf(r->roofline_kind, sizeof(r->roofline_kind), "%s", roof_kind ? roof_kind : "");
+    r->hotpath_mallocs  = hotpath_mallocs;
+    r->output_hash      = hash;
+}
+
+/* Roofline parallel jobs */
+typedef struct cli_stream_job_s {
+    double       *a;
+    const double *b;
+    const double *c;
+    double        scalar;
+} cli_stream_job_t;
+
+static void cli_stream_worker(uint32_t tid, uint32_t nt, size_t start, size_t end, void *u) {
+    ASMIE_UNUSED(tid); ASMIE_UNUSED(nt);
+    cli_stream_job_t *j = (cli_stream_job_t *)u;
+    size_t i;
+    for (i = start; i < end; i++) {
+        j->a[i] = j->b[i] + j->scalar * j->c[i];
+    }
+}
+
+typedef struct cli_fma_job_s {
+    uint64_t iters;
+    float    sinks[64];
+} cli_fma_job_t;
+
+static void cli_fma_worker(uint32_t tid, uint32_t nt, size_t start, size_t end, void *u) {
+    ASMIE_UNUSED(nt);
+    cli_fma_job_t *j = (cli_fma_job_t *)u;
+    float a0 = 1.0001f, a1 = 1.0002f, a2 = 1.0003f, a3 = 1.0004f;
+    float a4 = 1.0005f, a5 = 1.0006f, a6 = 1.0007f, a7 = 1.0008f;
+    const float b = 0.999999f, c = 0.000001f;
+    size_t s;
+    for (s = start; s < end; s++) {
+        uint64_t it;
+        for (it = 0U; it < j->iters; it++) {
+            a0 = a0 * b + c; a1 = a1 * b + c; a2 = a2 * b + c; a3 = a3 * b + c;
+            a4 = a4 * b + c; a5 = a5 * b + c; a6 = a6 * b + c; a7 = a7 * b + c;
+        }
+    }
+    if (tid < 64U) {
+        j->sinks[tid] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
+    }
+}
+
+/* Minimal synthetic in-memory transformer for self-contained spec/radix/e2e benches */
+typedef struct cli_synth_model_s {
+    asmie_model_t model;
+    void         *allocs[128];
+    uint32_t      n_allocs;
+} cli_synth_model_t;
+
+static void *cli_sm_alloc(cli_synth_model_t *sm, size_t bytes) {
+    void *p = cli_aligned_alloc(64U, bytes);
+    if (p) {
+        memset(p, 0, bytes);
+        if (sm->n_allocs < 128U) {
+            sm->allocs[sm->n_allocs++] = p;
+        }
+    }
+    return p;
+}
+
+static void cli_sm_free(cli_synth_model_t *sm) {
+    uint32_t i;
+    for (i = 0U; i < sm->n_allocs; i++) {
+        cli_aligned_free(sm->allocs[i]);
+    }
+    memset(sm, 0, sizeof(*sm));
+}
+
+static asmie_tensor_t cli_sm_1d(cli_synth_model_t *sm, uint32_t n) {
+    asmie_tensor_t t;
+    memset(&t, 0, sizeof(t));
+    t.dtype = ASMIE_DTYPE_F32;
+    t.n_dims = 1U;
+    t.ne[0] = n;
+    t.nb[0] = sizeof(float);
+    float *p = (float *)cli_sm_alloc(sm, (size_t)n * sizeof(float));
+    if (p) {
+        uint32_t i;
+        for (i = 0U; i < n; i++) p[i] = 1.0f;
+    }
+    t.data = p;
+    t.io_bytes = (uint64_t)n * sizeof(float);
+    return t;
+}
+
+static asmie_tensor_t cli_sm_2d_q4(cli_synth_model_t *sm, asmie_dtype_t dt,
+                                   uint32_t M, uint32_t K, uint64_t *rng) {
+    asmie_tensor_t t;
+    memset(&t, 0, sizeof(t));
+    t.dtype  = dt;
+    t.n_dims = 2U;
+    t.ne[0]  = K;
+    t.ne[1]  = M;
+    if (dt == ASMIE_DTYPE_F32) {
+        size_t bytes = (size_t)M * (size_t)K * sizeof(float);
+        float *p = (float *)cli_sm_alloc(sm, bytes);
+        if (p) {
+            size_t i;
+            for (i = 0U; i < (size_t)M * (size_t)K; i++) {
+                p[i] = cli_bench_rng_f32(rng, -0.04f, 0.04f);
+            }
+        }
+        t.nb[0] = sizeof(float);
+        t.nb[1] = (uint64_t)K * sizeof(float);
+        t.data  = p;
+        t.io_bytes = bytes;
+    } else {
+        size_t rb    = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_0, K);
+        size_t bytes = (size_t)M * rb;
+        uint8_t *p   = (uint8_t *)cli_sm_alloc(sm, bytes);
+        if (p) {
+            uint16_t d16 = asmie_f32_to_f16(0.015f);
+            size_t nb = (size_t)M * ((size_t)K / ASMIE_QK_Q4_0);
+            size_t i;
+            for (i = 0U; i < nb; i++) {
+                asmie_block_q4_0_t *blk = ((asmie_block_q4_0_t *)p) + i;
+                blk->d = d16;
+                uint32_t j;
+                for (j = 0U; j < 16U; j++) {
+                    blk->qs[j] = (uint8_t)(0x5A ^ ((i + j) & 0x3FU));
+                }
+            }
+        }
+        t.nb[0] = sizeof(asmie_block_q4_0_t);
+        t.nb[1] = (uint64_t)rb;
+        t.data  = p;
+        t.io_bytes = bytes;
+    }
+    return t;
+}
+
+static int cli_sm_build(cli_synth_model_t *sm, asmie_dtype_t wdt,
+                        uint32_t n_layers, uint32_t H, uint32_t FFN,
+                        uint32_t nh, uint32_t nkvh, uint32_t vocab,
+                        uint32_t max_seq) {
+    uint64_t rng = UINT64_C(0xA51E0500C0FFEE11);
+    memset(sm, 0, sizeof(*sm));
+    asmie_model_config_t *c = &sm->model.cfg;
+    c->arch              = ASMIE_ARCH_LLAMA;
+    c->norm_type         = ASMIE_NORM_RMS;
+    c->act_type          = ASMIE_ACT_SWIGLU;
+    c->rope_mode         = ASMIE_ROPE_LLAMA;
+    c->weight_dtype      = wdt;
+    c->vocab_size        = vocab;
+    c->hidden_size       = H;
+    c->intermediate_size = FFN;
+    c->n_layers          = n_layers;
+    c->n_heads           = nh;
+    c->n_kv_heads        = nkvh;
+    c->head_dim          = H / nh;
+    c->v_head_dim        = H / nh;
+    c->max_seq_len       = max_seq;
+    c->rope_dim          = H / nh;
+    c->rope_freq_base    = 10000.0f;
+    c->rope_freq_scale   = 1.0f;
+    c->norm_eps          = 1e-5f;
+
+    sm->model.tok_emb    = cli_sm_2d_q4(sm, ASMIE_DTYPE_F32, vocab, H, &rng);
+    sm->model.out_norm_w = cli_sm_1d(sm, H);
+    sm->model.lm_head    = cli_sm_2d_q4(sm, wdt, vocab, H, &rng);
+    sm->model.layers     = (asmie_layer_weights_t *)cli_sm_alloc(
+        sm, (size_t)n_layers * sizeof(asmie_layer_weights_t));
+    if (!sm->model.tok_emb.data || !sm->model.out_norm_w.data ||
+        !sm->model.lm_head.data || !sm->model.layers) {
+        cli_sm_free(sm);
+        return 0;
+    }
+
+    uint32_t l;
+    for (l = 0U; l < n_layers; l++) {
+        asmie_layer_weights_t *lw = &sm->model.layers[l];
+        lw->type        = ASMIE_LAYER_DENSE_ATTN;
+        lw->attn_norm_w = cli_sm_1d(sm, H);
+        lw->ffn_norm_w  = cli_sm_1d(sm, H);
+        lw->wq          = cli_sm_2d_q4(sm, wdt, nh * c->head_dim, H, &rng);
+        lw->wk          = cli_sm_2d_q4(sm, wdt, nkvh * c->head_dim, H, &rng);
+        lw->wv          = cli_sm_2d_q4(sm, wdt, nkvh * c->head_dim, H, &rng);
+        lw->wo          = cli_sm_2d_q4(sm, wdt, H, nh * c->head_dim, &rng);
+        lw->w_gate      = cli_sm_2d_q4(sm, wdt, FFN, H, &rng);
+        lw->w_up        = cli_sm_2d_q4(sm, wdt, FFN, H, &rng);
+        lw->w_down      = cli_sm_2d_q4(sm, wdt, H, FFN, &rng);
+        if (!lw->wq.data || !lw->wk.data || !lw->wv.data || !lw->wo.data ||
+            !lw->w_gate.data || !lw->w_up.data || !lw->w_down.data) {
+            cli_sm_free(sm);
+            return 0;
+        }
+    }
+    sm->model.tokenizer.eos_id = -1;
+    sm->model.tokenizer.bos_id = -1;
+    return 1;
+}
+
+typedef struct cli_bench_spec_sink_s {
+    int32_t  tokens[128];
+    uint32_t count;
+} cli_bench_spec_sink_t;
+
+static int cli_bench_spec_cb(int32_t tok_id, const char *piece, size_t piece_len, void *u) {
+    ASMIE_UNUSED(piece); ASMIE_UNUSED(piece_len);
+    cli_bench_spec_sink_t *s = (cli_bench_spec_sink_t *)u;
+    if (s->count < 128U) {
+        s->tokens[s->count++] = tok_id;
+    }
+    return 0;
+}
+
+/* Synthetic BPE tokenizer builder for zero-download tokenizer & grammar suites */
+typedef struct cli_synth_tok_s {
+    asmie_tokenizer_t tok;
+    char             *blob;
+    uint32_t         *offs;
+    uint16_t         *lens;
+    float            *scores;
+} cli_synth_tok_t;
+
+static void cli_st_free(cli_synth_tok_t *st) {
+    free(st->blob);
+    free(st->offs);
+    free(st->lens);
+    free(st->scores);
+    memset(st, 0, sizeof(*st));
+}
+
+static int cli_st_build(cli_synth_tok_t *st, uint32_t vocab_size) {
+    static const char *const k_common[] = {
+        "{", "}", "[", "]", ":", ",", "\"", " ", "\n", "true", "false", "null",
+        "\"", "{\"id\":", "\"name\":", "\"value\":", "\"ok\":", ", \"", "\": ",
+        "the", "and", "for", "with", "return", "const", "uint32_t", "float",
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "42", "100", "true,"
+    };
+    memset(st, 0, sizeof(*st));
+    size_t blob_cap = (size_t)vocab_size * 12U + 4096U;
+    st->blob   = (char *)malloc(blob_cap);
+    st->offs   = (uint32_t *)malloc((size_t)vocab_size * sizeof(uint32_t));
+    st->lens   = (uint16_t *)malloc((size_t)vocab_size * sizeof(uint16_t));
+    st->scores = (float *)malloc((size_t)vocab_size * sizeof(float));
+    if (!st->blob || !st->offs || !st->lens || !st->scores) {
+        cli_st_free(st);
+        return 0;
+    }
+
+    size_t   pos = 0U;
+    uint32_t id;
+    for (id = 0U; id < vocab_size; id++) {
+        char piece[32];
+        size_t plen = 0U;
+        if (id == 0U) {
+            memcpy(piece, "<bos>", 5U); plen = 5U;
+        } else if (id == 1U) {
+            memcpy(piece, "<eos>", 5U); plen = 5U;
+        } else if (id < 258U) {
+            piece[0] = (char)(uint8_t)(id - 2U);
+            plen = 1U;
+        } else if (id < 258U + (uint32_t)(sizeof(k_common) / sizeof(k_common[0]))) {
+            const char *s = k_common[id - 258U];
+            plen = strlen(s);
+            memcpy(piece, s, plen);
+        } else {
+            int n = snprintf(piece, sizeof(piece), "tok%u", id);
+            plen = (n > 0) ? (size_t)n : 1U;
+        }
+        if (pos + plen + 1U > blob_cap) {
+            plen = 1U;
+            piece[0] = 'x';
+        }
+        st->offs[id] = (uint32_t)pos;
+        st->lens[id] = (uint16_t)plen;
+        st->scores[id] = -(float)id * 1e-4f;
+        memcpy(st->blob + pos, piece, plen);
+        pos += plen;
+        st->blob[pos++] = '\0';
+    }
+
+    st->tok.type              = ASMIE_TOK_BPE;
+    st->tok.vocab_size        = vocab_size;
+    st->tok.bos_id            = 0;
+    st->tok.eos_id            = 1;
+    st->tok.pad_id            = -1;
+    st->tok.eot_id            = -1;
+    st->tok.string_blob       = st->blob;
+    st->tok.string_blob_bytes = (uint32_t)pos;
+    st->tok.token_offsets     = st->offs;
+    st->tok.token_lens        = st->lens;
+    st->tok.token_scores      = st->scores;
+    return 1;
+}
+
+/* Minimal JSON lookup for --baseline <file.json> comparisons */
+static int cli_json_extract_num(const char *obj, const char *end, const char *key, double *out) {
+    char pat[64];
+    snprintf(pat, sizeof(pat), "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p || p >= end) return 0;
+    p = strchr(p + strlen(pat), ':');
+    if (!p || p >= end) return 0;
+    p++;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    char *ep = NULL;
+    double v = strtod(p, &ep);
+    if (!ep || ep == p || !isfinite(v)) return 0;
+    *out = v;
+    return 1;
+}
+
+static int cli_bench_compare_baseline(cli_bench_state_t *bs,
+                                      const char *baseline_path,
+                                      double max_reg_pct) {
+    size_t blen = 0U;
+    uint8_t *raw = cli_read_file_all(baseline_path, (size_t)(16U * 1024U * 1024U), &blen);
+    if (!raw) {
+        fprintf(stderr, "Error: failed to read baseline JSON '%s'\n", baseline_path);
+        return 1;
+    }
+    char *txt = (char *)malloc(blen + 1U);
+    if (!txt) {
+        free(raw);
+        return 1;
+    }
+    memcpy(txt, raw, blen);
+    txt[blen] = '\0';
+    free(raw);
+
+    int any_regressed = 0;
+    double thresh = max_reg_pct / 100.0;
+    uint32_t i;
+    for (i = 0U; i < bs->n_rows && bs->n_cmps < CLI_BENCH_MAX_ROWS; i++) {
+        const cli_bench_row_t *r = &bs->rows[i];
+        char needle[96];
+        snprintf(needle, sizeof(needle), "\"name\": \"%s\"", r->name);
+        const char *hit = strstr(txt, needle);
+        if (!hit) {
+            snprintf(needle, sizeof(needle), "\"name\":\"%s\"", r->name);
+            hit = strstr(txt, needle);
+        }
+        if (!hit) {
+            continue;
+        }
+        const char *obj_end = strchr(hit, '}');
+        if (!obj_end) {
+            continue;
+        }
+        double base_med = 0.0, base_lo = 0.0, base_hi = 0.0;
+        if (!cli_json_extract_num(hit, obj_end, "median", &base_med) || !(base_med > 0.0)) {
+            continue;
+        }
+        if (!cli_json_extract_num(hit, obj_end, "ci95_low", &base_lo))  base_lo = base_med;
+        if (!cli_json_extract_num(hit, obj_end, "ci95_high", &base_hi)) base_hi = base_med;
+
+        double ratio = r->higher_is_better
+                           ? (r->stats.median / base_med)
+                           : ((r->stats.median > 0.0) ? (base_med / r->stats.median) : 1.0);
+        int reg = 0;
+        if (r->higher_is_better) {
+            if (r->stats.median < base_med * (1.0 - thresh) &&
+                r->stats.ci95_high < base_lo * (1.0 - thresh)) {
+                reg = 1;
+            }
+        } else {
+            if (r->stats.median > base_med * (1.0 + thresh) &&
+                r->stats.ci95_low > base_hi * (1.0 + thresh)) {
+                reg = 1;
+            }
+        }
+        cli_bench_cmp_t *cmp = &bs->cmps[bs->n_cmps++];
+        size_t nlen = strlen(r->name);
+        if (nlen >= sizeof(cmp->name)) {
+            nlen = sizeof(cmp->name) - 1U;
+        }
+        memcpy(cmp->name, r->name, nlen);
+        cmp->name[nlen] = '\0';
+        cmp->threads   = r->threads;
+        cmp->cur_med   = r->stats.median;
+        cmp->base_med  = base_med;
+        cmp->speedup   = isfinite(ratio) ? ratio : 1.0;
+        cmp->regressed = reg;
+        if (reg) {
+            any_regressed = 1;
+        }
+    }
+    free(txt);
+    return any_regressed ? 1 : 0;
+}
+
+static int parse_bench_suite(const char *s, uint32_t *mask_out) {
+    if (strcmp(s, "all") == 0)       { *mask_out = CLI_BENCH_SUITE_ALL;       return 1; }
+    if (strcmp(s, "roofline") == 0)  { *mask_out = CLI_BENCH_SUITE_ROOFLINE;  return 1; }
+    if (strcmp(s, "gemm") == 0)      { *mask_out = CLI_BENCH_SUITE_GEMM;      return 1; }
+    if (strcmp(s, "gemv") == 0)      { *mask_out = CLI_BENCH_SUITE_GEMV;      return 1; }
+    if (strcmp(s, "quant") == 0)     { *mask_out = CLI_BENCH_SUITE_QUANT;     return 1; }
+    if (strcmp(s, "attn") == 0)      { *mask_out = CLI_BENCH_SUITE_ATTN;      return 1; }
+    if (strcmp(s, "tokenizer") == 0) { *mask_out = CLI_BENCH_SUITE_TOKENIZER; return 1; }
+    if (strcmp(s, "grammar") == 0)   { *mask_out = CLI_BENCH_SUITE_GRAMMAR;   return 1; }
+    if (strcmp(s, "spec") == 0)      { *mask_out = CLI_BENCH_SUITE_SPEC;      return 1; }
+    if (strcmp(s, "radix") == 0)     { *mask_out = CLI_BENCH_SUITE_RADIX;     return 1; }
+    if (strcmp(s, "kv") == 0)        { *mask_out = CLI_BENCH_SUITE_KV;        return 1; }
+    if (strcmp(s, "e2e") == 0)       { *mask_out = CLI_BENCH_SUITE_E2E;       return 1; }
+    return 0;
+}
+
+static void print_bench_usage(const char *prog) {
+    fprintf(stderr,
+        "Usage: %s bench [options]\n"
+        "\n"
+        "Options:\n"
+        "  --json                        Emit strict asmie-bench-v2 JSON to stdout\n"
+        "  --suite <name>                all|roofline|gemm|gemv|quant|attn|tokenizer|grammar|spec|radix|kv|e2e\n"
+        "  --quick                       Compact fast CI subset (< 15 s)\n"
+        "  --runs <N>                    Warm statistical runs per benchmark (1..64, default 5 / 3 quick)\n"
+        "  -t, --threads <T>             Worker thread count (0 = auto physical cores)\n"
+        "  --isa <tier>                  Force ISA tier (fail-closed)\n"
+        "  -m, --model <path>            Optional real model for e2e suite\n"
+        "  --baseline <file.json>        Compare against baseline asmie-bench-v2 JSON\n"
+        "  --max-regression <pct>        Fail exit 1 on CI-significant regression > pct (default 10.0)\n"
+        "  -h, --help                    Show this help message\n",
+        prog);
+}
+
+static int run_bench_mode(int argc, char **argv, int start_idx) {
+    int         json_output    = 0;
+    int         quick_mode     = 0;
+    uint32_t    suite_mask     = CLI_BENCH_SUITE_ALL;
+    uint32_t    n_runs         = 0U;
+    uint32_t    req_threads    = 0U;
+    uint64_t    isa_force_mask = 0U;
+    const char *model_path     = NULL;
+    const char *baseline_path  = NULL;
+    float       max_reg_pct    = 10.0f;
+
+    int i;
+    for (i = start_idx; i < argc; i++) {
+        const char *arg = argv[i];
+        const char *val = NULL;
+        if (strcmp(arg, "-h") == 0 || strcmp(arg, "--help") == 0) {
+            print_bench_usage(argv[0]);
+            return 0;
+        } else if (strcmp(arg, "--bench") == 0) {
+            continue;
+        } else if (strcmp(arg, "--json") == 0) {
+            json_output = 1;
+        } else if (strcmp(arg, "--quick") == 0) {
+            quick_mode = 1;
+        } else if (strcmp(arg, "--suite") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            if (!parse_bench_suite(val, &suite_mask)) {
+                fprintf(stderr, "Error: unknown --suite '%s'\n", val);
+                return 2;
+            }
+        } else if (strcmp(arg, "--runs") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &n_runs)) return 2;
+            if (n_runs < 1U || n_runs > CLI_BENCH_MAX_RUNS) {
+                fprintf(stderr, "Error: --runs (%u) must be in [1, %u]\n",
+                        n_runs, CLI_BENCH_MAX_RUNS);
+                return 2;
+            }
+        } else if (strcmp(arg, "-t") == 0 || strcmp(arg, "--threads") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_u32_arg(arg, val, &req_threads)) return 2;
+            if (req_threads > ASMIE_CLI_MAX_THREADS) {
+                fprintf(stderr, "Error: --threads (%u) exceeds limit (%u)\n",
+                        req_threads, ASMIE_CLI_MAX_THREADS);
+                return 2;
+            }
+        } else if (strcmp(arg, "--isa") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            if (!parse_isa_flag(val, &isa_force_mask)) {
+                fprintf(stderr, "Error: unknown --isa '%s'\n", val);
+                return 2;
+            }
+        } else if (strcmp(arg, "-m") == 0 || strcmp(arg, "--model") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            model_path = val;
+        } else if (strcmp(arg, "--baseline") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
+            baseline_path = val;
+        } else if (strcmp(arg, "--max-regression") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 100.0, 1, &max_reg_pct)) return 2;
+        } else {
+            fprintf(stderr, "Error: unrecognized bench option '%s'\n", arg);
+            print_bench_usage(argv[0]);
+            return 2;
+        }
+    }
+
+    if (n_runs == 0U) {
+        n_runs = quick_mode ? 3U : 5U;
+    }
+
+    asmie_cpu_info_t ci;
+    asmie_cpu_get_info(&ci);
+    asmie_kops_t kops;
+    if (!validate_and_init_isa(isa_force_mask, &kops, json_output)) {
+        return 1;
+    }
+
+    uint32_t phys_cores = cli_detect_physical_cores(ci.num_cores);
+    uint32_t bench_mt   = (req_threads > 0U) ? req_threads : phys_cores;
+    if (bench_mt == 0U) bench_mt = 1U;
+    if (bench_mt > 64U) bench_mt = 64U;
+
+    const char *isa_label = kops.backend_name ? kops.backend_name : "portable-c99";
+    const char *v5_label  = asmie_accel_backend_name();
+    if (!v5_label || v5_label[0] == '\0') v5_label = isa_label;
+
+    cli_bench_state_t *bs = (cli_bench_state_t *)calloc(1U, sizeof(cli_bench_state_t));
+    if (!bs) {
+        fprintf(stderr, "Error: out of memory allocating benchmark state\n");
+        return 1;
+    }
+
+    uint64_t rng = UINT64_C(0x517CC1B727220A95);
+    double   samples[CLI_BENCH_MAX_RUNS];
+
+    /* ---- 0. Roofline (STREAM Triad + Peak FMA) ---- */
+    if ((suite_mask & CLI_BENCH_SUITE_ROOFLINE) != 0U) {
+        asmie_threadpool_t *tp = (bench_mt > 1U) ? asmie_threadpool_create(bench_mt) : NULL;
+        const size_t N = quick_mode ? (size_t)524288U : (size_t)2097152U;
+        double *a = (double *)cli_aligned_alloc(64U, N * sizeof(double));
+        double *b = (double *)cli_aligned_alloc(64U, N * sizeof(double));
+        double *c = (double *)cli_aligned_alloc(64U, N * sizeof(double));
+        if (a && b && c) {
+            size_t k;
+            for (k = 0U; k < N; k++) { a[k] = 1.0; b[k] = 2.0; c[k] = 3.0; }
+            const double bytes1 = 3.0 * (double)N * (double)sizeof(double);
+            cli_stream_job_t sj;
+            sj.a = a; sj.b = b; sj.c = c; sj.scalar = 1.5;
+
+            int mt_pass;
+            for (mt_pass = 0; mt_pass <= (tp ? 1 : 0); mt_pass++) {
+                uint32_t th = mt_pass ? bench_mt : 1U;
+                asmie_threadpool_t *cur_tp = mt_pass ? tp : NULL;
+                uint64_t tc = asmie_time_ns();
+                asmie_parallel_for(cur_tp, N, 4096U, cli_stream_worker, &sj);
+                double cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+
+                uint32_t iters = quick_mode ? 2U : 4U;
+                uint32_t r;
+                for (r = 0U; r < n_runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    uint32_t it;
+                    for (it = 0U; it < iters; it++) {
+                        asmie_parallel_for(cur_tp, N, 4096U, cli_stream_worker, &sj);
+                    }
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                }
+                cli_bench_stats_t st;
+                cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                if (!mt_pass) bs->stream_1t_gbps = st.median;
+                else          bs->stream_mt_gbps = st.median;
+                float s_chk = (float)a[N - 1U];
+                char shape[48];
+                snprintf(shape, sizeof(shape), "N=%zu,MiB=%.1f", N, bytes1 / (1024.0 * 1024.0));
+                cli_bench_record(bs, mt_pass ? "stream_triad_mt" : "stream_triad_1t",
+                                 "roofline", "physical-hw", th, shape, "GB/s",
+                                 &st, 1, bytes1 / (1024.0 * 1024.0), "MiB",
+                                 100.0, "dram", 0U, cli_bench_hash_f32(&s_chk, 1U));
+            }
+            if (!tp) bs->stream_mt_gbps = bs->stream_1t_gbps;
+        }
+        cli_aligned_free(a);
+        cli_aligned_free(b);
+        cli_aligned_free(c);
+
+        {
+            cli_fma_job_t fj;
+            memset(&fj, 0, sizeof(fj));
+            fj.iters = quick_mode ? UINT64_C(300000) : UINT64_C(1000000);
+            int mt_pass;
+            for (mt_pass = 0; mt_pass <= (tp ? 1 : 0); mt_pass++) {
+                uint32_t th = mt_pass ? bench_mt : 1U;
+                asmie_threadpool_t *cur_tp = mt_pass ? tp : NULL;
+                const double flops1 = (double)th * (double)fj.iters * 16.0;
+                uint64_t tc = asmie_time_ns();
+                asmie_parallel_for(cur_tp, (size_t)th, 1U, cli_fma_worker, &fj);
+                double cold_gf = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                uint32_t r;
+                for (r = 0U; r < n_runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    asmie_parallel_for(cur_tp, (size_t)th, 1U, cli_fma_worker, &fj);
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    samples[r] = (flops1 / sec) * 1e-9;
+                }
+                cli_bench_stats_t st;
+                cli_bench_compute_stats(cold_gf, samples, n_runs, &st);
+                if (!mt_pass) bs->fma_1t_gflops = st.median;
+                else          bs->fma_mt_gflops = st.median;
+                cli_bench_record(bs, mt_pass ? "peak_fma_mt" : "peak_fma_1t",
+                                 "roofline", isa_label, th, "8xFMA", "GFLOP/s",
+                                 &st, 1, 0.0, "", 100.0, "compute", 0U,
+                                 cli_bench_hash_f32(fj.sinks, th));
+            }
+            if (!tp) bs->fma_mt_gflops = bs->fma_1t_gflops;
+        }
+        if (tp) asmie_threadpool_destroy(tp);
+    }
+
+    /* ---- 1. Prefill Tiled GEMM (F32, Q4_0, Q4_K, MXFP4) ---- */
+    if ((suite_mask & CLI_BENCH_SUITE_GEMM) != 0U) {
+        const uint32_t GM = quick_mode ? 32U : 64U;
+        const uint32_t GN = quick_mode ? 256U : 1024U;
+        const uint32_t GK = quick_mode ? 256U : 1024U;
+        size_t rb_q8  = asmie_dtype_row_bytes(ASMIE_DTYPE_Q8_0, GK);
+        size_t rb_q4  = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_0, GK);
+        size_t rb_q8k = asmie_dtype_row_bytes(ASMIE_DTYPE_Q8_K, GK);
+        size_t rb_q4k = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_K, GK);
+        size_t rb_mx  = asmie_dtype_row_bytes(ASMIE_DTYPE_MXFP4, GK);
+
+        float   *A    = (float *)cli_aligned_alloc(64U, (size_t)GM * GK * sizeof(float));
+        float   *B    = (float *)cli_aligned_alloc(64U, (size_t)GN * GK * sizeof(float));
+        float   *C    = (float *)cli_aligned_alloc(64U, (size_t)GM * GN * sizeof(float));
+        uint8_t *Aq8  = (uint8_t *)cli_aligned_alloc(64U, (size_t)GM * rb_q8);
+        uint8_t *Bq4  = (uint8_t *)cli_aligned_alloc(64U, (size_t)GN * rb_q4);
+        uint8_t *Aq8k = (uint8_t *)cli_aligned_alloc(64U, (size_t)GM * rb_q8k);
+        uint8_t *Bq4k = (uint8_t *)cli_aligned_alloc(64U, (size_t)GN * rb_q4k);
+        uint8_t *Bmx  = (uint8_t *)cli_aligned_alloc(64U, (size_t)GN * rb_mx);
+
+        if (A && B && C && Aq8 && Bq4 && Aq8k && Bq4k && Bmx) {
+            size_t k;
+            uint32_t r;
+            uint16_t d16 = asmie_f32_to_f16(0.02f);
+            for (k = 0U; k < (size_t)GM * GK; k++) A[k] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+            for (k = 0U; k < (size_t)GN * GK; k++) B[k] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+            for (r = 0U; r < GM; r++) {
+                kops.quantize_row_q8_0(Aq8 + (size_t)r * rb_q8, A + (size_t)r * GK, GK);
+                kops.quantize_row_q8_k(Aq8k + (size_t)r * rb_q8k, A + (size_t)r * GK, GK);
+            }
+            for (k = 0U; k < (size_t)GN * (GK / ASMIE_QK_Q4_0); k++) {
+                asmie_block_q4_0_t *blk = ((asmie_block_q4_0_t *)Bq4) + k;
+                blk->d = d16;
+                memset(blk->qs, (int)(0x5A ^ (k & 0x33U)), 16U);
+            }
+            for (k = 0U; k < (size_t)GN * (GK / ASMIE_QK_K); k++) {
+                asmie_block_q4_k_t *blk = ((asmie_block_q4_k_t *)Bq4k) + k;
+                blk->d = d16; blk->dmin = asmie_f32_to_f16(0.005f);
+                memset(blk->scales, 0x22, sizeof(blk->scales));
+                memset(blk->qs, 0x47, sizeof(blk->qs));
+            }
+            for (r = 0U; r < GN; r++) {
+                asmie_quantize_row_mxfp4(Bmx + (size_t)r * rb_mx, B + (size_t)r * GK, GK);
+            }
+
+            const double flops1 = 2.0 * (double)GM * (double)GN * (double)GK;
+            char shape[48];
+            snprintf(shape, sizeof(shape), "M=%u,N=%u,K=%u", GM, GN, GK);
+            int gkind;
+            for (gkind = 0; gkind < 4; gkind++) {
+                asmie_gemm_params_t gp;
+                memset(&gp, 0, sizeof(gp));
+                gp.m = GM; gp.n = GN; gp.k = GK;
+                gp.ldc_bytes = (uint64_t)GN * sizeof(float);
+                const char *gname = "gemm_tiled_f32";
+                if (gkind == 0) {
+                    gp.lda_bytes = (uint64_t)GK * sizeof(float);
+                    gp.ldb_bytes = (uint64_t)GK * sizeof(float);
+                    gp.dtype_a = ASMIE_DTYPE_F32; gp.dtype_b = ASMIE_DTYPE_F32;
+                } else if (gkind == 1) {
+                    gname = "gemm_tiled_q4_0_q8_0";
+                    gp.lda_bytes = rb_q8; gp.ldb_bytes = rb_q4;
+                    gp.dtype_a = ASMIE_DTYPE_Q8_0; gp.dtype_b = ASMIE_DTYPE_Q4_0;
+                } else if (gkind == 2) {
+                    gname = "gemm_tiled_q4_k_q8_k";
+                    gp.lda_bytes = rb_q8k; gp.ldb_bytes = rb_q4k;
+                    gp.dtype_a = ASMIE_DTYPE_Q8_K; gp.dtype_b = ASMIE_DTYPE_Q4_K;
+                } else {
+                    gname = "gemm_tiled_mxfp4_f32";
+                    gp.lda_bytes = (uint64_t)GK * sizeof(float); gp.ldb_bytes = rb_mx;
+                    gp.dtype_a = ASMIE_DTYPE_F32; gp.dtype_b = ASMIE_DTYPE_MXFP4;
+                }
+
+                uint64_t tc = asmie_time_ns();
+                if (gkind == 0)      kops.gemm_tiled_f32(C, A, B, &gp);
+                else if (gkind == 1) kops.gemm_tiled_q4_0_q8_0(C, Aq8, Bq4, &gp);
+                else if (gkind == 2) (void)asmie_gemm_tiled_q4_k_q8_k(C, Aq8k, Bq4k, &gp);
+                else                 (void)asmie_gemm_tiled_mxfp4_f32(C, A, Bmx, &gp);
+                double cold_gf = (flops1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+
+                uint32_t iters = quick_mode ? 4U : 6U;
+                for (r = 0U; r < n_runs; r++) {
+                    uint64_t t0 = asmie_time_ns();
+                    uint32_t it;
+                    for (it = 0U; it < iters; it++) {
+                        if (gkind == 0)      kops.gemm_tiled_f32(C, A, B, &gp);
+                        else if (gkind == 1) kops.gemm_tiled_q4_0_q8_0(C, Aq8, Bq4, &gp);
+                        else if (gkind == 2) (void)asmie_gemm_tiled_q4_k_q8_k(C, Aq8k, Bq4k, &gp);
+                        else                 (void)asmie_gemm_tiled_mxfp4_f32(C, A, Bmx, &gp);
+                    }
+                    double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                    samples[r] = (flops1 * (double)iters / sec) * 1e-9;
+                }
+                cli_bench_stats_t st;
+                cli_bench_compute_stats(cold_gf, samples, n_runs, &st);
+                double ms = (st.median > 0.0) ? ((flops1 / (st.median * 1e9)) * 1e3) : 0.0;
+                double pct = (bs->fma_1t_gflops > 0.0) ? (100.0 * st.median / bs->fma_1t_gflops) : 0.0;
+                cli_bench_record(bs, gname, "gemm", (gkind >= 2) ? v5_label : isa_label,
+                                 1U, shape, "GFLOP/s", &st, 1, ms, "ms",
+                                 pct, (bs->fma_1t_gflops > 0.0) ? "compute" : "",
+                                 0U, cli_bench_hash_f32(C, (size_t)GM * GN));
+            }
+        }
+        cli_aligned_free(A);   cli_aligned_free(B);    cli_aligned_free(C);
+        cli_aligned_free(Aq8); cli_aligned_free(Bq4);
+        cli_aligned_free(Aq8k); cli_aligned_free(Bq4k); cli_aligned_free(Bmx);
+    }
+
+    /* ---- 2 & 3. Decode GEMV + Quantized & Weight-Repacked GEMV ---- */
+    if ((suite_mask & (CLI_BENCH_SUITE_GEMV | CLI_BENCH_SUITE_QUANT)) != 0U) {
+        const size_t VM = quick_mode ? 1024U : 2048U;
+        const size_t VK = quick_mode ? 1024U : 2048U;
+        size_t rb_q8  = asmie_dtype_row_bytes(ASMIE_DTYPE_Q8_0, VK);
+        size_t rb_q4  = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_0, VK);
+        size_t rb_q8k = asmie_dtype_row_bytes(ASMIE_DTYPE_Q8_K, VK);
+        size_t rb_q4k = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_K, VK);
+        size_t rb_mx  = asmie_dtype_row_bytes(ASMIE_DTYPE_MXFP4, VK);
+
+        float   *x    = (float *)cli_aligned_alloc(64U, VK * sizeof(float));
+        float   *y    = (float *)cli_aligned_alloc(64U, VM * sizeof(float));
+        uint8_t *xq8  = (uint8_t *)cli_aligned_alloc(64U, rb_q8);
+        uint8_t *xq8k = (uint8_t *)cli_aligned_alloc(64U, rb_q8k);
+        char shape[48];
+        snprintf(shape, sizeof(shape), "M=%zu,K=%zu", VM, VK);
+
+        if (x && y && xq8 && xq8k) {
+            size_t k;
+            for (k = 0U; k < VK; k++) x[k] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+            kops.quantize_row_q8_0(xq8, x, VK);
+            kops.quantize_row_q8_k(xq8k, x, VK);
+            const double flops1 = 2.0 * (double)VM * (double)VK;
+
+            if ((suite_mask & CLI_BENCH_SUITE_GEMV) != 0U) {
+                float *wf = (float *)cli_aligned_alloc(64U, VM * VK * sizeof(float));
+                if (wf) {
+                    for (k = 0U; k < VM * VK; k++) wf[k] = cli_bench_rng_f32(&rng, -0.25f, 0.25f);
+                    const double bytes1 = (double)(VM * VK * sizeof(float) + VM * sizeof(float));
+                    uint64_t tc = asmie_time_ns();
+                    kops.gemv_f32(y, wf, x, VM, VK);
+                    double cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                    uint32_t iters = quick_mode ? 4U : 8U;
+                    uint32_t r;
+                    for (r = 0U; r < n_runs; r++) {
+                        uint64_t t0 = asmie_time_ns();
+                        uint32_t it;
+                        for (it = 0U; it < iters; it++) kops.gemv_f32(y, wf, x, VM, VK);
+                        double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                        samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                    }
+                    cli_bench_stats_t st;
+                    cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                    double gflops = (bytes1 > 0.0) ? (st.median * (flops1 / bytes1)) : 0.0;
+                    double pct = (bs->stream_1t_gbps > 0.0) ? (100.0 * st.median / bs->stream_1t_gbps) : 0.0;
+                    cli_bench_record(bs, "gemv_f32", "gemv", isa_label, 1U, shape, "GB/s",
+                                     &st, 1, gflops, "GFLOP/s", pct,
+                                     (bs->stream_1t_gbps > 0.0) ? "dram" : "", 0U,
+                                     cli_bench_hash_f32(y, VM));
+                    cli_aligned_free(wf);
+                }
+            }
+
+            if ((suite_mask & CLI_BENCH_SUITE_QUANT) != 0U) {
+                uint16_t d16 = asmie_f32_to_f16(0.02f);
+                /* Q4_0 row-major + Q4_0 repacked */
+                uint8_t *wq4 = (uint8_t *)cli_aligned_alloc(64U, VM * rb_q4);
+                if (wq4) {
+                    for (k = 0U; k < VM * (VK / ASMIE_QK_Q4_0); k++) {
+                        asmie_block_q4_0_t *blk = ((asmie_block_q4_0_t *)wq4) + k;
+                        blk->d = d16;
+                        memset(blk->qs, (int)(0x5A ^ (k & 0x3FU)), 16U);
+                    }
+                    const double bytes1 = (double)(VM * rb_q4 + VM * sizeof(float));
+                    uint64_t tc = asmie_time_ns();
+                    kops.gemv_q4_0_q8_0(y, wq4, xq8, VM, VK);
+                    double cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                    uint32_t iters = quick_mode ? 8U : 16U;
+                    uint32_t r;
+                    for (r = 0U; r < n_runs; r++) {
+                        uint64_t t0 = asmie_time_ns();
+                        uint32_t it;
+                        for (it = 0U; it < iters; it++) kops.gemv_q4_0_q8_0(y, wq4, xq8, VM, VK);
+                        double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                        samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                    }
+                    cli_bench_stats_t st;
+                    cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                    double gflops = (bytes1 > 0.0) ? (st.median * (flops1 / bytes1)) : 0.0;
+                    double pct = (bs->stream_1t_gbps > 0.0) ? (100.0 * st.median / bs->stream_1t_gbps) : 0.0;
+                    cli_bench_record(bs, "gemv_q4_0_q8_0", "quant", isa_label, 1U, shape, "GB/s",
+                                     &st, 1, gflops, "GFLOP/s", pct,
+                                     (bs->stream_1t_gbps > 0.0) ? "dram" : "", 0U,
+                                     cli_bench_hash_f32(y, VM));
+
+                    /* Online Weight-Repacked Q4_0 (explicit arch-optimal concrete layout) */
+                    asmie_repack_layout_t q4_lay =
+#if ASMIE_ARCH_AARCH64
+                        ASMIE_REPACK_Q4_0_R4;
+#else
+                        ASMIE_REPACK_Q4_0_R8;
+#endif
+                    size_t rep_sz = asmie_repack_bytes_required(ASMIE_DTYPE_Q4_0, VM, VK, q4_lay);
+                    uint8_t *wrep = (rep_sz > 0U) ? (uint8_t *)cli_aligned_alloc(64U, rep_sz) : NULL;
+                    if (wrep && asmie_repack_weights(wrep, rep_sz, wq4, ASMIE_DTYPE_Q4_0,
+                                                     VM, VK, q4_lay) == ASMIE_OK) {
+                        tc = asmie_time_ns();
+                        (void)asmie_gemv_repacked(y, wrep, xq8, VM, VK, q4_lay);
+                        cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                        for (r = 0U; r < n_runs; r++) {
+                            uint64_t t0 = asmie_time_ns();
+                            uint32_t it;
+                            for (it = 0U; it < iters; it++) {
+                                (void)asmie_gemv_repacked(y, wrep, xq8, VM, VK, q4_lay);
+                            }
+                            double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                            samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                        }
+                        cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                        gflops = (bytes1 > 0.0) ? (st.median * (flops1 / bytes1)) : 0.0;
+                        pct = (bs->stream_1t_gbps > 0.0) ? (100.0 * st.median / bs->stream_1t_gbps) : 0.0;
+                        cli_bench_record(bs, "gemv_q4_0_repacked", "quant", v5_label, 1U, shape, "GB/s",
+                                         &st, 1, gflops, "GFLOP/s", pct,
+                                         (bs->stream_1t_gbps > 0.0) ? "dram" : "", 0U,
+                                         cli_bench_hash_f32(y, VM));
+                    }
+                    cli_aligned_free(wrep);
+                    cli_aligned_free(wq4);
+                }
+
+                /* Q4_K row-major + Q4_K repacked */
+                uint8_t *wq4k = (uint8_t *)cli_aligned_alloc(64U, VM * rb_q4k);
+                if (wq4k) {
+                    for (k = 0U; k < VM * (VK / ASMIE_QK_K); k++) {
+                        asmie_block_q4_k_t *blk = ((asmie_block_q4_k_t *)wq4k) + k;
+                        blk->d = d16; blk->dmin = asmie_f32_to_f16(0.005f);
+                        memset(blk->scales, 0x22, sizeof(blk->scales));
+                        memset(blk->qs, 0x47, sizeof(blk->qs));
+                    }
+                    const double bytes1 = (double)(VM * rb_q4k + VM * sizeof(float));
+                    uint64_t tc = asmie_time_ns();
+                    kops.gemv_q4_k_q8_k(y, wq4k, xq8k, VM, VK);
+                    double cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                    uint32_t iters = quick_mode ? 8U : 16U;
+                    uint32_t r;
+                    for (r = 0U; r < n_runs; r++) {
+                        uint64_t t0 = asmie_time_ns();
+                        uint32_t it;
+                        for (it = 0U; it < iters; it++) kops.gemv_q4_k_q8_k(y, wq4k, xq8k, VM, VK);
+                        double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                        samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                    }
+                    cli_bench_stats_t st;
+                    cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                    double gflops = (bytes1 > 0.0) ? (st.median * (flops1 / bytes1)) : 0.0;
+                    cli_bench_record(bs, "gemv_q4_k_q8_k", "quant", isa_label, 1U, shape, "GB/s",
+                                     &st, 1, gflops, "GFLOP/s", 0.0, "", 0U,
+                                     cli_bench_hash_f32(y, VM));
+
+                    size_t rep_sz = asmie_repack_bytes_required(ASMIE_DTYPE_Q4_K, VM, VK, ASMIE_REPACK_Q4_K_R4);
+                    uint8_t *wrep = (rep_sz > 0U) ? (uint8_t *)cli_aligned_alloc(64U, rep_sz) : NULL;
+                    if (wrep && asmie_repack_weights(wrep, rep_sz, wq4k, ASMIE_DTYPE_Q4_K,
+                                                     VM, VK, ASMIE_REPACK_Q4_K_R4) == ASMIE_OK) {
+                        tc = asmie_time_ns();
+                        (void)asmie_gemv_repacked(y, wrep, xq8k, VM, VK, ASMIE_REPACK_Q4_K_R4);
+                        cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                        for (r = 0U; r < n_runs; r++) {
+                            uint64_t t0 = asmie_time_ns();
+                            uint32_t it;
+                            for (it = 0U; it < iters; it++) {
+                                (void)asmie_gemv_repacked(y, wrep, xq8k, VM, VK, ASMIE_REPACK_Q4_K_R4);
+                            }
+                            double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                            samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                        }
+                        cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                        gflops = (bytes1 > 0.0) ? (st.median * (flops1 / bytes1)) : 0.0;
+                        cli_bench_record(bs, "gemv_q4_k_repacked", "quant", v5_label, 1U, shape, "GB/s",
+                                         &st, 1, gflops, "GFLOP/s", 0.0, "", 0U,
+                                         cli_bench_hash_f32(y, VM));
+                    }
+                    cli_aligned_free(wrep);
+                    cli_aligned_free(wq4k);
+                }
+
+                /* MXFP4 OCP Microscaling GEMV */
+                uint8_t *wmx = (uint8_t *)cli_aligned_alloc(64U, VM * rb_mx);
+                if (wmx) {
+                    asmie_quantize_row_mxfp4(wmx, x, VK);
+                    for (k = 1U; k < VM; k++) memcpy(wmx + k * rb_mx, wmx, rb_mx);
+                    const double bytes1 = (double)(VM * rb_mx + VM * sizeof(float));
+                    uint64_t tc = asmie_time_ns();
+                    asmie_gemv_mxfp4_f32(y, wmx, x, VM, VK);
+                    double cold_bw = (bytes1 / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) * 1e-9;
+                    uint32_t iters = quick_mode ? 8U : 16U;
+                    uint32_t r;
+                    for (r = 0U; r < n_runs; r++) {
+                        uint64_t t0 = asmie_time_ns();
+                        uint32_t it;
+                        for (it = 0U; it < iters; it++) asmie_gemv_mxfp4_f32(y, wmx, x, VM, VK);
+                        double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                        samples[r] = (bytes1 * (double)iters / sec) * 1e-9;
+                    }
+                    cli_bench_stats_t st;
+                    cli_bench_compute_stats(cold_bw, samples, n_runs, &st);
+                    double gflops = (bytes1 > 0.0) ? (st.median * (flops1 / bytes1)) : 0.0;
+                    cli_bench_record(bs, "gemv_mxfp4_f32", "quant", asmie_frontier_backend_name(),
+                                     1U, shape, "GB/s", &st, 1, gflops, "GFLOP/s",
+                                     0.0, "", 0U, cli_bench_hash_f32(y, VM));
+                    cli_aligned_free(wmx);
+                }
+            }
+        }
+        cli_aligned_free(x); cli_aligned_free(y);
+        cli_aligned_free(xq8); cli_aligned_free(xq8k);
+    }
+
+    /* ---- 4. FlashAttention-2 vs v1 (GQA 8:1) ---- */
+    if ((suite_mask & CLI_BENCH_SUITE_ATTN) != 0U) {
+        const uint32_t HD    = quick_mode ? 64U : 128U;
+        const uint32_t KVLEN = quick_mode ? 512U : 2048U;
+        const uint32_t GQA   = 8U;
+        float *q   = (float *)cli_aligned_alloc(64U, (size_t)GQA * HD * sizeof(float));
+        float *out = (float *)cli_aligned_alloc(64U, (size_t)GQA * HD * sizeof(float));
+        float *scr = (float *)cli_aligned_alloc(64U, ((size_t)HD + 64U) * sizeof(float));
+        float *kf  = (float *)cli_aligned_alloc(64U, (size_t)KVLEN * HD * sizeof(float));
+        float *vf  = (float *)cli_aligned_alloc(64U, (size_t)KVLEN * HD * sizeof(float));
+        if (q && out && scr && kf && vf) {
+            size_t k;
+            for (k = 0U; k < (size_t)GQA * HD; k++) q[k] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+            for (k = 0U; k < (size_t)KVLEN * HD; k++) {
+                kf[k] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+                vf[k] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+            }
+            asmie_attn_params_t ap;
+            memset(&ap, 0, sizeof(ap));
+            ap.k_cache = kf; ap.v_cache = vf; ap.scratch = scr;
+            ap.kv_len = KVLEN; ap.head_dim = HD; ap.v_head_dim = HD;
+            ap.kv_stride_bytes = HD * (uint32_t)sizeof(float);
+            ap.kv_dtype = ASMIE_DTYPE_F32;
+            ap.scale = 1.0f / sqrtf((float)HD);
+
+            asmie_fa2_params_t fa2;
+            memset(&fa2, 0, sizeof(fa2));
+            fa2.struct_size     = (uint32_t)sizeof(fa2);
+            fa2.n_q_heads       = GQA;
+            fa2.q_stride_floats = HD;
+
+            char shape[48];
+            snprintf(shape, sizeof(shape), "GQA=%u:1,D=%u,KV=%u", GQA, HD, KVLEN);
+            const double flops_group = 4.0 * (double)GQA * (double)KVLEN * (double)HD;
+            uint32_t iters = quick_mode ? 20U : 40U;
+            uint32_t r;
+
+            /* v1 per-head baseline */
+            uint64_t tc = asmie_time_ns();
+            uint32_t g;
+            for (g = 0U; g < GQA; g++) {
+                kops.flash_attn_head_f32(out + (size_t)g * HD, q + (size_t)g * HD, &ap);
+            }
+            double cold_us = ((double)(asmie_time_ns() - tc + 1U) / (double)GQA) * 1e-3;
+            for (r = 0U; r < n_runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                uint32_t it;
+                for (it = 0U; it < iters; it++) {
+                    for (g = 0U; g < GQA; g++) {
+                        kops.flash_attn_head_f32(out + (size_t)g * HD, q + (size_t)g * HD, &ap);
+                    }
+                }
+                samples[r] = ((double)(asmie_time_ns() - t0 + 1U) / ((double)iters * (double)GQA)) * 1e-3;
+            }
+            cli_bench_stats_t st;
+            cli_bench_compute_stats(cold_us, samples, n_runs, &st);
+            double gf = (st.median > 0.0) ? ((flops_group / (double)GQA) / (st.median * 1e3)) : 0.0;
+            cli_bench_record(bs, "flash_attn_v1_f32", "attn", isa_label, 1U, shape, "us/head",
+                             &st, 0, gf, "GFLOP/s", 0.0, "", 0U,
+                             cli_bench_hash_f32(out, (size_t)GQA * HD));
+
+            /* v2 GQA group */
+            tc = asmie_time_ns();
+            (void)asmie_flash_attn_v2_f32(out, q, &ap, &fa2);
+            cold_us = ((double)(asmie_time_ns() - tc + 1U) / (double)GQA) * 1e-3;
+            for (r = 0U; r < n_runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                uint32_t it;
+                for (it = 0U; it < iters; it++) {
+                    (void)asmie_flash_attn_v2_f32(out, q, &ap, &fa2);
+                }
+                samples[r] = ((double)(asmie_time_ns() - t0 + 1U) / ((double)iters * (double)GQA)) * 1e-3;
+            }
+            cli_bench_compute_stats(cold_us, samples, n_runs, &st);
+            gf = (st.median > 0.0) ? ((flops_group / (double)GQA) / (st.median * 1e3)) : 0.0;
+            cli_bench_record(bs, "flash_attn_v2_gqa", "attn", v5_label, 1U, shape, "us/head",
+                             &st, 0, gf, "GFLOP/s", 0.0, "", 0U,
+                             cli_bench_hash_f32(out, (size_t)GQA * HD));
+        }
+        cli_aligned_free(q); cli_aligned_free(out); cli_aligned_free(scr);
+        cli_aligned_free(kf); cli_aligned_free(vf);
+    }
+
+    /* ---- 5 & 6. Indexed Tokenizer + XGrammar Bitset Cache ---- */
+    if ((suite_mask & (CLI_BENCH_SUITE_TOKENIZER | CLI_BENCH_SUITE_GRAMMAR)) != 0U) {
+        const uint32_t TV = quick_mode ? 8192U : 32768U;
+        cli_synth_tok_t st_tok;
+        if (cli_st_build(&st_tok, TV)) {
+            if ((suite_mask & CLI_BENCH_SUITE_TOKENIZER) != 0U) {
+                asmie_tok_index_t *tidx = NULL;
+                uint64_t tb0 = asmie_time_ns();
+                if (asmie_tok_index_create(&tidx, &st_tok.tok) == ASMIE_OK && tidx) {
+                    double build_ms = (double)(asmie_time_ns() - tb0) * 1e-6;
+                    char payload[512];
+                    const char *chunk = "{\"id\": 42, \"name\": \"asmie_v05\", \"ok\": true, \"value\": 100}\n";
+                    size_t clen = strlen(chunk);
+                    size_t plen = 0U;
+                    size_t target_len = quick_mode ? 256U : 512U;
+                    while (plen + clen <= target_len) {
+                        memcpy(payload + plen, chunk, clen);
+                        plen += clen;
+                    }
+                    int32_t ids[1024];
+                    size_t  n_ids = 0U;
+                    uint64_t tc = asmie_time_ns();
+                    (void)asmie_tokenize_indexed(tidx, payload, plen, ids, 1024U, &n_ids, false);
+                    double cold_mbs = ((double)plen / ((double)(asmie_time_ns() - tc + 1U) * 1e-9)) / (1024.0 * 1024.0);
+                    uint32_t iters = quick_mode ? 20U : 50U;
+                    uint32_t r;
+                    for (r = 0U; r < n_runs; r++) {
+                        uint64_t t0 = asmie_time_ns();
+                        uint32_t it;
+                        for (it = 0U; it < iters; it++) {
+                            (void)asmie_tokenize_indexed(tidx, payload, plen, ids, 1024U, &n_ids, false);
+                        }
+                        double sec = (double)(asmie_time_ns() - t0 + 1U) * 1e-9;
+                        samples[r] = ((double)plen * (double)iters / sec) / (1024.0 * 1024.0);
+                    }
+                    cli_bench_stats_t st;
+                    cli_bench_compute_stats(cold_mbs, samples, n_runs, &st);
+                    char shape[48];
+                    snprintf(shape, sizeof(shape), "V=%u,B=%zu", TV, plen);
+                    cli_bench_record(bs, "tokenize_indexed_bpe", "tokenizer", v5_label,
+                                     1U, shape, "MB/s", &st, 1, build_ms, "build_ms",
+                                     0.0, "", 0U, cli_bench_hash_i32(ids, n_ids));
+                    asmie_tok_index_destroy(tidx);
+                }
+            }
+
+            if ((suite_mask & CLI_BENCH_SUITE_GRAMMAR) != 0U) {
+                asmie_grammar_cache_t *gcache = NULL;
+                uint64_t gb0 = asmie_time_ns();
+                if (asmie_grammar_cache_create(&gcache, &st_tok.tok,
+                                               ASMIE_GRAMMAR_JSON, NULL, 0U) == ASMIE_OK && gcache) {
+                    double comp_ms = (double)(asmie_time_ns() - gb0) * 1e-6;
+                    float *logits = (float *)cli_aligned_alloc(64U, (size_t)TV * sizeof(float));
+                    if (logits) {
+                        asmie_grammar_t g;
+                        (void)asmie_grammar_init_json(&g);
+                        uint32_t k;
+                        for (k = 0U; k < TV; k++) logits[k] = 1.0f;
+                        uint64_t tc = asmie_time_ns();
+                        (void)asmie_grammar_filter_logits_fast(&g, gcache, logits, TV);
+                        double cold_us = (double)(asmie_time_ns() - tc + 1U) * 1e-3;
+                        uint32_t iters = quick_mode ? 50U : 200U;
+                        uint32_t r;
+                        for (r = 0U; r < n_runs; r++) {
+                            uint64_t t0 = asmie_time_ns();
+                            uint32_t it;
+                            for (it = 0U; it < iters; it++) {
+                                (void)asmie_grammar_filter_logits_fast(&g, gcache, logits, TV);
+                            }
+                            samples[r] = ((double)(asmie_time_ns() - t0 + 1U) / (double)iters) * 1e-3;
+                        }
+                        cli_bench_stats_t st;
+                        cli_bench_compute_stats(cold_us, samples, n_runs, &st);
+                        char shape[48];
+                        snprintf(shape, sizeof(shape), "V=%u,JSON", TV);
+                        cli_bench_record(bs, "grammar_bitset_json", "grammar", v5_label,
+                                         1U, shape, "us/tok", &st, 0, comp_ms, "compile_ms",
+                                         0.0, "", 0U, cli_bench_hash_f32(logits, TV));
+                        cli_aligned_free(logits);
+                    }
+                    asmie_grammar_cache_destroy(gcache);
+                }
+            }
+            cli_st_free(&st_tok);
+        }
+    }
+
+    /* ---- 7. Adaptive TurboQuant KV (2/3/4-bit + QJL Residual) ---- */
+    if ((suite_mask & CLI_BENCH_SUITE_KV) != 0U) {
+        const uint32_t HD    = 128U;
+        const uint32_t KVLEN = quick_mode ? 512U : 2048U;
+        const uint32_t qjl   = ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL;
+        uint32_t pb = asmie_turboquant_packed_bytes_nbits(HD, 3U, qjl);
+        float   *q  = (float *)cli_aligned_alloc(64U, (size_t)HD * sizeof(float));
+        uint8_t *kp = (uint8_t *)cli_aligned_alloc(64U, (size_t)KVLEN * pb);
+        if (q && kp && pb > 0U) {
+            uint32_t t, j;
+            for (j = 0U; j < HD; j++) q[j] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+            float tmp_k[128];
+            for (t = 0U; t < KVLEN; t++) {
+                for (j = 0U; j < HD; j++) tmp_k[j] = cli_bench_rng_f32(&rng, -0.5f, 0.5f);
+                (void)asmie_turboquant_pack_nbits(kp + (size_t)t * pb, tmp_k, HD, 3U, qjl);
+            }
+            float acc = 0.0f;
+            uint64_t tc = asmie_time_ns();
+            for (t = 0U; t < KVLEN; t++) {
+                float d = 0.0f;
+                (void)asmie_turboquant_dot_nbits(&d, q, kp + (size_t)t * pb, HD, 3U, qjl);
+                acc += d;
+            }
+            double cold_us = (double)(asmie_time_ns() - tc + 1U) * 1e-3;
+            uint32_t iters = quick_mode ? 10U : 30U;
+            uint32_t r;
+            for (r = 0U; r < n_runs; r++) {
+                uint64_t t0 = asmie_time_ns();
+                uint32_t it;
+                acc = 0.0f;
+                for (it = 0U; it < iters; it++) {
+                    for (t = 0U; t < KVLEN; t++) {
+                        float d = 0.0f;
+                        (void)asmie_turboquant_dot_nbits(&d, q, kp + (size_t)t * pb, HD, 3U, qjl);
+                        acc += d;
+                    }
+                }
+                samples[r] = ((double)(asmie_time_ns() - t0 + 1U) / (double)iters) * 1e-3;
+            }
+            cli_bench_stats_t st;
+            cli_bench_compute_stats(cold_us, samples, n_runs, &st);
+            double comp_x = (double)(HD * sizeof(float)) / (double)pb;
+            char shape[48];
+            snprintf(shape, sizeof(shape), "KV=%u,D=%u,3b+QJL", KVLEN, HD);
+            cli_bench_record(bs, "adaptive_tq_dot_3bit_qjl", "kv", v5_label,
+                             1U, shape, "us", &st, 0, comp_x, "x_ram",
+                             0.0, "", 0U, cli_bench_hash_f32(&acc, 1U));
+        }
+        cli_aligned_free(q);
+        cli_aligned_free(kp);
+    }
+
+    /* ---- 8, 9 & 10. Speculative Tree/N-Gram + Radix Prefix Cache + Synthetic E2E ---- */
+    if ((suite_mask & (CLI_BENCH_SUITE_SPEC | CLI_BENCH_SUITE_RADIX | CLI_BENCH_SUITE_E2E)) != 0U) {
+        const uint32_t SL   = quick_mode ? 4U : 6U;
+        const uint32_t SH   = quick_mode ? 128U : 256U;
+        const uint32_t SFFN = quick_mode ? 256U : 768U;
+        const uint32_t SNH  = quick_mode ? 4U : 8U;
+        const uint32_t SV   = 128U;
+        cli_synth_model_t sm;
+        if (cli_sm_build(&sm, ASMIE_DTYPE_Q4_0, SL, SH, SFFN, SNH, 2U, SV, 256U)) {
+            asmie_ctx_params_t cp = asmie_ctx_default_params();
+            cp.max_seq_len      = 256U;
+            cp.max_batch_tokens = 32U;
+            cp.n_threads        = 1U;
+            cp.kv_dtype         = ASMIE_DTYPE_I8;
+            asmie_ctx_t *ctx = NULL;
+            if (asmie_ctx_create(&ctx, &sm.model, &cp) == ASMIE_OK && ctx) {
+                /* 8. Speculative Decoding (Greedy vs Batched N-Gram vs SAM Tree) */
+                if ((suite_mask & CLI_BENCH_SUITE_SPEC) != 0U) {
+                    const uint32_t SGEN = quick_mode ? 24U : 32U;
+                    asmie_gen_params_t gp = asmie_gen_default_params();
+                    gp.max_new_tokens = SGEN; gp.stop_token_id = -1; gp.sampler.temperature = 0.0f;
+                    int32_t seed_p[8] = {1, 2, 3, 4, 1, 2, 3, 4};
+                    int32_t base_out[64];
+                    uint32_t n_base = 0U;
+                    (void)asmie_generate_tokens(ctx, seed_p, 8U, &gp, base_out, &n_base);
+
+                    int32_t prompt[32];
+                    uint32_t k;
+                    for (k = 0U; k < 8U; k++)  prompt[k] = seed_p[k];
+                    for (k = 0U; k < 16U; k++) prompt[8U + k] = (n_base > 0U) ? base_out[k % n_base] : (int32_t)(k + 1U);
+                    for (k = 0U; k < 8U; k++)  prompt[24U + k] = seed_p[k];
+
+                    asmie_ctx_reset_kv(ctx);
+                    int32_t  ref_toks[64];
+                    uint32_t n_ref = 0U;
+                    (void)asmie_generate_tokens(ctx, prompt, 32U, &gp, ref_toks, &n_ref);
+
+                    double sp_ngram[CLI_BENCH_MAX_RUNS];
+                    double sp_tree[CLI_BENCH_MAX_RUNS];
+                    double base_tps = 0.0;
+                    uint64_t n_acc = 0U, n_drf = 0U;
+                    uint32_t r;
+                    for (r = 0U; r < n_runs; r++) {
+                        asmie_ctx_reset_kv(ctx);
+                        uint64_t t0 = asmie_time_ns();
+                        (void)asmie_generate_tokens(ctx, prompt, 32U, &gp, base_out, &n_base);
+                        uint64_t dt_base = asmie_time_ns() - t0 + 1U;
+                        base_tps = (double)n_base / ((double)dt_base * 1e-9);
+
+                        asmie_ctx_reset_kv(ctx);
+                        cli_bench_spec_sink_t sink_ng;
+                        memset(&sink_ng, 0, sizeof(sink_ng));
+                        asmie_spec_stats_t sstat;
+                        memset(&sstat, 0, sizeof(sstat));
+                        uint64_t t1 = asmie_time_ns();
+                        (void)asmie_generate_speculative_ngram(
+                            ctx, prompt, 32U, SGEN, 2U, 5U, &gp.sampler,
+                            cli_bench_spec_cb, &sink_ng, &sstat);
+                        uint64_t dt_ng = asmie_time_ns() - t1 + 1U;
+                        sp_ngram[r] = (double)dt_base / (double)dt_ng;
+                        n_acc = sstat.total_accepted;
+                        n_drf = sstat.total_drafted;
+
+                        asmie_ctx_reset_kv(ctx);
+                        cli_bench_spec_sink_t sink_tr;
+                        memset(&sink_tr, 0, sizeof(sink_tr));
+                        asmie_spec_tree_cfg_t tcfg = asmie_spec_tree_cfg_default();
+                        memset(&sstat, 0, sizeof(sstat));
+                        uint64_t t2 = asmie_time_ns();
+                        (void)asmie_generate_speculative_tree(
+                            ctx, prompt, 32U, SGEN, &tcfg, &gp.sampler,
+                            cli_bench_spec_cb, &sink_tr, &sstat);
+                        uint64_t dt_tr = asmie_time_ns() - t2 + 1U;
+                        sp_tree[r] = (double)dt_base / (double)dt_tr;
+                    }
+                    cli_bench_stats_t st;
+                    char shape[48];
+                    snprintf(shape, sizeof(shape), "L=%u,H=%u,gen=%u", SL, SH, SGEN);
+                    double acc_pct = (n_drf > 0U) ? (100.0 * (double)n_acc / (double)n_drf) : 0.0;
+                    cli_bench_compute_stats(sp_ngram[0], sp_ngram, n_runs, &st);
+                    cli_bench_record(bs, "spec_ngram_speedup", "spec", v5_label, 1U, shape, "x",
+                                     &st, 1, acc_pct, "acc_pct", 0.0, "", 0U,
+                                     cli_bench_hash_i32(ref_toks, n_ref));
+                    cli_bench_compute_stats(sp_tree[0], sp_tree, n_runs, &st);
+                    cli_bench_record(bs, "spec_tree_sam_speedup", "spec", v5_label, 1U, shape, "x",
+                                     &st, 1, base_tps, "base_tps", 0.0, "", 0U,
+                                     cli_bench_hash_i32(ref_toks, n_ref));
+                }
+
+                /* 9. Radix Prefix Cache + Fast ASPX CRC32 Save/Restore */
+                if ((suite_mask & CLI_BENCH_SUITE_RADIX) != 0U) {
+                    const uint32_t PLEN = 64U;
+                    int32_t ptoks[64];
+                    uint32_t k;
+                    for (k = 0U; k < PLEN; k++) ptoks[k] = (int32_t)((k * 7U + 3U) % SV);
+                    asmie_ctx_reset_kv(ctx);
+                    (void)asmie_eval_batch(ctx, ptoks, PLEN, 0U, NULL);
+
+                    asmie_radix_cfg_t rcfg = asmie_radix_cfg_default();
+                    asmie_radix_cache_t *rc = NULL;
+                    if (asmie_radix_cache_create(&rc, &rcfg) == ASMIE_OK && rc) {
+                        (void)asmie_radix_cache_insert(rc, ctx, ptoks, PLEN);
+                        size_t snap_sz = asmie_ctx_prefix_size(ctx);
+                        size_t matched = 0U;
+                        uint64_t tc = asmie_time_ns();
+                        asmie_ctx_reset_kv(ctx);
+                        (void)asmie_radix_cache_restore(rc, ctx, ptoks, PLEN, &matched);
+                        double cold_ms = (double)(asmie_time_ns() - tc + 1U) * 1e-6;
+                        uint32_t r;
+                        for (r = 0U; r < n_runs; r++) {
+                            asmie_ctx_reset_kv(ctx);
+                            uint64_t t0 = asmie_time_ns();
+                            (void)asmie_radix_cache_restore(rc, ctx, ptoks, PLEN, &matched);
+                            samples[r] = (double)(asmie_time_ns() - t0 + 1U) * 1e-6;
+                        }
+                        cli_bench_stats_t st;
+                        cli_bench_compute_stats(cold_ms, samples, n_runs, &st);
+                        char shape[48];
+                        snprintf(shape, sizeof(shape), "prefix=%u,KB=%.1f", PLEN, (double)snap_sz / 1024.0);
+                        int32_t m_i32 = (int32_t)matched;
+                        cli_bench_record(bs, "radix_prefix_restore", "radix", v5_label, 1U, shape, "ms",
+                                         &st, 0, (double)snap_sz / 1024.0, "KB", 0.0, "", 0U,
+                                         cli_bench_hash_i32(&m_i32, 1U));
+                        asmie_radix_cache_destroy(rc);
+                    }
+                }
+
+                /* 10. E2E Prefill + Decode tok/s (optional --model or synthetic Q4_0) */
+                if ((suite_mask & CLI_BENCH_SUITE_E2E) != 0U) {
+                    asmie_model_t real_model;
+                    asmie_ctx_t  *e2e_ctx   = ctx;
+                    int           has_real  = 0;
+                    uint32_t      e2e_vocab = SV;
+                    memset(&real_model, 0, sizeof(real_model));
+                    if (model_path) {
+                        asmie_load_options_t lo = asmie_load_default_options();
+                        if (asmie_model_load_file(&real_model, model_path, &lo) == ASMIE_OK) {
+                            asmie_ctx_params_t rcp = asmie_ctx_default_params();
+                            rcp.n_threads = bench_mt;
+                            rcp.isa_force_mask = isa_force_mask;
+                            rcp.max_seq_len = 256U;
+                            rcp.max_batch_tokens = 32U;
+                            asmie_ctx_t *rctx = NULL;
+                            if (asmie_ctx_create(&rctx, &real_model, &rcp) == ASMIE_OK && rctx) {
+                                e2e_ctx   = rctx;
+                                has_real  = 1;
+                                e2e_vocab = real_model.cfg.vocab_size;
+                            } else {
+                                asmie_model_free(&real_model);
+                            }
+                        }
+                    }
+
+                    const uint32_t PTOK = 32U;
+                    const uint32_t DTOK = quick_mode ? 16U : 32U;
+                    int32_t ptoks[32];
+                    uint32_t k, r;
+                    for (k = 0U; k < PTOK; k++) ptoks[k] = (int32_t)((k + 1U) % e2e_vocab);
+                    float *lg = NULL;
+                    int32_t last_argmax = 0;
+
+                    /* Prefill */
+                    asmie_ctx_reset_kv(e2e_ctx);
+                    uint64_t tc = asmie_time_ns();
+                    (void)asmie_eval_batch(e2e_ctx, ptoks, PTOK, 0U, &lg);
+                    double cold_p = (double)PTOK / ((double)(asmie_time_ns() - tc + 1U) * 1e-9);
+                    for (r = 0U; r < n_runs; r++) {
+                        asmie_ctx_reset_kv(e2e_ctx);
+                        uint64_t t0 = asmie_time_ns();
+                        (void)asmie_eval_batch(e2e_ctx, ptoks, PTOK, 0U, &lg);
+                        samples[r] = (double)PTOK / ((double)(asmie_time_ns() - t0 + 1U) * 1e-9);
+                    }
+                    cli_bench_stats_t st;
+                    cli_bench_compute_stats(cold_p, samples, n_runs, &st);
+                    char shape[48];
+                    snprintf(shape, sizeof(shape), "%s,P=%u,D=%u",
+                             has_real ? "real" : "synth-q4_0", PTOK, DTOK);
+                    cli_bench_record(bs, "e2e_prefill_tok_s", "e2e", v5_label,
+                                     has_real ? bench_mt : 1U, shape, "tok/s",
+                                     &st, 1, (st.median > 0.0) ? (1000.0 * (double)PTOK / st.median) : 0.0,
+                                     "ttft_ms", 0.0, "", 0U,
+                                     lg ? cli_bench_hash_f32(lg, (e2e_vocab < 64U) ? e2e_vocab : 64U) : 0U);
+
+                    /* Decode */
+                    int32_t tok = 1;
+                    asmie_ctx_reset_kv(e2e_ctx);
+                    (void)asmie_eval_batch(e2e_ctx, ptoks, PTOK, 0U, &lg);
+                    tc = asmie_time_ns();
+                    for (k = 0U; k < DTOK; k++) {
+                        (void)asmie_eval_token(e2e_ctx, tok, PTOK + k, &lg);
+                        if (lg) tok = asmie_sampler_greedy(lg, e2e_vocab);
+                    }
+                    double cold_d = (double)DTOK / ((double)(asmie_time_ns() - tc + 1U) * 1e-9);
+                    for (r = 0U; r < n_runs; r++) {
+                        asmie_ctx_reset_kv(e2e_ctx);
+                        (void)asmie_eval_batch(e2e_ctx, ptoks, PTOK, 0U, &lg);
+                        tok = 1;
+                        uint64_t t0 = asmie_time_ns();
+                        for (k = 0U; k < DTOK; k++) {
+                            (void)asmie_eval_token(e2e_ctx, tok, PTOK + k, &lg);
+                            if (lg) tok = asmie_sampler_greedy(lg, e2e_vocab);
+                        }
+                        samples[r] = (double)DTOK / ((double)(asmie_time_ns() - t0 + 1U) * 1e-9);
+                        last_argmax = tok;
+                    }
+                    cli_bench_compute_stats(cold_d, samples, n_runs, &st);
+                    cli_bench_record(bs, "e2e_decode_tok_s", "e2e", v5_label,
+                                     has_real ? bench_mt : 1U, shape, "tok/s",
+                                     &st, 1, (double)e2e_ctx->perf.peak_ram_bytes / (1024.0 * 1024.0),
+                                     "ram_mb", 0.0, "", 0U, cli_bench_hash_i32(&last_argmax, 1U));
+
+                    if (has_real) {
+                        asmie_ctx_destroy(e2e_ctx);
+                        asmie_model_free(&real_model);
+                    }
+                }
+                asmie_ctx_destroy(ctx);
+            }
+            cli_sm_free(&sm);
+        }
+    }
+
+    int reg_rc = 0;
+    if (baseline_path) {
+        reg_rc = cli_bench_compare_baseline(bs, baseline_path, (double)max_reg_pct);
+    }
+
+    char cpu_model[128];
+    char governor[64];
+    char ts_utc[32];
+    cli_detect_cpu_model(&ci, cpu_model, sizeof(cpu_model));
+    cli_detect_governor(governor, sizeof(governor));
+    cli_utc_timestamp(ts_utc, sizeof(ts_utc));
+
+    if (json_output) {
+        uint32_t r;
+        fputs("{\n", stdout);
+        fputs("  \"schema\": \"asmie-bench-v2\",\n", stdout);
+        fputs("  \"compat_schema\": \"asmie-bench-v1\",\n", stdout);
+        fputs("  \"version\": ", stdout);
+        json_write_escaped(stdout, ASMIE_VERSION_STRING);
+        fputs(",\n  \"git_sha\": \"unknown\",\n", stdout);
+        fputs("  \"timestamp_utc\": ", stdout);
+        json_write_escaped(stdout, ts_utc);
+        fprintf(stdout, ",\n  \"runs\": %u,\n", n_runs);
+        fprintf(stdout, "  \"quick\": %s,\n", quick_mode ? "true" : "false");
+        fputs("  \"host\": {\n", stdout);
+        fputs("    \"arch\": ", stdout);
+        json_write_escaped(stdout, isa_label);
+        fputs(",\n    \"cpu_model\": ", stdout);
+        json_write_escaped(stdout, cpu_model);
+        fprintf(stdout, ",\n    \"cores\": %u,\n", ci.num_cores);
+        fprintf(stdout, "    \"physical_cores\": %u,\n", phys_cores);
+        fprintf(stdout, "    \"bench_mt\": %u,\n", bench_mt);
+        fprintf(stdout, "    \"isa_hex\": \"0x%llx\",\n", (unsigned long long)ci.isa_flags);
+        fprintf(stdout, "    \"l1d_kb\": %u,\n", ci.l1d_bytes / 1024U);
+        fprintf(stdout, "    \"l2_kb\": %u,\n", ci.l2_bytes / 1024U);
+        fprintf(stdout, "    \"l3_kb\": %u,\n", ci.l3_bytes / 1024U);
+        fprintf(stdout, "    \"cacheline_b\": %u,\n", ci.cacheline_bytes);
+        fputs("    \"governor\": ", stdout);
+        json_write_escaped(stdout, governor);
+        fputs("\n  },\n", stdout);
+        fputs("  \"roofline\": {\n", stdout);
+        fprintf(stdout, "    \"stream_triad_1t_gbps\": %.3f,\n", bs->stream_1t_gbps);
+        fprintf(stdout, "    \"stream_triad_mt_gbps\": %.3f,\n", bs->stream_mt_gbps);
+        fprintf(stdout, "    \"peak_fma_1t_gflops\": %.3f,\n", bs->fma_1t_gflops);
+        fprintf(stdout, "    \"peak_fma_mt_gflops\": %.3f,\n", bs->fma_mt_gflops);
+        fprintf(stdout, "    \"peak_vnni_mt_gops\": %.3f\n", bs->vnni_mt_gops);
+        fputs("  },\n", stdout);
+        fputs("  \"benchmarks\": [\n", stdout);
+        for (r = 0U; r < bs->n_rows; r++) {
+            const cli_bench_row_t *row = &bs->rows[r];
+            fputs("    {\n", stdout);
+            fputs("      \"name\": ", stdout);     json_write_escaped(stdout, row->name);
+            fputs(",\n      \"category\": ", stdout); json_write_escaped(stdout, row->category);
+            fputs(",\n      \"isa\": ", stdout);      json_write_escaped(stdout, row->isa);
+            fprintf(stdout, ",\n      \"threads\": %u,\n", row->threads);
+            fputs("      \"shape\": ", stdout);    json_write_escaped(stdout, row->shape);
+            fputs(",\n      \"unit\": ", stdout);     json_write_escaped(stdout, row->unit);
+            fprintf(stdout, ",\n      \"cold\": %.4f,\n", row->stats.cold);
+            fprintf(stdout, "      \"median\": %.4f,\n", row->stats.median);
+            fprintf(stdout, "      \"p95\": %.4f,\n", row->stats.p95);
+            fprintf(stdout, "      \"iqr\": %.4f,\n", row->stats.iqr);
+            fprintf(stdout, "      \"ci95_low\": %.4f,\n", row->stats.ci95_low);
+            fprintf(stdout, "      \"ci95_high\": %.4f,\n", row->stats.ci95_high);
+            fprintf(stdout, "      \"higher_is_better\": %s,\n", row->higher_is_better ? "true" : "false");
+            fprintf(stdout, "      \"aux_value\": %.4f,\n", row->aux_value);
+            fputs("      \"aux_unit\": ", stdout); json_write_escaped(stdout, row->aux_unit);
+            fprintf(stdout, ",\n      \"roofline_pct\": %.2f,\n", row->roofline_pct);
+            fputs("      \"roofline_kind\": ", stdout); json_write_escaped(stdout, row->roofline_kind);
+            fprintf(stdout, ",\n      \"hotpath_mallocs\": %u,\n", row->hotpath_mallocs);
+            fprintf(stdout, "      \"output_hash\": \"0x%08x\"\n", row->output_hash);
+            fprintf(stdout, "    }%s\n", (r + 1U < bs->n_rows) ? "," : "");
+        }
+        fputs("  ],\n", stdout);
+        fputs("  \"comparisons\": [", stdout);
+        if (bs->n_cmps > 0U) {
+            fputc('\n', stdout);
+            for (r = 0U; r < bs->n_cmps; r++) {
+                const cli_bench_cmp_t *cmp = &bs->cmps[r];
+                fputs("    {\n      \"name\": ", stdout);
+                json_write_escaped(stdout, cmp->name);
+                fprintf(stdout, ",\n      \"threads\": %u,\n", cmp->threads);
+                fprintf(stdout, "      \"asmie_v05\": %.4f,\n", cmp->cur_med);
+                fprintf(stdout, "      \"asmie_v041\": %.4f,\n", cmp->base_med);
+                fprintf(stdout, "      \"speedup_vs_v041\": %.4f,\n", cmp->speedup);
+                fprintf(stdout, "      \"regressed\": %s\n", cmp->regressed ? "true" : "false");
+                fprintf(stdout, "    }%s\n", (r + 1U < bs->n_cmps) ? "," : "");
+            }
+            fputs("  ]\n", stdout);
+        } else {
+            fputs("]\n", stdout);
+        }
+        fputs("}\n", stdout);
+        fflush(stdout);
+    } else {
+        uint32_t r;
+        printf("ASMIE v%s Benchmark Suite (%s | %s | %u physical / %u logical cores | runs=%u%s)\n",
+               ASMIE_VERSION_STRING, isa_label, cpu_model,
+               phys_cores, ci.num_cores, n_runs, quick_mode ? " quick" : "");
+        printf("%-26s | %-10s | %3s | %10s %-8s | %18s | %s\n",
+               "Benchmark", "Category", "Thr", "Median", "Unit", "95% CI", "Hash");
+        printf("---------------------------+------------+-----+---------------------+--------------------+-----------\n");
+        for (r = 0U; r < bs->n_rows; r++) {
+            const cli_bench_row_t *row = &bs->rows[r];
+            printf("%-26s | %-10s | %2uT | %10.2f %-8s | [%7.2f, %7.2f] | 0x%08x\n",
+                   row->name, row->category, row->threads,
+                   row->stats.median, row->unit,
+                   row->stats.ci95_low, row->stats.ci95_high,
+                   row->output_hash);
+        }
+    }
+
+    free(bs);
+    return reg_rc;
+}
+
+/* ============================================================================
  * 6. Main Entrypoint
  * ============================================================================ */
 
 int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
+        return run_bench_mode(argc, argv, 2);
+    }
+    {
+        int bi;
+        for (bi = 1; bi < argc; bi++) {
+            if (strcmp(argv[bi], "--bench") == 0) {
+                return run_bench_mode(argc, argv, 1);
+            }
+        }
+    }
+
     const char *model_path       = NULL;
     const char *draft_model_path = NULL;
     const char *export_path      = NULL;
@@ -1232,6 +3119,8 @@ int main(int argc, char **argv) {
     int         use_zeroize      = 0;
     int         use_profile      = 0;
     int         use_spec_ngram   = 0;
+    int         use_spec_tree    = 0;
+    int         use_adaptive_kv  = 0;
     int         export_sha256    = 0;
     int         verify_pinned    = 0;
     int         has_lora_sha     = 0;
@@ -1241,6 +3130,7 @@ int main(int argc, char **argv) {
     asmie_load_options_t lopts   = asmie_load_default_options();
     asmie_ctx_params_t   cparams = asmie_ctx_default_params();
     asmie_gen_params_t   gparams = asmie_gen_default_params();
+    asmie_sampler_ext_t  sext    = asmie_sampler_ext_default();
 
     gparams.max_new_tokens      = 64U;
     gparams.sampler.temperature = 0.7f;
@@ -1277,6 +3167,20 @@ int main(int argc, char **argv) {
             cparams.flags |= ASMIE_CTX_FLAG_PROFILE;
         } else if (strcmp(arg, "--spec-ngram") == 0) {
             use_spec_ngram = 1;
+        } else if (strcmp(arg, "--spec-tree") == 0) {
+            use_spec_tree = 1;
+        } else if (strcmp(arg, "--repack") == 0) {
+            cparams.flags |= ASMIE_CTX_FLAG_REPACK_WEIGHTS;
+        } else if (strcmp(arg, "--adaptive-kv") == 0) {
+            use_adaptive_kv = 1;
+            cparams.kv_dtype = ASMIE_DTYPE_U8;
+            cparams.flags |= (ASMIE_CTX_FLAG_TURBOQUANT_KV | ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT);
+        } else if (strcmp(arg, "--fast-tok") == 0) {
+            cparams.flags |= ASMIE_CTX_FLAG_FAST_TOKENIZER;
+        } else if (strcmp(arg, "--fa2") == 0) {
+            cparams.flags |= ASMIE_CTX_FLAG_FLASH_ATTN_V2;
+        } else if (strcmp(arg, "--dola") == 0) {
+            sext.flags |= ASMIE_SAMPLER_EXT_FLAG_DOLA;
         } else if (strcmp(arg, "--export-sha256") == 0) {
             export_sha256 = 1;
         } else if (strcmp(arg, "--no-mmap") == 0) {
@@ -1336,6 +3240,35 @@ int main(int argc, char **argv) {
         } else if (strcmp(arg, "--min-p") == 0) {
             if (!require_next_arg(argc, argv, &i, arg, &val) ||
                 !parse_f32_arg(arg, val, 0.0, 1, 1.0, 1, &gparams.sampler.min_p)) return 2;
+        } else if (strcmp(arg, "--top-nsigma") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 100.0, 1, &sext.top_nsigma)) return 2;
+            if (sext.top_nsigma > 0.0f) sext.flags |= ASMIE_SAMPLER_EXT_FLAG_TOP_NSIGMA;
+        } else if (strcmp(arg, "--dry-mult") == 0 || strcmp(arg, "--dry-multiplier") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 100.0, 1, &sext.dry_multiplier)) return 2;
+            if (sext.dry_multiplier > 0.0f) sext.flags |= ASMIE_SAMPLER_EXT_FLAG_DRY;
+        } else if (strcmp(arg, "--dry-base") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 1.0, 0, 100.0, 1, &sext.dry_base)) return 2;
+        } else if (strcmp(arg, "--xtc-prob") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 1.0, 1, &sext.xtc_probability)) return 2;
+            if (sext.xtc_probability > 0.0f) sext.flags |= ASMIE_SAMPLER_EXT_FLAG_XTC;
+        } else if (strcmp(arg, "--xtc-thresh") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 0, 0.5, 1, &sext.xtc_threshold)) return 2;
+        } else if (strcmp(arg, "--dynatemp") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 10.0, 1, &sext.dynatemp_range)) return 2;
+            if (sext.dynatemp_range > 0.0f) sext.flags |= ASMIE_SAMPLER_EXT_FLAG_DYNATEMP;
+        } else if (strcmp(arg, "--mirostat-tau") == 0) {
+            if (!require_next_arg(argc, argv, &i, arg, &val) ||
+                !parse_f32_arg(arg, val, 0.0, 1, 64.0, 1, &sext.mirostat_tau)) return 2;
+            if (sext.mirostat_tau > 0.0f) {
+                sext.mirostat_mu = 2.0f * sext.mirostat_tau;
+                sext.flags |= ASMIE_SAMPLER_EXT_FLAG_MIROSTAT_V2;
+            }
         } else if (strcmp(arg, "--repeat-penalty") == 0) {
             if (!require_next_arg(argc, argv, &i, arg, &val) ||
                 !parse_f32_arg(arg, val, 0.0, 0, 1e4, 1, &gparams.sampler.repeat_penalty)) return 2;
@@ -1356,6 +3289,9 @@ int main(int argc, char **argv) {
             if (!parse_kv_dtype(val, &cparams.kv_dtype, &cparams.flags)) {
                 fprintf(stderr, "Error: unknown %s '%s'\n", arg, val);
                 return 2;
+            }
+            if ((cparams.flags & ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT) != 0U) {
+                use_adaptive_kv = 1;
             }
         } else if (strcmp(arg, "--lora") == 0) {
             if (!require_next_arg(argc, argv, &i, arg, &val)) return 2;
@@ -1601,6 +3537,7 @@ int main(int argc, char **argv) {
     char         model_sha_hex[65];
     FILE        *receipt_fp     = NULL;
     asmie_ctx_t *ctx            = NULL;
+    asmie_grammar_cache_t *gcache = NULL;
     cli_stream_ctx_t sctx;
     char         key_buf[512];
     size_t       key_len        = 0U;
@@ -1704,6 +3641,20 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
+    if (use_adaptive_kv) {
+        asmie_adaptive_kv_cfg_t akv = asmie_adaptive_kv_cfg_default();
+        (void)asmie_ctx_set_adaptive_kv(ctx, &akv);
+    }
+
+    if (sext.flags != 0U) {
+        st = asmie_ctx_set_sampler_ext(ctx, &sext);
+        if (st != ASMIE_OK) {
+            fprintf(stderr, "Error: failed to attach v0.5 extended sampler: %s (%d)\n",
+                    asmie_status_str(st), (int)st);
+            goto cleanup;
+        }
+    }
+
     if (has_lora) {
         st = asmie_ctx_attach_lora(ctx, &lora);
         if (st != ASMIE_OK) {
@@ -1739,6 +3690,12 @@ int main(int argc, char **argv) {
         (void)asmie_grammar_init_json(&grammar);
         gparams.sampler.grammar     = &grammar;
         gparams.sampler.grammar_tok = &model.tokenizer;
+        if (model.tokenizer.vocab_size > 0U &&
+            asmie_grammar_cache_create(&gcache, &model.tokenizer,
+                                       ASMIE_GRAMMAR_JSON, NULL, 0U) == ASMIE_OK &&
+            gcache != NULL) {
+            (void)asmie_ctx_set_grammar_cache(ctx, gcache);
+        }
     }
 
     g_cli_interrupted = 0;
@@ -1768,6 +3725,30 @@ int main(int argc, char **argv) {
                 st = asmie_eval_batch(ctx, pids, (uint32_t)npids,
                                       (uint32_t)ctx->kv.total_seen, NULL);
             }
+        }
+        if (pids) {
+            if (use_zeroize) {
+                asmie_secure_zero(pids, (prompt_len + 2U) * sizeof(int32_t));
+            }
+            free(pids);
+        }
+    } else if (use_spec_tree) {
+        int32_t *pids  = NULL;
+        size_t   npids = 0U;
+        st = cli_tokenize_prompt(ctx, prompt, prompt_len, &pids, &npids);
+        if (st == ASMIE_OK) {
+            asmie_spec_stats_t sstats;
+            asmie_spec_tree_cfg_t tcfg = asmie_spec_tree_cfg_default();
+            if (cparams.spec.draft_k > 0U) {
+                tcfg.max_draft_nodes = cparams.spec.draft_k;
+            }
+            if (cparams.spec.draft_exit_layer > 0U) {
+                tcfg.draft_exit_layer = cparams.spec.draft_exit_layer;
+                tcfg.flags |= ASMIE_SPEC_TREE_FLAG_USE_LAYERSKIP;
+            }
+            st = asmie_generate_speculative_tree(
+                ctx, pids, npids, gparams.max_new_tokens, &tcfg,
+                &gparams.sampler, cli_on_token, &sctx, &sstats);
         }
         if (pids) {
             if (use_zeroize) {
@@ -1999,8 +3980,12 @@ cleanup:
         free(sctx.out_buf);
     }
     if (ctx) {
+        (void)asmie_ctx_set_grammar_cache(ctx, NULL);
         asmie_ctx_detach_lora(ctx);
         asmie_ctx_destroy(ctx);
+    }
+    if (gcache) {
+        asmie_grammar_cache_destroy(gcache);
     }
     if (has_lora) {
         asmie_lora_free(&lora);

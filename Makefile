@@ -29,7 +29,7 @@
 #   make bench [QEMU=...]        Build and run performance benchmarks
 #   make clean                   Remove build artifacts
 
-ASMIE_VERSION   := 0.4.1
+ASMIE_VERSION   := 0.5.0
 ASMIE_SOVERSION := 0
 PROFILE         ?= native
 PREFIX        ?= $(HOME)/.local
@@ -51,8 +51,8 @@ ifeq ($(UNAME_S),Darwin)
 else ifneq (,$(findstring MINGW,$(UNAME_S))$(findstring MSYS,$(UNAME_S))$(findstring CYGWIN,$(UNAME_S)))
   SHLIB_EXT       := dll
   SHLIB_CFLAGS    := -DASMIE_SHARED_BUILD=1
-  SHLIB_LDFLAGS   := -shared -Wl,--out-implib,$(BUILD_DIR)/libasmie.dll.a
-  SHLIB_DEPS      :=
+  SHLIB_LDFLAGS   := -shared -Wl,--out-implib,$(BUILD_DIR)/libasmie.dll.a pkg/libasmie.def
+  SHLIB_DEPS      := pkg/libasmie.def
   HOST_HARDEN_CC  := -fstack-protector-strong
   HOST_FORTIFY_CC := -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
   HOST_HARDEN_LD  := -Wl,--nxcompat -Wl,--dynamicbase
@@ -86,7 +86,7 @@ ifeq ($(PROFILE),native)
     AR := ar
   endif
   HOST_ARCH := $(shell uname -m 2>/dev/null || echo unknown)
-  CFLAGS_OPT := -O3 -fno-omit-frame-pointer
+  CFLAGS_OPT := -O3 -DNDEBUG -falign-functions=32
   ifeq ($(HOST_ARCH),x86_64)
     ASM_ARCH := x86_64
   else ifeq ($(HOST_ARCH),amd64)
@@ -309,6 +309,7 @@ CORE_SRCS := $(wildcard src/platform/*.c) \
              $(wildcard src/runtime/*.c) \
              $(wildcard src/nano/*.c) \
              $(wildcard src/frontier/*.c) \
+             $(wildcard src/accel/*.c) \
              $(wildcard src/multimodal/*.c) \
              $(wildcard src/kernels/common/*.c) \
              $(wildcard src/kernels/portable/*.c)
@@ -739,12 +740,12 @@ audit: check-headers all
 	else \
 		echo "  [SKIP] cppcheck not installed"; \
 	fi; \
-	echo "=== [AUDIT 5/5] gcc -fanalyzer on core/formats/platform/runtime/nano/frontier/multimodal ==="; \
-	for f in src/platform/*.c src/core/*.c src/formats/*.c src/runtime/*.c src/nano/*.c src/frontier/*.c src/multimodal/*.c; do \
+	echo "=== [AUDIT 5/5] gcc -fanalyzer on core/formats/platform/runtime/nano/frontier/accel/multimodal ==="; \
+	for f in src/platform/*.c src/core/*.c src/formats/*.c src/runtime/*.c src/nano/*.c src/frontier/*.c src/accel/*.c src/multimodal/*.c; do \
 		[ -f "$$f" ] || continue; \
 		gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -fanalyzer -Iinclude -Isrc/kernels/common -DASMIE_FREESTANDING=0 -DASMIE_MCU=0 -DASMIE_USE_ASM=1 -c "$$f" -o "$$AUD_DIR/a.o"; \
 	done; \
-	echo "  [OK] gcc -fanalyzer clean across all platform/core/formats/runtime/nano/frontier/multimodal C files"; \
+	echo "  [OK] gcc -fanalyzer clean across all platform/core/formats/runtime/nano/frontier/accel/multimodal C files"; \
 	echo "=== [AUDIT] ALL CHECKS PASSED ==="
 
 $(BUILD_DIR)/tests/%: tests/%.c $(LIB_TARGET)
@@ -788,32 +789,34 @@ check-headers:
 	TMP_C=$$(mktemp /tmp/asmie_hdr_check_XXXXXX.c); \
 	TMP_N=$$(mktemp /tmp/asmie_nano_hdr_check_XXXXXX.c); \
 	TMP_F=$$(mktemp /tmp/asmie_frontier_hdr_check_XXXXXX.c); \
+	TMP_A=$$(mktemp /tmp/asmie_accel_hdr_check_XXXXXX.c); \
 	TMP_M=$$(mktemp /tmp/asmie_mm_hdr_check_XXXXXX.c); \
 	TMP_O=$$(mktemp /tmp/asmie_hdr_check_XXXXXX.o); \
-	trap 'rm -f "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M" "$$TMP_O"' EXIT; \
-	printf '#include "asmie/asmie.h"\nint asmie_hdr_ok(void) { return ASMIE_VERSION_MAJOR + ASMIE_VERSION_MINOR + (int)sizeof(asmie_kops_t) + (int)sizeof(asmie_nano_hdr_t) + (int)sizeof(asmie_block_mxfp4_t) + (int)sizeof(asmie_lora_file_hdr_t) + (int)sizeof(asmie_mel_config_t) + (int)asmie_align_up(33U, 64U); }\n' > "$$TMP_C"; \
+	trap 'rm -f "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M" "$$TMP_O"' EXIT; \
+	printf '#include "asmie/asmie.h"\nint asmie_hdr_ok(void) { return ASMIE_VERSION_MAJOR + ASMIE_VERSION_MINOR + (int)sizeof(asmie_kops_t) + (int)sizeof(asmie_nano_hdr_t) + (int)sizeof(asmie_block_mxfp4_t) + (int)sizeof(asmie_lora_file_hdr_t) + (int)sizeof(asmie_sampler_ext_t) + (int)sizeof(asmie_mel_config_t) + (int)asmie_align_up(33U, 64U); }\n' > "$$TMP_C"; \
 	printf '#include "asmie/asmie_nano.h"\nint asmie_nano_hdr_ok(void) { return (int)sizeof(asmie_nano_hdr_t) + (int)sizeof(asmie_nano_ctx_t) + (int)asmie_nano_row_bytes(16U, ASMIE_NANO_FMT_TQ2); }\n' > "$$TMP_N"; \
 	printf '#include "asmie/asmie_frontier.h"\nint asmie_frontier_hdr_ok(void) { return (int)sizeof(asmie_lora_t) + (int)sizeof(asmie_spec_stats_t) + (int)asmie_dtype_block_bytes(ASMIE_DTYPE_MXFP4); }\n' > "$$TMP_F"; \
+	printf '#include "asmie/asmie_accel.h"\nint asmie_accel_hdr_ok(void) { return (int)sizeof(asmie_radix_cfg_t) + (int)sizeof(asmie_adaptive_kv_cfg_t) + (int)sizeof(asmie_sampler_ext_t) + (int)sizeof(asmie_fa2_params_t); }\n' > "$$TMP_A"; \
 	printf '#include "asmie/asmie_multimodal.h"\nint asmie_mm_hdr_ok(void) { return (int)sizeof(asmie_mel_config_t) + (int)sizeof(asmie_vision_config_t); }\n' > "$$TMP_M"; \
 	echo "[HDR 1/9] Host gcc -std=c99"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 2/9] Host gcc -std=c11"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do gcc -std=c11 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do gcc -std=c11 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 3/9] Host g++ -std=c++17"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do g++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -x c++ -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do g++ -std=c++17 -Wall -Wextra -Werror -pedantic -Iinclude -x c++ -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 4/9] Freestanding gcc -std=c99 -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do gcc -std=c99 -Wall -Wextra -Werror -pedantic -ffreestanding -nostdlib -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do gcc -std=c99 -Wall -Wextra -Werror -pedantic -ffreestanding -nostdlib -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 5/9] Cross aarch64-linux-gnu-gcc -std=c99"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do aarch64-linux-gnu-gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do aarch64-linux-gnu-gcc -std=c99 -Wall -Wextra -Werror -pedantic -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 6/9] Cross arm-linux-gnueabihf-gcc -std=c99 (armv7-a NEON hard-float)"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do arm-linux-gnueabihf-gcc -std=c99 -Wall -Wextra -Werror -pedantic -march=armv7-a -mfpu=neon -mfloat-abi=hard -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do arm-linux-gnueabihf-gcc -std=c99 -Wall -Wextra -Werror -pedantic -march=armv7-a -mfpu=neon -mfloat-abi=hard -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 7/9] Bare-metal MCU arm-none-eabi-gcc (cortex-m4 soft-float)"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m4 -mthumb -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m4 -mthumb -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 8/9] Bare-metal MCU arm-none-eabi-gcc (cortex-m4f hard-float FPv4-SP)"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
 	echo "[HDR 9/9] Bare-metal MCU arm-none-eabi-gcc (cortex-m0plus Thumb-1)"; \
-	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_M"; do arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m0plus -mthumb -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
-	echo "[HDR] ALL 9 TARGETS (10 HEADERS) PASSED WITH ZERO WARNINGS!"
+	for f in "$$TMP_C" "$$TMP_N" "$$TMP_F" "$$TMP_A" "$$TMP_M"; do arm-none-eabi-gcc -std=c99 -Wall -Wextra -Werror -pedantic -mcpu=cortex-m0plus -mthumb -ffreestanding -DASMIE_FREESTANDING=1 -DASMIE_MCU=1 -Iinclude -c "$$f" -o "$$TMP_O"; done; \
+	echo "[HDR] ALL 9 TARGETS (11 HEADERS) PASSED WITH ZERO WARNINGS!"
 
 clean:
 	rm -rf build bindings/rust/target

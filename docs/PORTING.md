@@ -78,17 +78,17 @@ void asmie_kernels_register_loongarch(asmie_kops_t *kops, uint64_t isa_flags) {
 ### Step 6: Validate Against the Numerical Oracle & Benchmark
 
 ```bash
-make check-headers                  # 9-target strict ABI check (10 public headers incl. asmie_nano, asmie_frontier, asmie_multimodal)
+make check-headers                  # 9-target strict ABI check (11 public headers incl. asmie_accel, asmie_nano, asmie_frontier, asmie_multimodal)
 make PROFILE=native test
-make PROFILE=sanitize test          # ASan + UBSan + LSan
+make PROFILE=sanitize test          # ASan + UBSan + LSan (all 10 C suites incl. test_v5_accel & test_zero_malloc_hotpath)
 setarch x86_64 -R make PROFILE=tsan test  # ThreadSanitizer
-make audit                          # GCC -fanalyzer, cppcheck, shellcheck, ELF CFI & symbol hygiene
+make audit                          # GCC -fanalyzer, cppcheck, shellcheck, ELF CFI & 1:1 .map/.def symbol hygiene
 make PROFILE=aarch64 QEMU="qemu-aarch64-static -cpu max" test
 make PROFILE=armv7   QEMU=qemu-arm-static test
 make bench-prove                    # Live physical roofline + head-to-head proof
 ```
 
-`tests/test_kernels.c`, `tests/test_isa_parity.c`, and `tests/test_frontier.c` automatically compare every overridden slot (including `v0.4.0` frontier primitives: orthonormal FWHT, OCP `MXFP4` dot/GEMV, and Gated DeltaNet recurrent step, modeled on `src/kernels/x86_64/x86_64_frontier.S` and `src/kernels/aarch64/aarch64_frontier.S`) against both `ASMIE_ISA_PORTABLE` and the FP64 reference across edge dimensions (`m = 1, 3, 4, 15, 16, 17, 64`, `k = 1, 7, 15, 31, 32, 33, 64, 128, 256, 512`), unaligned offsets, and adversarial NaN/Inf/subnormal values.
+`tests/test_kernels.c`, `tests/test_isa_parity.c`, `tests/test_frontier.c`, and `tests/test_v5_accel.c` automatically compare every overridden slot (including `v0.4.0` frontier primitives and `v0.5.0` `asmie_kops_v5_t` repacked GEMV, arbitrary-`M` tiled GEMM, FA-2 GQA/tree, and QJL 1-bit dot kernels) against both `ASMIE_ISA_PORTABLE` and the FP64 reference across edge dimensions (`m = 1, 3, 4, 5, 13, 15, 16, 17, 64`, `k = 1, 7, 15, 31, 32, 33, 64, 128, 256, 512`), unaligned offsets, Win64 `XMM6..XMM15` register preservation, and adversarial NaN/Inf/subnormal values. When exporting new public `ASMIE_API` functions, update `include/asmie/*.h`, `pkg/libasmie.map`, and `pkg/libasmie.def` in lockstep (`python3 scripts/check_version_parity.py` enforces 1:1 parity).
 
 ---
 
@@ -252,6 +252,7 @@ When authoring assembly for a new ISA, implement microkernels in this exact impa
 | **6** | `gemm_tiled_f32` / `gemm_tiled_q4_0_q8_0` | Prefill & speculative verify | BLIS `M_R × N_R` register-blocked outer-product tile |
 | **7** | `spin_barrier_wait` | Multi-core threadpool sync | Atomic fetch-add + low-power `pause` / `yield`+`wfe` |
 | **8** | `v0.4.0` Frontier (`fwht`, `mxfp4`, `deltanet_step`) | TurboQuant KV, MXFP4 & Qwen3-Next hybrids | In-register AVX2/NEON butterflies, `vpshufb`/`vtbl` E2M1 LUT, fused rank-1 state update |
+| **9** | `v0.5.0` Accel (`asmie_kops_v5_t`: repacked GEMV, `M=5` tiled GEMM, FA-2 GQA, QJL, CRC32) | Prefill/speculation, long-context GQA & Radix `ASPX` | Interleaved `R4`/`R8` packing, `AVX-VNNI`/`AVX-512`/AArch64 `smmla`, 1-bit sign dot, HW CRC32 |
 
 ---
 

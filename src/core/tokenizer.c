@@ -276,49 +276,63 @@ static size_t tok_utf8_char_len(const char *s, size_t max_rem) {
 }
 
 /*
- * GPT-2 byte-level unicode bijection:
+ * GPT-2 byte-level unicode bijection (O(1) static LUTs, zero loops):
  * Printable bytes in [33..126], [161..172], [174..255] map to codepoint == byte;
  * the remaining 68 bytes map sequentially to codepoints 256..323.
  */
-static uint32_t tok_gpt2_byte_to_cp(uint8_t b) {
-    if ((b >= 33U && b <= 126U) ||
-        (b >= 161U && b <= 172U) ||
-        (b >= 174U)) {
-        return (uint32_t)b;
-    }
-    uint32_t n = 0U;
-    uint32_t i;
-    for (i = 0U; i < (uint32_t)b; i++) {
-        if (!((i >= 33U && i <= 126U) ||
-              (i >= 161U && i <= 172U) ||
-              (i >= 174U))) {
-            n++;
-        }
-    }
-    return 256U + n;
+static const uint16_t k_tok_gpt2_b2cp[256] = {
+    256U,257U,258U,259U,260U,261U,262U,263U,264U,265U,266U,267U,268U,269U,270U,271U,
+    272U,273U,274U,275U,276U,277U,278U,279U,280U,281U,282U,283U,284U,285U,286U,287U,
+    288U, 33U, 34U, 35U, 36U, 37U, 38U, 39U, 40U, 41U, 42U, 43U, 44U, 45U, 46U, 47U,
+     48U, 49U, 50U, 51U, 52U, 53U, 54U, 55U, 56U, 57U, 58U, 59U, 60U, 61U, 62U, 63U,
+     64U, 65U, 66U, 67U, 68U, 69U, 70U, 71U, 72U, 73U, 74U, 75U, 76U, 77U, 78U, 79U,
+     80U, 81U, 82U, 83U, 84U, 85U, 86U, 87U, 88U, 89U, 90U, 91U, 92U, 93U, 94U, 95U,
+     96U, 97U, 98U, 99U,100U,101U,102U,103U,104U,105U,106U,107U,108U,109U,110U,111U,
+    112U,113U,114U,115U,116U,117U,118U,119U,120U,121U,122U,123U,124U,125U,126U,289U,
+    290U,291U,292U,293U,294U,295U,296U,297U,298U,299U,300U,301U,302U,303U,304U,305U,
+    306U,307U,308U,309U,310U,311U,312U,313U,314U,315U,316U,317U,318U,319U,320U,321U,
+    322U,161U,162U,163U,164U,165U,166U,167U,168U,169U,170U,171U,172U,323U,174U,175U,
+    176U,177U,178U,179U,180U,181U,182U,183U,184U,185U,186U,187U,188U,189U,190U,191U,
+    192U,193U,194U,195U,196U,197U,198U,199U,200U,201U,202U,203U,204U,205U,206U,207U,
+    208U,209U,210U,211U,212U,213U,214U,215U,216U,217U,218U,219U,220U,221U,222U,223U,
+    224U,225U,226U,227U,228U,229U,230U,231U,232U,233U,234U,235U,236U,237U,238U,239U,
+    240U,241U,242U,243U,244U,245U,246U,247U,248U,249U,250U,251U,252U,253U,254U,255U
+};
+
+static const int16_t k_tok_gpt2_cp2b[324] = {
+     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     -1, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+     48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+     64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+     80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+     96, 97, 98, 99,100,101,102,103,104,105,106,107,108,109,110,111,
+    112,113,114,115,116,117,118,119,120,121,122,123,124,125,126, -1,
+     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+     -1,161,162,163,164,165,166,167,168,169,170,171,172, -1,174,175,
+    176,177,178,179,180,181,182,183,184,185,186,187,188,189,190,191,
+    192,193,194,195,196,197,198,199,200,201,202,203,204,205,206,207,
+    208,209,210,211,212,213,214,215,216,217,218,219,220,221,222,223,
+    224,225,226,227,228,229,230,231,232,233,234,235,236,237,238,239,
+    240,241,242,243,244,245,246,247,248,249,250,251,252,253,254,255,
+      0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
+     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+     32,127,128,129,130,131,132,133,134,135,136,137,138,139,140,141,
+    142,143,144,145,146,147,148,149,150,151,152,153,154,155,156,157,
+    158,159,160,173
+};
+
+ASMIE_INLINE uint32_t tok_gpt2_byte_to_cp(uint8_t b) {
+    return (uint32_t)k_tok_gpt2_b2cp[b];
 }
 
-static int tok_gpt2_cp_to_byte(uint32_t cp, uint8_t *out_byte) {
-    if ((cp >= 33U && cp <= 126U) ||
-        (cp >= 161U && cp <= 172U) ||
-        (cp >= 174U && cp <= 255U)) {
-        *out_byte = (uint8_t)cp;
-        return 1;
-    }
-    if (cp >= 256U && cp < 324U) {
-        uint32_t target = cp - 256U;
-        uint32_t n = 0U;
-        uint32_t i;
-        for (i = 0U; i < 256U; i++) {
-            if (!((i >= 33U && i <= 126U) ||
-                  (i >= 161U && i <= 172U) ||
-                  (i >= 174U))) {
-                if (n == target) {
-                    *out_byte = (uint8_t)i;
-                    return 1;
-                }
-                n++;
-            }
+ASMIE_INLINE int tok_gpt2_cp_to_byte(uint32_t cp, uint8_t *out_byte) {
+    if (cp < 324U) {
+        int16_t v = k_tok_gpt2_cp2b[cp];
+        if (v >= 0) {
+            *out_byte = (uint8_t)v;
+            return 1;
         }
     }
     return 0;
@@ -578,6 +592,29 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
         return ASMIE_OK;
     }
 
+#if !ASMIE_FREESTANDING
+    /*
+     * Hosted fast path for large vocabularies (> 2048 tokens):
+     * Build a bounded single-pass O(1) hash index, run O(N log N) BPE/SPM/WP
+     * bit-identically, and destroy immediately before return (0 leaks).
+     */
+    if (tok->vocab_size > 2048U &&
+        text_len >= 4U &&
+        (tok->type == ASMIE_TOK_BPE ||
+         tok->type == ASMIE_TOK_SPM ||
+         tok->type == ASMIE_TOK_WORDPIECE) &&
+        tok->string_blob && tok->token_offsets && tok->token_lens) {
+        asmie_tok_index_t *tmp_idx = NULL;
+        if (asmie_tok_index_create(&tmp_idx, tok) == ASMIE_OK && tmp_idx != NULL) {
+            asmie_status_t st = asmie_tokenize_indexed(tmp_idx, text, text_len,
+                                                       out_ids, max_ids,
+                                                       out_count, add_bos);
+            asmie_tok_index_destroy(tmp_idx);
+            return st;
+        }
+    }
+#endif
+
     /* Raw byte tokenizer or missing string blob fallback */
     if (tok->type == ASMIE_TOK_RAW_BYTE ||
         tok->type == ASMIE_TOK_NONE ||
@@ -749,14 +786,98 @@ asmie_status_t asmie_tokenize(const asmie_tokenizer_t *tok,
  * 4. Public Detokenize API (`asmie_detokenize`)
  * ============================================================================ */
 
+#if !ASMIE_FREESTANDING && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8)
+static uint64_t tok_mix64(uint64_t x) {
+    x ^= x >> 30;
+    x *= UINT64_C(0xBF58476D1CE4E5B9);
+    x ^= x >> 27;
+    x *= UINT64_C(0x94D049BB133111EB);
+    x ^= x >> 31;
+    return x;
+}
+
+static uint64_t tok_fingerprint_gpt2(const asmie_tokenizer_t *tok) {
+    uint64_t h = tok_mix64((uint64_t)(uintptr_t)tok->string_blob);
+    h = tok_mix64(h ^ (uint64_t)(uintptr_t)tok->token_offsets);
+    h = tok_mix64(h ^ (uint64_t)(uintptr_t)tok->token_lens);
+    h = tok_mix64(h ^ (((uint64_t)tok->vocab_size << 32) | (uint64_t)tok->string_blob_bytes));
+    if (tok->vocab_size > 0U) {
+        uint32_t id0 = 0U;
+        uint32_t idm = tok->vocab_size >> 1;
+        uint32_t idl = tok->vocab_size - 1U;
+        uint64_t s0  = ((uint64_t)tok->token_offsets[id0] << 16) | (uint64_t)tok->token_lens[id0];
+        uint64_t sm  = ((uint64_t)tok->token_offsets[idm] << 16) | (uint64_t)tok->token_lens[idm];
+        uint64_t sl  = ((uint64_t)tok->token_offsets[idl] << 16) | (uint64_t)tok->token_lens[idl];
+        h = tok_mix64(h ^ s0);
+        h = tok_mix64(h ^ sm);
+        h = tok_mix64(h ^ sl);
+        if (tok->string_blob_bytes > 0U) {
+            uint64_t b0 = (uint64_t)(uint8_t)tok->string_blob[0];
+            uint64_t bm = (uint64_t)(uint8_t)tok->string_blob[tok->string_blob_bytes >> 1];
+            uint64_t bl = (uint64_t)(uint8_t)tok->string_blob[tok->string_blob_bytes - 1U];
+            h = tok_mix64(h ^ (b0 | (bm << 8) | (bl << 16)));
+        }
+    }
+    return h;
+}
+
+static uint64_t g_tok_gpt2_cache[8];
+#endif
+
 int asmie_tok_is_gpt2_encoded(const asmie_tokenizer_t *tok) {
     if (!tok || tok->type != ASMIE_TOK_BPE ||
-        !tok->string_blob || !tok->token_offsets || !tok->token_lens) {
+        !tok->string_blob || !tok->token_offsets || !tok->token_lens ||
+        tok->vocab_size == 0U) {
         return 0;
     }
-    const uint8_t gpt2_space[2] = { 0xC4U, 0xA0U }; /* U+0120 */
-    return (tok_find_piece(tok, gpt2_space, 2U) >= 0) &&
-           (tok_find_piece(tok, " ", 1U) < 0);
+
+#if !ASMIE_FREESTANDING && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8)
+    uint64_t tag_key = 0U;
+    size_t   slot    = 0U;
+    if (tok->vocab_size > 64U) {
+        uint64_t fp = tok_fingerprint_gpt2(tok);
+        tag_key     = fp & ~UINT64_C(3);
+        slot        = (size_t)((fp >> 2) & UINT64_C(7));
+        uint64_t cached = __atomic_load_n(&g_tok_gpt2_cache[slot], __ATOMIC_RELAXED);
+        if ((cached & ~UINT64_C(3)) == tag_key && (cached & UINT64_C(2)) != 0U) {
+            return (int)(cached & UINT64_C(1));
+        }
+    }
+#endif
+
+    /* Single-pass scan for U+0120 (0xC4 0xA0) and ASCII space ' ' (early exit on ' ') */
+    int      found_gpt2_sp = 0;
+    uint32_t id;
+    uint64_t blob_bytes = (uint64_t)tok->string_blob_bytes;
+    for (id = 0U; id < tok->vocab_size; id++) {
+        uint16_t len = tok->token_lens[id];
+        if (len == 1U) {
+            uint32_t off = tok->token_offsets[id];
+            if ((uint64_t)off + 1U <= blob_bytes && tok->string_blob[off] == ' ') {
+                found_gpt2_sp = 0;
+                break;
+            }
+        } else if (len == 2U && !found_gpt2_sp) {
+            uint32_t off = tok->token_offsets[id];
+            if ((uint64_t)off + 2U <= blob_bytes &&
+                (uint8_t)tok->string_blob[off] == 0xC4U &&
+                (uint8_t)tok->string_blob[off + 1U] == 0xA0U) {
+                found_gpt2_sp = 1;
+            }
+        }
+    }
+
+#if !ASMIE_FREESTANDING && (defined(__GNUC__) || defined(__clang__)) && \
+    defined(__SIZEOF_POINTER__) && (__SIZEOF_POINTER__ == 8)
+    if (tok->vocab_size > 64U) {
+        uint64_t entry = tag_key | UINT64_C(2) | (found_gpt2_sp ? UINT64_C(1) : UINT64_C(0));
+        __atomic_store_n(&g_tok_gpt2_cache[slot], entry, __ATOMIC_RELAXED);
+    }
+#endif
+
+    return found_gpt2_sp;
 }
 
 asmie_status_t asmie_detokenize_with_hint(const asmie_tokenizer_t *tok,
@@ -850,27 +971,54 @@ asmie_status_t asmie_detokenize_with_hint(const asmie_tokenizer_t *tok,
             written++;
         }
     } else if (tok->type == ASMIE_TOK_BPE) {
-        /* Convert GPT-2 unicode byte-level glyphs back to raw bytes if present */
+        /* Convert GPT-2 unicode byte-level glyphs back to raw bytes in O(1)/char */
         if (is_gpt2_encoded) {
             while (i < plen) {
-                uint32_t cp = 0U;
-                size_t   step = tok_decode_utf8(p + i, plen - i, &cp);
-                uint8_t  b = 0U;
-                if (tok_gpt2_cp_to_byte(cp, &b)) {
+                uint8_t b0 = (uint8_t)p[i];
+                if (b0 < 0x80U) {
+                    /* Fast ASCII printable path (33..126 map directly to self) */
                     if (written < out_cap) {
-                        out_buf[written] = (char)b;
+                        out_buf[written] = (char)b0;
                     }
                     written++;
-                } else {
-                    size_t k;
-                    for (k = 0U; k < step; k++) {
+                    i++;
+                } else if ((b0 & 0xE0U) == 0xC0U && b0 >= 0xC2U &&
+                           i + 1U < plen && (((uint8_t)p[i + 1U] & 0xC0U) == 0x80U)) {
+                    uint32_t cp = (((uint32_t)(b0 & 0x1FU)) << 6) |
+                                  (uint32_t)((uint8_t)p[i + 1U] & 0x3FU);
+                    uint8_t  b = 0U;
+                    if (tok_gpt2_cp_to_byte(cp, &b)) {
                         if (written < out_cap) {
-                            out_buf[written] = p[i + k];
+                            out_buf[written] = (char)b;
                         }
                         written++;
+                    } else {
+                        if (written < out_cap) out_buf[written] = p[i];
+                        written++;
+                        if (written < out_cap) out_buf[written] = p[i + 1U];
+                        written++;
                     }
+                    i += 2U;
+                } else {
+                    uint32_t cp = 0U;
+                    size_t   step = tok_decode_utf8(p + i, plen - i, &cp);
+                    uint8_t  b = 0U;
+                    if (tok_gpt2_cp_to_byte(cp, &b)) {
+                        if (written < out_cap) {
+                            out_buf[written] = (char)b;
+                        }
+                        written++;
+                    } else {
+                        size_t k;
+                        for (k = 0U; k < step; k++) {
+                            if (written < out_cap) {
+                                out_buf[written] = p[i + k];
+                            }
+                            written++;
+                        }
+                    }
+                    i += step;
                 }
-                i += step;
             }
         } else {
             for (i = 0U; i < plen; i++) {

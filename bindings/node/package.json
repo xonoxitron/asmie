@@ -1,6 +1,6 @@
 {
   "name": "@asmie/sdk",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Zero-dependency Node.js, Bun, and Deno ESM/TypeScript SDK, frontier primitives, and WebAssembly SIMD128 (WASM32 + Memory64) kernel bridge for ASMIE.",
   "type": "module",
   "main": "./asmie.mjs",

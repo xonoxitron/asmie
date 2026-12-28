@@ -762,3 +762,93 @@ func TestFrontierRuntimeLoraPrefixSpecNgramAndEvalEmbedding(t *testing.T) {
 		t.Fatalf("EvalEmbedding(TurboQuantKV): len=%d err=%v", len(embLogits), err)
 	}
 }
+
+func TestV5AccelAPIs(t *testing.T) {
+	if bn := AccelBackendName(); bn == "" {
+		t.Fatal("AccelBackendName() returned empty string")
+	}
+	if got := TurboQuantPackedBytesNBits(128, 2, 0); got != 34 {
+		t.Fatalf("TurboQuantPackedBytesNBits(128,2,0) = %d, want 34", got)
+	}
+	if got := TurboQuantPackedBytesNBits(128, 3, AdaptiveKVFlagQJLResidual); got != 68 {
+		t.Fatalf("TurboQuantPackedBytesNBits(128,3,QJL) = %d, want 68", got)
+	}
+	if got := RepackBytesRequired(DtypeQ4_0, 8, 256, RepackQ4_0R8); got != 1152 {
+		t.Fatalf("RepackBytesRequired(Q4_0,8,256,R8) = %d, want 1152", got)
+	}
+
+	modelsDir := genTestModels(t)
+	modelPath := filepath.Join(modelsDir, "tiny_llama_f32.asmie")
+	m, err := LoadModelFile(modelPath, nil)
+	if err != nil {
+		t.Fatalf("LoadModelFile: %v", err)
+	}
+	defer m.Close()
+
+	tidx, err := NewTokIndex(m)
+	if err != nil {
+		t.Fatalf("NewTokIndex: %v", err)
+	}
+	defer tidx.Close()
+	ids, err := tidx.Tokenize("Hi", true)
+	if err != nil || len(ids) == 0 {
+		t.Fatalf("TokIndex.Tokenize: ids=%v err=%v", ids, err)
+	}
+	dec, err := tidx.DetokenizeBatch(ids[1:])
+	if err != nil || dec == "" {
+		t.Fatalf("TokIndex.DetokenizeBatch: dec=%q err=%v", dec, err)
+	}
+
+	gcache, err := NewJSONGrammarCache(m)
+	if err != nil {
+		t.Fatalf("NewJSONGrammarCache: %v", err)
+	}
+	defer gcache.Close()
+
+	rcache, err := NewRadixCache(8, 16*1024*1024, 2)
+	if err != nil {
+		t.Fatalf("NewRadixCache: %v", err)
+	}
+	defer rcache.Close()
+
+	ctx, err := NewContext(m, &ContextParams{NThreads: 1, ZeroizeOnFree: true})
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer ctx.Close()
+
+	if err := ctx.SetTokIndex(tidx); err != nil {
+		t.Fatalf("SetTokIndex: %v", err)
+	}
+	if err := ctx.SetGrammarCache(gcache); err != nil {
+		t.Fatalf("SetGrammarCache: %v", err)
+	}
+	if err := ctx.SetSamplerExt(&SamplerExt{
+		Flags:         SamplerExtFlagTopNSigma | SamplerExtFlagDRY,
+		TopNSigma:     2.0,
+		DRYMultiplier: 0.5,
+	}); err != nil {
+		t.Fatalf("SetSamplerExt: %v", err)
+	}
+	if _, err := ctx.EvalBatch(ids, 0); err != nil {
+		t.Fatalf("EvalBatch: %v", err)
+	}
+	if err := rcache.Insert(ctx, ids); err != nil {
+		t.Fatalf("RadixCache.Insert: %v", err)
+	}
+	if _, err := rcache.Stats(); err != nil {
+		t.Fatalf("RadixCache.Stats: %v", err)
+	}
+	if err := ctx.ResetKV(); err != nil {
+		t.Fatalf("ResetKV: %v", err)
+	}
+	if _, stats, err := ctx.GenerateSpeculativeTree(ids, 6, &GenParams{
+		Temperature: Float32Ptr(0.0),
+		Seed:        Uint64Ptr(42),
+	}); err != nil || stats.TotalGenerated == 0 {
+		t.Fatalf("GenerateSpeculativeTree: stats=%+v err=%v", stats, err)
+	}
+	_ = ctx.SetTokIndex(nil)
+	_ = ctx.SetGrammarCache(nil)
+	_ = ctx.SetSamplerExt(nil)
+}

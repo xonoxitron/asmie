@@ -35,6 +35,7 @@ ASMIE_FILE_HEADER
 #define BIT_X86_AVX512_BF16 12
 #define BIT_X86_AVX512_FP16 13
 #define BIT_X86_AMX_INT8    14
+#define BIT_X86_AVX_VNNI    15
 
 /* uint64_t asmie_x86_64_probe_isa_asm(void) */
 ASMIE_FUNC_HIDDEN asmie_x86_64_probe_isa_asm
@@ -113,13 +114,30 @@ ASMIE_L(chk_leaf7):
     xor         ecx, ecx
     cpuid
     mov         edi, eax                    /* edi = max subleaf of leaf 7 */
+    mov         r9d, ebx                    /* r9d = leaf7_0.ebx */
     mov         r10d, ecx                   /* r10d = leaf7_0.ecx */
     mov         r11d, edx                   /* r11d = leaf7_0.edx */
 
     /* EBX bit 5: AVX2 */
-    bt          ebx, 5
-    jnc         ASMIE_L(chk_zmm_os)
+    bt          r9d, 5
+    jnc         ASMIE_L(chk_leaf7_1_pre)
     or          r8d, (1 << BIT_X86_AVX2)
+
+ASMIE_L(chk_leaf7_1_pre):
+    /* Leaf 7, subleaf 1: AVX-VNNI (EAX bit 4, requires OS AVX only) & AVX-512 BF16 (EAX bit 5) */
+    cmp         edi, 1
+    jb          ASMIE_L(no_leaf7_1)
+    mov         eax, 7
+    mov         ecx, 1
+    cpuid
+    mov         edi, eax                    /* edi = leaf7_1.eax */
+    bt          edi, 4
+    jnc         ASMIE_L(chk_zmm_os)
+    or          r8d, (1 << BIT_X86_AVX_VNNI)
+    jmp         ASMIE_L(chk_zmm_os)
+
+ASMIE_L(no_leaf7_1):
+    xor         edi, edi
 
 ASMIE_L(chk_zmm_os):
     /* Verify OS XCR0 enables opmask (5), ZMM_Hi256 (6), Hi16_ZMM (7) + XMM/YMM (1,2) */
@@ -129,18 +147,18 @@ ASMIE_L(chk_zmm_os):
     jne         ASMIE_L(chk_amx)
 
     /* EBX bit 16: AVX-512F */
-    bt          ebx, 16
+    bt          r9d, 16
     jnc         ASMIE_L(chk_amx)
     or          r8d, (1 << BIT_X86_AVX512F)
 
     /* EBX bit 30: AVX-512BW */
-    bt          ebx, 30
+    bt          r9d, 30
     jnc         ASMIE_L(chk_avx512vl)
     or          r8d, (1 << BIT_X86_AVX512BW)
 
 ASMIE_L(chk_avx512vl):
     /* EBX bit 31: AVX-512VL */
-    bt          ebx, 31
+    bt          r9d, 31
     jnc         ASMIE_L(chk_avx512vnni)
     or          r8d, (1 << BIT_X86_AVX512VL)
 
@@ -153,17 +171,12 @@ ASMIE_L(chk_avx512vnni):
 ASMIE_L(chk_avx512fp16):
     /* EDX bit 23: AVX-512 FP16 */
     bt          r11d, 23
-    jnc         ASMIE_L(chk_leaf7_1)
+    jnc         ASMIE_L(chk_avx512bf16)
     or          r8d, (1 << BIT_X86_AVX512_FP16)
 
-ASMIE_L(chk_leaf7_1):
-    /* Leaf 7, subleaf 1: AVX-512 BF16 (EAX bit 5) */
-    cmp         edi, 1
-    jb          ASMIE_L(chk_amx)
-    mov         eax, 7
-    mov         ecx, 1
-    cpuid
-    bt          eax, 5
+ASMIE_L(chk_avx512bf16):
+    /* Leaf 7, subleaf 1 EAX bit 5: AVX-512 BF16 (already fetched in edi) */
+    bt          edi, 5
     jnc         ASMIE_L(chk_amx)
     or          r8d, (1 << BIT_X86_AVX512_BF16)
 

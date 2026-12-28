@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-ASMIE - Assembly Inference Engine v0.4.1
+ASMIE - Assembly Inference Engine v0.5.0
 Example 22: Zero-Dependency Production OpenAI + Ollama + Kubernetes Sidecar
 
 100% Python 3 standard library (ZERO pip packages, ZERO external frameworks).
@@ -60,7 +60,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import uuid
 
-SIDECAR_VERSION = "0.4.1"
+SIDECAR_VERSION = "0.5.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 11434
 DEFAULT_SOCKET_TIMEOUT = 30.0
@@ -292,6 +292,18 @@ class _CAsmieLora(ctypes.Structure):
     ]
 
 
+class _CAsmieRadixCfg(ctypes.Structure):
+    """Exact mirror of `asmie_radix_cfg_t` (include/asmie/asmie_accel.h v0.5.0)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("max_entries", ctypes.c_uint32),
+        ("max_bytes", ctypes.c_size_t),
+        ("min_prefix_len", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+    ]
+
+
 class CtypesBackend(BaseAsmieBackend):
     """High-performance in-process backend via `bindings/python/asmie.py`."""
 
@@ -321,6 +333,16 @@ class CtypesBackend(BaseAsmieBackend):
         self._lora_path = str(Path(lora_path).resolve()) if lora_path else None
         self._lora_obj: Optional[_CAsmieLora] = None
         self._lora_attached = False
+
+        # v0.5.0 acceleration handles (optional, graceful fallback to v0.4.1)
+        self._tok_index_obj: Any = None
+        self._tok_index_ptr: Optional[ctypes.c_void_p] = None
+        self._json_gcache_obj: Any = None
+        self._json_gcache_ptr: Optional[ctypes.c_void_p] = None
+        self._json_gcache_attempted = False
+        self._radix_obj: Any = None
+        self._radix_ptr: Optional[ctypes.c_void_p] = None
+        self._radix_min_prefix = 16
 
         self._model = asmie_py.AsmieModel(
             self._model_path,
@@ -362,6 +384,8 @@ class CtypesBackend(BaseAsmieBackend):
             ]
             self._lib.asmie_ctx_get_embedding.restype = ctypes.c_int
 
+        self._init_v5_accelerators()
+
         if self._lora_path:
             self._attach_lora_file(self._lora_path)
 
@@ -371,6 +395,240 @@ class CtypesBackend(BaseAsmieBackend):
         self._mtime_iso = datetime.datetime.fromtimestamp(
             os.path.getmtime(self._model_path), tz=datetime.timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def _init_v5_accelerators(self) -> None:
+        """Wire v0.5.0 AsmieTokIndex, AsmieRadixCache & AsmieGrammarCache when available."""
+        asmie_py = self._asmie
+        lib = self._lib
+
+        # 1. O(1) Hash/Min-Heap Tokenizer Index
+        if hasattr(asmie_py, "AsmieTokIndex"):
+            try:
+                self._tok_index_obj = asmie_py.AsmieTokIndex(self._model)
+                if hasattr(self._ctx, "set_tok_index"):
+                    self._ctx.set_tok_index(self._tok_index_obj)
+            except Exception:
+                self._tok_index_obj = None
+        elif (
+            hasattr(lib, "asmie_tok_index_create")
+            and hasattr(lib, "asmie_tok_index_destroy")
+            and hasattr(lib, "asmie_tokenize_indexed")
+        ):
+            try:
+                lib.asmie_tok_index_create.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(asmie_py._CAsmieTokenizer),  # pylint: disable=protected-access
+                ]
+                lib.asmie_tok_index_create.restype = ctypes.c_int
+                lib.asmie_tok_index_destroy.argtypes = [ctypes.c_void_p]
+                lib.asmie_tok_index_destroy.restype = None
+                lib.asmie_tokenize_indexed.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_int32),
+                    ctypes.c_size_t,
+                    ctypes.POINTER(ctypes.c_size_t),
+                    ctypes.c_bool,
+                ]
+                lib.asmie_tokenize_indexed.restype = ctypes.c_int
+                ptr = ctypes.c_void_p()
+                st = lib.asmie_tok_index_create(
+                    ctypes.byref(ptr),
+                    ctypes.byref(self._model._model.tokenizer),  # pylint: disable=protected-access
+                )
+                if st == 0 and ptr.value:
+                    self._tok_index_ptr = ptr
+                    if hasattr(lib, "asmie_ctx_set_tok_index"):
+                        lib.asmie_ctx_set_tok_index.argtypes = [
+                            ctypes.POINTER(asmie_py._CAsmieCtx),  # pylint: disable=protected-access
+                            ctypes.c_void_p,
+                        ]
+                        lib.asmie_ctx_set_tok_index.restype = ctypes.c_int
+                        lib.asmie_ctx_set_tok_index(
+                            self._ctx._ctx_ptr, ptr  # pylint: disable=protected-access
+                        )
+            except Exception:
+                self._tok_index_ptr = None
+
+        # 2. Native Token-ID Radix Prefix Cache (disabled when --zeroize scrubs KV)
+        if not self._zeroize:
+            if hasattr(asmie_py, "AsmieRadixCache"):
+                try:
+                    self._radix_obj = asmie_py.AsmieRadixCache()
+                except Exception:
+                    self._radix_obj = None
+            elif (
+                hasattr(lib, "asmie_radix_cfg_default")
+                and hasattr(lib, "asmie_radix_cache_create")
+                and hasattr(lib, "asmie_radix_cache_destroy")
+                and hasattr(lib, "asmie_radix_cache_insert")
+                and hasattr(lib, "asmie_radix_cache_restore")
+            ):
+                try:
+                    lib.asmie_radix_cfg_default.argtypes = []
+                    lib.asmie_radix_cfg_default.restype = _CAsmieRadixCfg
+                    lib.asmie_radix_cache_create.argtypes = [
+                        ctypes.POINTER(ctypes.c_void_p),
+                        ctypes.POINTER(_CAsmieRadixCfg),
+                    ]
+                    lib.asmie_radix_cache_create.restype = ctypes.c_int
+                    lib.asmie_radix_cache_destroy.argtypes = [ctypes.c_void_p]
+                    lib.asmie_radix_cache_destroy.restype = None
+                    lib.asmie_radix_cache_insert.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.POINTER(asmie_py._CAsmieCtx),  # pylint: disable=protected-access
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.c_size_t,
+                    ]
+                    lib.asmie_radix_cache_insert.restype = ctypes.c_int
+                    lib.asmie_radix_cache_restore.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.POINTER(asmie_py._CAsmieCtx),  # pylint: disable=protected-access
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.c_size_t,
+                        ctypes.POINTER(ctypes.c_size_t),
+                    ]
+                    lib.asmie_radix_cache_restore.restype = ctypes.c_int
+
+                    rcfg = lib.asmie_radix_cfg_default()
+                    self._radix_min_prefix = max(4, int(rcfg.min_prefix_len))
+                    rptr = ctypes.c_void_p()
+                    if lib.asmie_radix_cache_create(ctypes.byref(rptr), ctypes.byref(rcfg)) == 0 and rptr.value:
+                        self._radix_ptr = rptr
+                except Exception:
+                    self._radix_ptr = None
+
+    def _ensure_json_grammar_cache(self) -> None:
+        """Lazily compile & attach precomputed JSON bitset cache on first JSON request."""
+        if self._json_gcache_attempted:
+            return
+        self._json_gcache_attempted = True
+        asmie_py = self._asmie
+        lib = self._lib
+
+        if hasattr(asmie_py, "AsmieGrammarCache"):
+            try:
+                self._json_gcache_obj = asmie_py.AsmieGrammarCache.json(self._model)
+                if hasattr(self._ctx, "set_grammar_cache"):
+                    self._ctx.set_grammar_cache(self._json_gcache_obj)
+                return
+            except Exception:
+                self._json_gcache_obj = None
+
+        if (
+            hasattr(lib, "asmie_grammar_cache_create")
+            and hasattr(lib, "asmie_grammar_cache_destroy")
+            and hasattr(lib, "asmie_ctx_set_grammar_cache")
+        ):
+            try:
+                lib.asmie_grammar_cache_create.argtypes = [
+                    ctypes.POINTER(ctypes.c_void_p),
+                    ctypes.POINTER(asmie_py._CAsmieTokenizer),  # pylint: disable=protected-access
+                    ctypes.c_int,
+                    ctypes.c_void_p,
+                    ctypes.c_uint32,
+                ]
+                lib.asmie_grammar_cache_create.restype = ctypes.c_int
+                lib.asmie_grammar_cache_destroy.argtypes = [ctypes.c_void_p]
+                lib.asmie_grammar_cache_destroy.restype = None
+                lib.asmie_ctx_set_grammar_cache.argtypes = [
+                    ctypes.POINTER(asmie_py._CAsmieCtx),  # pylint: disable=protected-access
+                    ctypes.c_void_p,
+                ]
+                lib.asmie_ctx_set_grammar_cache.restype = ctypes.c_int
+                gptr = ctypes.c_void_p()
+                st = lib.asmie_grammar_cache_create(
+                    ctypes.byref(gptr),
+                    ctypes.byref(self._model._model.tokenizer),  # pylint: disable=protected-access
+                    asmie_py.GRAMMAR_JSON,
+                    None,
+                    0,
+                )
+                if st == 0 and gptr.value:
+                    self._json_gcache_ptr = gptr
+                    lib.asmie_ctx_set_grammar_cache(
+                        self._ctx._ctx_ptr, gptr  # pylint: disable=protected-access
+                    )
+            except Exception:
+                self._json_gcache_ptr = None
+
+    def _tokenize_once(self, text: str, *, add_bos: bool = True) -> List[int]:
+        """Single-pass tokenization via O(1) AsmieTokIndex when available."""
+        if self._tok_index_obj is not None and hasattr(self._tok_index_obj, "tokenize"):
+            return list(self._tok_index_obj.tokenize(text, add_bos=add_bos))
+        if self._tok_index_ptr is not None and self._tok_index_ptr.value:
+            raw = text.encode("utf-8")
+            cap = max(len(raw) + 16, 64)
+            for _ in range(4):
+                buf = (ctypes.c_int32 * cap)()
+                out_count = ctypes.c_size_t(0)
+                st = self._lib.asmie_tokenize_indexed(
+                    self._tok_index_ptr,
+                    raw,
+                    len(raw),
+                    buf,
+                    cap,
+                    ctypes.byref(out_count),
+                    bool(add_bos),
+                )
+                if st == 0:
+                    return [int(buf[i]) for i in range(out_count.value)]
+                if st not in (self._asmie.ERR_BOUNDS, self._asmie.ERR_OOM):
+                    break
+                cap = max(out_count.value + 16, cap * 2 + 32)
+        return self._model.tokenize(text, add_bos=add_bos)
+
+    def _radix_try_restore(self, prefix_tokens: Sequence[int]) -> int:
+        """Restore longest cached KV prefix (< full prompt so final token emits logits)."""
+        if self._zeroize or len(prefix_tokens) < self._radix_min_prefix:
+            return 0
+        if self._radix_obj is not None and hasattr(self._radix_obj, "restore"):
+            try:
+                matched = int(self._radix_obj.restore(self._ctx, prefix_tokens))
+                return matched if 0 < matched <= len(prefix_tokens) else 0
+            except Exception:
+                return 0
+        if self._radix_ptr is not None and self._radix_ptr.value:
+            try:
+                n = len(prefix_tokens)
+                arr = (ctypes.c_int32 * n)(*(int(t) for t in prefix_tokens))
+                matched_c = ctypes.c_size_t(0)
+                st = self._lib.asmie_radix_cache_restore(
+                    self._radix_ptr,
+                    self._ctx._ctx_ptr,  # pylint: disable=protected-access
+                    arr,
+                    n,
+                    ctypes.byref(matched_c),
+                )
+                if st == 0 and 0 < matched_c.value <= n:
+                    return int(matched_c.value)
+            except Exception:
+                return 0
+        return 0
+
+    def _radix_try_insert(self, tokens: Sequence[int]) -> None:
+        """Insert evaluated KV prefix into the native Radix prefix cache."""
+        if self._zeroize or len(tokens) < self._radix_min_prefix:
+            return
+        if self._radix_obj is not None and hasattr(self._radix_obj, "insert"):
+            try:
+                self._radix_obj.insert(self._ctx, tokens)
+            except Exception:
+                pass
+            return
+        if self._radix_ptr is not None and self._radix_ptr.value:
+            try:
+                n = len(tokens)
+                arr = (ctypes.c_int32 * n)(*(int(t) for t in tokens))
+                self._lib.asmie_radix_cache_insert(
+                    self._radix_ptr,
+                    self._ctx._ctx_ptr,  # pylint: disable=protected-access
+                    arr,
+                    n,
+                )
+            except Exception:
+                pass
 
     def _apply_turboquant_ctx_recreate(
         self,
@@ -468,6 +726,9 @@ class CtypesBackend(BaseAsmieBackend):
             "cpu_arch": self._cpu.arch_name,
             "isa_features": list(self._cpu.isa_features),
             "native_embedding_api": self._has_ctx_get_embedding,
+            "tok_index_active": bool(self._tok_index_obj is not None or self._tok_index_ptr is not None),
+            "radix_cache_active": bool(self._radix_obj is not None or self._radix_ptr is not None),
+            "grammar_cache_active": bool(self._json_gcache_obj is not None or self._json_gcache_ptr is not None),
             "kv_type": self._kv_type,
             "lora_attached": self._lora_attached,
             "lora_path": self._lora_path or "",
@@ -487,33 +748,53 @@ class CtypesBackend(BaseAsmieBackend):
         on_token: Optional[Callable[[str], None]] = None,
     ) -> GenerationResult:
         stops = [s for s in (stop_seqs or []) if s]
+        max_stop_len = max((len(s) for s in stops), default=0)
         with self._lock:
-            self._ctx.reset_kv()
+            if json_mode:
+                self._ensure_json_grammar_cache()
+
             t0 = time.monotonic_ns()
-            prompt_ids = self._model.tokenize(prompt, add_bos=True)
+            # Tokenize ONCE via O(1) AsmieTokIndex (eliminates redundant double-tokenization!)
+            prompt_ids = self._tokenize_once(prompt, add_bos=True)
             prompt_count = max(1, len(prompt_ids))
 
+            # Attempt O(prefix_len) Radix KV prefix restore; otherwise reset KV cleanly
+            matched = (
+                self._radix_try_restore(prompt_ids[:-1])
+                if len(prompt_ids) > self._radix_min_prefix
+                else 0
+            )
+            if matched > 0:
+                eval_ids = prompt_ids[matched:]
+            else:
+                self._ctx.reset_kv()
+                eval_ids = prompt_ids
+
             acc_parts: List[str] = []
+            stop_window = ""
             gen_count = 0
             stopped_by_seq = False
 
             def _cb(_tok_id: int, piece: str) -> bool:
-                nonlocal gen_count, stopped_by_seq
+                nonlocal gen_count, stopped_by_seq, stop_window
                 gen_count += 1
                 acc_parts.append(piece)
                 if stops:
-                    joined = "".join(acc_parts)
+                    # O(L_stop) incremental sliding-window stop match (eliminates O(T^2) join!)
+                    stop_window = (stop_window + piece) if max_stop_len > 1 else piece
                     for st in stops:
-                        if st in joined:
+                        if st in stop_window:
                             stopped_by_seq = True
                             return False
+                    if max_stop_len > 1 and len(stop_window) >= max_stop_len:
+                        stop_window = stop_window[-(max_stop_len - 1) :]
                 if on_token is not None and piece:
                     on_token(piece)
                 return True
 
             t_gen0 = time.monotonic_ns()
-            raw_text = self._ctx.generate(
-                prompt,
+            gen_ids = self._ctx.generate_tokens(
+                eval_ids,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 top_k=top_k,
@@ -524,14 +805,21 @@ class CtypesBackend(BaseAsmieBackend):
             )
             t1 = time.monotonic_ns()
             perf = self._ctx.perf()
+            if not self._zeroize and len(prompt_ids) >= self._radix_min_prefix:
+                kv_seq = list(prompt_ids) + (list(gen_ids[:-1]) if len(gen_ids) > 1 else [])
+                self._radix_try_insert(kv_seq)
             if self._zeroize:
                 self._ctx.zeroize()
 
+        raw_text = "".join(acc_parts)
         if stopped_by_seq and stops:
+            cut_idx = -1
             for st in stops:
                 idx = raw_text.find(st)
-                if idx >= 0:
-                    raw_text = raw_text[:idx]
+                if idx >= 0 and (cut_idx < 0 or idx < cut_idx):
+                    cut_idx = idx
+            if cut_idx >= 0:
+                raw_text = raw_text[:cut_idx]
             finish_reason = "stop"
         elif gen_count >= max_tokens:
             finish_reason = "length"
@@ -556,7 +844,7 @@ class CtypesBackend(BaseAsmieBackend):
             hidden_dim = self._model.hidden_size
             for text in texts:
                 self._ctx.reset_kv()
-                ids = self._model.tokenize(text, add_bos=True)
+                ids = self._tokenize_once(text, add_bos=True)
                 if not ids:
                     ids = [1]
                 max_ctx = max(1, self._model.max_seq_len)
@@ -594,6 +882,28 @@ class CtypesBackend(BaseAsmieBackend):
                     self._lib.asmie_lora_free(ctypes.byref(self._lora_obj))
                     self._lora_obj = None
                     self._lora_attached = False
+                if self._radix_obj is not None and hasattr(self._radix_obj, "close"):
+                    self._radix_obj.close()
+                    self._radix_obj = None
+                elif self._radix_ptr is not None and self._radix_ptr.value:
+                    self._lib.asmie_radix_cache_destroy(self._radix_ptr)
+                    self._radix_ptr = None
+                if self._json_gcache_obj is not None and hasattr(self._json_gcache_obj, "close"):
+                    self._json_gcache_obj.close()
+                    self._json_gcache_obj = None
+                elif self._json_gcache_ptr is not None and self._json_gcache_ptr.value:
+                    if hasattr(self._lib, "asmie_ctx_set_grammar_cache") and self._ctx._ctx_ptr:
+                        self._lib.asmie_ctx_set_grammar_cache(self._ctx._ctx_ptr, None)
+                    self._lib.asmie_grammar_cache_destroy(self._json_gcache_ptr)
+                    self._json_gcache_ptr = None
+                if self._tok_index_obj is not None and hasattr(self._tok_index_obj, "close"):
+                    self._tok_index_obj.close()
+                    self._tok_index_obj = None
+                elif self._tok_index_ptr is not None and self._tok_index_ptr.value:
+                    if hasattr(self._lib, "asmie_ctx_set_tok_index") and self._ctx._ctx_ptr:
+                        self._lib.asmie_ctx_set_tok_index(self._ctx._ctx_ptr, None)
+                    self._lib.asmie_tok_index_destroy(self._tok_index_ptr)
+                    self._tok_index_ptr = None
                 self._ctx.close()
             finally:
                 self._model.close()

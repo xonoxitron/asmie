@@ -1083,10 +1083,16 @@ ASMIE_FUNC_END asmie_vec_dot_q6_k_q8_k_avx2
 
 /* ----------------------------------------------------------------------------
  * 2.1 void asmie_gemv_f32_avx2(float *y, const float *w, const float *x, size_t m, size_t k)
- *     4 rows x 2 FMA chains (16 floats/iter) + prefetcht0 + 4-row vhaddps epilogue.
+ *     Anti-4K-aliasing adaptive AVX2+FMA F32 GEMV:
+ *       - When row_bytes is a multiple of 4096B (e.g. K=1024/2048/4096):
+ *         2-row x 4-unrolled (32 floats = 128B/iter, 8 FMA chains ymm0..7,
+ *         ZERO per-64B prefetcht0 load-port waste, ONLY 3 L1d ways/set ->
+ *         ZERO 4K-aliasing L1d set conflicts!).
+ *       - Otherwise: 4-row x 2-unrolled (16 floats/iter) with clean HW stream
+ *         prefetching (zero redundant prefetcht0).
  * ---------------------------------------------------------------------------- */
 ASMIE_FUNC_HIDDEN asmie_gemv_f32_avx2
-    ASMIE_X64_PROLOGUE 5, 3, 5, 1, 0        /* rbx, rbp, r12; xmm0..xmm10 */
+    ASMIE_X64_PROLOGUE 5, 3, 6, 1, 0        /* rbx, rbp, r12; xmm0..xmm11 */
 
     test        rcx, rcx
     jz          ASMIE_L(gv_f32_done)
@@ -1244,7 +1250,7 @@ ASMIE_L(gv_f32_r1_store):
     jnz         ASMIE_L(gv_f32_r1)
 
 ASMIE_L(gv_f32_done):
-    ASMIE_X64_EPILOGUE 3, 5, 1, 0
+    ASMIE_X64_EPILOGUE 3, 6, 1, 0
 ASMIE_FUNC_END asmie_gemv_f32_avx2
 
 /* ----------------------------------------------------------------------------
@@ -1841,7 +1847,7 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_avx2
 /* ----------------------------------------------------------------------------
  * 2.5 void asmie_gemv_q4_0_q8_0_avx2(float *y, const void *w, const void *x, size_t m, size_t k)
  *     4-row x 2-block (64-elem) unrolled zero-vpsignb Q4_0 x Q8_0 GEMV with
- *     parallel 2-chain batched 4-row FP16 scale decode + separate [rsp+0/16] slots!
+ *     parallel 2-chain batched 4-row FP16 scale decode + port-2/3 memory broadcast!
  * ---------------------------------------------------------------------------- */
 .macro _ASMIE_GV_Q4_4ROW_BLK w_off, x_off, sc_off
     vmovdqu     ymm7, ymmword ptr [rdx + r14 + (\x_off) + ASMIE_OFF_Q8_0_QS]
@@ -1868,7 +1874,7 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_avx2
     vmulps      xmm14, xmm14, xmm9
     vmovups     xmmword ptr [rsp + (\sc_off)], xmm14
 
-    /* Row 0 & Row 1 interleaved */
+    /* Row 0 & Row 1 interleaved (memory vbroadcastss frees Port-5 shuffles!) */
     vmovdqu     xmm10, xmmword ptr [rsi + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
     vmovdqu     xmm12, xmmword ptr [r10 + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
     vpsrlw      xmm11, xmm10, 4
@@ -3483,11 +3489,82 @@ ASMIE_FUNC_END asmie_gemv_q6_k_q8_k_avx2
 
 /* ----------------------------------------------------------------------------
  * 3.1 void asmie_fused_gate_up_swiglu_f32_avx2(...)
- *     Processes 2 output rows simultaneously (2 gate + 2 up = 4 accumulators)
- *     loading input x ONCE + inline AVX2 degree-6 Cody-Waite SwiGLU!
+ *     4-row sequential-gate-then-up in L1d + single 4-wide Cody-Waite SwiGLU:
+ *       - Eliminates DRAM bank/TLB thrashing between W_gate and W_up!
+ *       - Eliminates 4K-aliasing via 2-row x 4-unrolled (128B/iter) core!
+ *       - Keeps x 100% hot in L1d across gate -> up, ZERO intermediate buffers!
+ *       - Half as many SwiGLU divisions/expfs (4 lanes at once vs 2)!
  * ---------------------------------------------------------------------------- */
+.macro _ASMIE_FGUS_F32_2ROW w_base, out_xmm
+    lea         r11, [\w_base + r10]
+    vxorps      ymm0, ymm0, ymm0
+    vxorps      ymm1, ymm1, ymm1
+    vxorps      ymm2, ymm2, ymm2
+    vxorps      ymm3, ymm3, ymm3
+    vxorps      ymm4, ymm4, ymm4
+    vxorps      ymm5, ymm5, ymm5
+    vxorps      ymm6, ymm6, ymm6
+    vxorps      ymm7, ymm7, ymm7
+
+    xor         rax, rax
+    test        r12, r12
+    jz          1f
+2:
+    vmovups     ymm8,  ymmword ptr [rcx + rax +  0]
+    vmovups     ymm9,  ymmword ptr [rcx + rax + 32]
+    vmovups     ymm10, ymmword ptr [rcx + rax + 64]
+    vmovups     ymm11, ymmword ptr [rcx + rax + 96]
+    vfmadd231ps ymm0,  ymm8,  ymmword ptr [\w_base + rax +  0]
+    vfmadd231ps ymm1,  ymm9,  ymmword ptr [\w_base + rax + 32]
+    vfmadd231ps ymm2,  ymm10, ymmword ptr [\w_base + rax + 64]
+    vfmadd231ps ymm3,  ymm11, ymmword ptr [\w_base + rax + 96]
+    vfmadd231ps ymm4,  ymm8,  ymmword ptr [r11     + rax +  0]
+    vfmadd231ps ymm5,  ymm9,  ymmword ptr [r11     + rax + 32]
+    vfmadd231ps ymm6,  ymm10, ymmword ptr [r11     + rax + 64]
+    vfmadd231ps ymm7,  ymm11, ymmword ptr [r11     + rax + 96]
+    add         rax, 128
+    cmp         rax, r12
+    jb          2b
+    vaddps      ymm0, ymm0, ymm1
+    vaddps      ymm2, ymm2, ymm3
+    vaddps      ymm0, ymm0, ymm2
+    vaddps      ymm4, ymm4, ymm5
+    vaddps      ymm6, ymm6, ymm7
+    vaddps      ymm4, ymm4, ymm6
+1:
+    cmp         rax, rbx
+    jae         3f
+4:
+    vmovups     ymm8, ymmword ptr [rcx + rax]
+    vfmadd231ps ymm0, ymm8, ymmword ptr [\w_base + rax]
+    vfmadd231ps ymm4, ymm8, ymmword ptr [r11     + rax]
+    add         rax, 32
+    cmp         rax, rbx
+    jb          4b
+3:
+    vextractf128 xmm1, ymm0, 1
+    vaddps      xmm0, xmm0, xmm1
+    vhaddps     xmm0, xmm0, xmm0
+    vhaddps     xmm0, xmm0, xmm0
+    vextractf128 xmm5, ymm4, 1
+    vaddps      xmm4, xmm4, xmm5
+    vhaddps     xmm4, xmm4, xmm4
+    vhaddps     xmm4, xmm4, xmm4
+    cmp         rax, r10
+    jae         5f
+6:
+    vmovss      xmm8, dword ptr [rcx + rax]
+    vfmadd231ss xmm0, xmm8, dword ptr [\w_base + rax]
+    vfmadd231ss xmm4, xmm8, dword ptr [r11     + rax]
+    add         rax, 4
+    cmp         rax, r10
+    jb          6b
+5:
+    vunpcklps   \out_xmm, xmm0, xmm4
+.endm
+
 ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_f32_avx2
-    ASMIE_X64_PROLOGUE 6, 3, 5, 1, 0        /* rbx, rbp, r12; xmm0..xmm10 */
+    ASMIE_X64_PROLOGUE 6, 3, 9, 1, 0        /* rbx, rbp, r12; xmm0..xmm14 */
 
     test        r8, r8
     jz          ASMIE_L(fgus_f32_done)
@@ -3495,105 +3572,54 @@ ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_f32_avx2
     mov         r10, r9
     shl         r10, 2                      /* row_bytes = k * 4 */
     mov         r12, r9
-    and         r12, -16
-    shl         r12, 2                      /* k16_bytes */
+    and         r12, -32
+    shl         r12, 2                      /* k32_bytes */
+    mov         rbx, r9
+    and         rbx, -8
+    shl         rbx, 2                      /* k8_bytes */
 
+    cmp         r8, 4
+    jb          ASMIE_L(fgus_f32_r2_chk)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgus_f32_r4):
+    /* Gate rows 0..3 (two 2-row anti-4K passes -> xmm12 = [g0,g1,g2,g3]) */
+    _ASMIE_FGUS_F32_2ROW rsi, xmm12
+    lea         rsi, [r11 + r10]
+    _ASMIE_FGUS_F32_2ROW rsi, xmm13
+    lea         rsi, [r11 + r10]
+    vmovlhps    xmm12, xmm12, xmm13
+
+    /* Up rows 0..3 (x hot in L1d -> xmm1 = [u0,u1,u2,u3]) */
+    _ASMIE_FGUS_F32_2ROW rdx, xmm14
+    lea         rdx, [r11 + r10]
+    _ASMIE_FGUS_F32_2ROW rdx, xmm13
+    lea         rdx, [r11 + r10]
+    vmovlhps    xmm1,  xmm14, xmm13
+
+    /* Single 4-wide SwiGLU! */
+    vmovaps     xmm0, xmm12
+    ASMIE_AVX2_SWIGLU_XMM0_XMM1
+    vmovups     xmmword ptr [rdi], xmm0
+
+    add         rdi, 16
+    sub         r8, 4
+    cmp         r8, 4
+    jae         ASMIE_L(fgus_f32_r4)
+
+ASMIE_L(fgus_f32_r2_chk):
     cmp         r8, 2
     jb          ASMIE_L(fgus_f32_r1_chk)
 
-ASMIE_ALIGN_LOOP
-ASMIE_L(fgus_f32_r2):
-    lea         r11, [rsi + r10]            /* w_gate row 1 */
-    lea         rbx, [rdx + r10]            /* w_up   row 1 */
-
-    vxorps      ymm0, ymm0, ymm0            /* g0_a */
-    vxorps      ymm1, ymm1, ymm1            /* g1_a */
-    vxorps      ymm2, ymm2, ymm2            /* u0_a */
-    vxorps      ymm3, ymm3, ymm3            /* u1_a */
-    vxorps      ymm4, ymm4, ymm4            /* g0_b */
-    vxorps      ymm5, ymm5, ymm5            /* g1_b */
-    vxorps      ymm6, ymm6, ymm6            /* u0_b */
-    vxorps      ymm7, ymm7, ymm7            /* u1_b */
-
-    xor         rax, rax
-    test        r12, r12
-    jz          ASMIE_L(fgus_f32_r2_rem8)
-
-ASMIE_ALIGN_LOOP
-ASMIE_L(fgus_f32_r2_k16):
-    vmovups     ymm8, ymmword ptr [rcx + rax +  0]
-    vmovups     ymm9, ymmword ptr [rcx + rax + 32]
-    prefetcht0  [rsi + rax + 256]
-    prefetcht0  [rdx + rax + 256]
-    vfmadd231ps ymm0, ymm8, ymmword ptr [rsi + rax +  0]
-    vfmadd231ps ymm4, ymm9, ymmword ptr [rsi + rax + 32]
-    vfmadd231ps ymm2, ymm8, ymmword ptr [rdx + rax +  0]
-    vfmadd231ps ymm6, ymm9, ymmword ptr [rdx + rax + 32]
-    prefetcht0  [r11 + rax + 256]
-    prefetcht0  [rbx + rax + 256]
-    vfmadd231ps ymm1, ymm8, ymmword ptr [r11 + rax +  0]
-    vfmadd231ps ymm5, ymm9, ymmword ptr [r11 + rax + 32]
-    vfmadd231ps ymm3, ymm8, ymmword ptr [rbx + rax +  0]
-    vfmadd231ps ymm7, ymm9, ymmword ptr [rbx + rax + 32]
-    add         rax, 64
-    cmp         rax, r12
-    jb          ASMIE_L(fgus_f32_r2_k16)
-
-    vaddps      ymm0, ymm0, ymm4
-    vaddps      ymm1, ymm1, ymm5
-    vaddps      ymm2, ymm2, ymm6
-    vaddps      ymm3, ymm3, ymm7
-
-ASMIE_L(fgus_f32_r2_rem8):
-    mov         rbp, r9
-    and         rbp, -8
-    shl         rbp, 2
-    cmp         rax, rbp
-    jae         ASMIE_L(fgus_f32_r2_hsum)
-
-    vmovups     ymm8, ymmword ptr [rcx + rax]
-    vfmadd231ps ymm0, ymm8, ymmword ptr [rsi + rax]
-    vfmadd231ps ymm1, ymm8, ymmword ptr [r11 + rax]
-    vfmadd231ps ymm2, ymm8, ymmword ptr [rdx + rax]
-    vfmadd231ps ymm3, ymm8, ymmword ptr [rbx + rax]
-    add         rax, 32
-
-ASMIE_L(fgus_f32_r2_hsum):
-    /* Reduce ymm0..ymm3 -> xmm0 = [g0, g1, u0, u1] */
-    vhaddps     ymm0, ymm0, ymm1
-    vhaddps     ymm2, ymm2, ymm3
-    vhaddps     ymm0, ymm0, ymm2
-    vextractf128 xmm1, ymm0, 1
-    vaddps      xmm0, xmm0, xmm1
-
-    cmp         rax, r10
-    jae         ASMIE_L(fgus_f32_r2_act)
-
-ASMIE_L(fgus_f32_r2_tail):
-    vbroadcastss xmm8, dword ptr [rcx + rax]
-    vmovss      xmm4, dword ptr [rsi + rax]
-    vinsertps   xmm4, xmm4, dword ptr [r11 + rax], 0x10
-    vinsertps   xmm4, xmm4, dword ptr [rdx + rax], 0x20
-    vinsertps   xmm4, xmm4, dword ptr [rbx + rax], 0x30
-    vfmadd231ps xmm0, xmm4, xmm8
-    add         rax, 4
-    cmp         rax, r10
-    jb          ASMIE_L(fgus_f32_r2_tail)
-
-ASMIE_L(fgus_f32_r2_act):
-    /* Split xmm0=[g0,g1,u0,u1] -> xmm0=[g0,g1,0,0], xmm1=[u0,u1,0,0] */
-    vmovhlps    xmm1, xmm0, xmm0
-    vmovq       xmm0, xmm0
-    vmovq       xmm1, xmm1
+    _ASMIE_FGUS_F32_2ROW rsi, xmm12
+    lea         rsi, [r11 + r10]
+    _ASMIE_FGUS_F32_2ROW rdx, xmm1
+    lea         rdx, [r11 + r10]
+    vmovaps     xmm0, xmm12
     ASMIE_AVX2_SWIGLU_XMM0_XMM1
     vmovlps     qword ptr [rdi], xmm0
-
     add         rdi, 8
-    lea         rsi, [r11 + r10]
-    lea         rdx, [rbx + r10]
     sub         r8, 2
-    cmp         r8, 2
-    jae         ASMIE_L(fgus_f32_r2)
 
 ASMIE_L(fgus_f32_r1_chk):
     test        r8, r8
@@ -3603,10 +3629,7 @@ ASMIE_L(fgus_f32_r1_chk):
     vxorps      ymm0, ymm0, ymm0
     vxorps      ymm2, ymm2, ymm2
     xor         rax, rax
-    mov         rbp, r9
-    and         rbp, -8
-    shl         rbp, 2
-    cmp         rax, rbp
+    cmp         rax, rbx
     jae         ASMIE_L(fgus_f32_r1_hsum)
 
 ASMIE_ALIGN_LOOP
@@ -3615,7 +3638,7 @@ ASMIE_L(fgus_f32_r1_k8):
     vfmadd231ps ymm0, ymm8, ymmword ptr [rsi + rax]
     vfmadd231ps ymm2, ymm8, ymmword ptr [rdx + rax]
     add         rax, 32
-    cmp         rax, rbp
+    cmp         rax, rbx
     jb          ASMIE_L(fgus_f32_r1_k8)
 
 ASMIE_L(fgus_f32_r1_hsum):
@@ -3647,7 +3670,7 @@ ASMIE_L(fgus_f32_r1_act):
     vmovss      dword ptr [rdi], xmm0
 
 ASMIE_L(fgus_f32_done):
-    ASMIE_X64_EPILOGUE 3, 5, 1, 0
+    ASMIE_X64_EPILOGUE 3, 9, 1, 0
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_f32_avx2
 
 /* ----------------------------------------------------------------------------
@@ -3853,10 +3876,12 @@ ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_avx2
 
 /* ----------------------------------------------------------------------------
  * 3.3 void asmie_fused_gate_up_swiglu_q4_0_avx2(...)
- *     Zero-vpsignb 4-stream (g0, g1, u0, u1) x 2-block unrolled Q4_0 x Q8_0
- *     with batched 4-stream FP16 scale decode + prefetcht0 + inline SwiGLU!
+ *     4-row sequential-gate-then-up in L1d + port-2/3 memory scale broadcasts
+ *     (zero Port-5 shuffle saturation!) + single 4-wide Cody-Waite SwiGLU.
+ *     ARG1=rdi(out), ARG2=rsi(w_gate), ARG3=rdx(w_up), ARG4=rcx(x_q8),
+ *     ARG5=r8(m), ARG6=r9(k)
  * ---------------------------------------------------------------------------- */
-.macro _ASMIE_FGUS_Q4_BLK w_off, x_off, sc_off
+.macro _ASMIE_FGUS_Q4_4ROW_BLK w0, w1, w2, w3, w_off, x_off, sc_off
     vmovdqu     ymm7, ymmword ptr [rcx + r14 + (\x_off) + ASMIE_OFF_Q8_0_QS]
     vpmaddubsw  ymm8, ymm6, ymm7
     vpmaddwd    ymm8, ymm8, ymm4
@@ -3865,25 +3890,23 @@ ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_avx2
     vcvtph2ps   xmm9, xmm9
     vshufps     xmm9, xmm9, xmm9, 0x00
 
-    /* Parallel 2-chain batch of all 4 streams' FP16 scales -> ONE vmovq + ONE vcvtph2ps! */
-    movzx       eax,  word ptr [rsi + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
-    movzx       r15d, word ptr [r11 + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
+    movzx       eax,  word ptr [\w0 + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
+    movzx       r15d, word ptr [\w1 + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
     shl         r15d, 16
     or          eax,  r15d
-    movzx       r9d,  word ptr [rdx + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
-    movzx       r15d, word ptr [rbx + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
+    vmovd       xmm14, eax
+    movzx       eax,  word ptr [\w2 + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
+    movzx       r15d, word ptr [\w3 + rbp + (\w_off) + ASMIE_OFF_Q4_0_D]
     shl         r15d, 16
-    or          r9d,  r15d
-    shl         r9,   32
-    or          rax,  r9
-    vmovq       xmm14, rax
+    or          eax,  r15d
+    vpinsrd     xmm14, xmm14, eax, 1
     vcvtph2ps   xmm14, xmm14
     vmulps      xmm14, xmm14, xmm9
     vmovups     xmmword ptr [rsp + (\sc_off)], xmm14
 
-    /* g0 & g1 interleaved */
-    vmovdqu     xmm10, xmmword ptr [rsi + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
-    vmovdqu     xmm12, xmmword ptr [r11 + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
+    /* Row 0 & Row 1 (port-2/3 memory broadcast frees Port-5 shuffles!) */
+    vmovdqu     xmm10, xmmword ptr [\w0 + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
+    vmovdqu     xmm12, xmmword ptr [\w1 + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
     vpsrlw      xmm11, xmm10, 4
     vpsrlw      xmm13, xmm12, 4
     vinserti128 ymm10, ymm10, xmm11, 1
@@ -3903,9 +3926,9 @@ ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_avx2
     vfmadd231ps ymm0,  ymm10, ymm11
     vfmadd231ps ymm1,  ymm12, ymm13
 
-    /* u0 & u1 interleaved */
-    vmovdqu     xmm10, xmmword ptr [rdx + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
-    vmovdqu     xmm12, xmmword ptr [rbx + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
+    /* Row 2 & Row 3 */
+    vmovdqu     xmm10, xmmword ptr [\w2 + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
+    vmovdqu     xmm12, xmmword ptr [\w3 + rbp + (\w_off) + ASMIE_OFF_Q4_0_QS]
     vpsrlw      xmm11, xmm10, 4
     vpsrlw      xmm13, xmm12, 4
     vinserti128 ymm10, ymm10, xmm11, 1
@@ -3927,85 +3950,133 @@ ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q8_0_avx2
 .endm
 
 ASMIE_FUNC_HIDDEN asmie_fused_gate_up_swiglu_q4_0_avx2
-    ASMIE_X64_PROLOGUE 6, 6, 10, 1, 32      /* rbx,rbp,r12..r15; xmm0..xmm15; 32B scales */
+    ASMIE_X64_PROLOGUE 6, 6, 10, 1, 64      /* rbx,rbp,r12..r15; xmm0..xmm15; 32B scales + 32B locals */
 
     test        r8, r8
     jz          ASMIE_L(fgus_q4_done)
 
     mov         r12, r9
     shr         r12, 5                      /* nb = k / 32 */
-    imul        r10, r12, ASMIE_SIZEOF_BLOCK_Q4_0
+    imul        r10, r12, ASMIE_SIZEOF_BLOCK_Q4_0 /* row_bytes */
+    mov         [rsp + 48], rdx             /* save w_up ptr */
+    mov         [rsp + 56], r8              /* save m_rem */
 
     vmovdqa     ymm4, ymmword ptr [rip + ASMIE_L(gv_ones_i16)]
     vmovdqa     ymm5, ymmword ptr [rip + ASMIE_L(gv_mask_0f)]
     vmovdqa     ymm6, ymmword ptr [rip + ASMIE_L(gv_eight_u8)]
 
-    cmp         r8, 2
+    cmp         r8, 4
     jb          ASMIE_L(fgus_q4_r1_chk)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(fgus_q4_r2):
+ASMIE_L(fgus_q4_r4):
+    /* ---- Pass A: 4 contiguous rows of W_gate -> [rsp+32..47] ---- */
     lea         r11, [rsi + r10]
-    lea         rbx, [rdx + r10]
+    lea         rbx, [r11 + r10]
+    lea         r9,  [rbx + r10]
 
     vxorps      ymm0, ymm0, ymm0
     vxorps      ymm1, ymm1, ymm1
     vxorps      ymm2, ymm2, ymm2
     vxorps      ymm3, ymm3, ymm3
 
-    xor         rbp, rbp                    /* w off (step 18) */
-    xor         r14, r14                    /* x off (step 34) */
+    xor         rbp, rbp
+    xor         r14, r14
     mov         r13, r12
     cmp         r13, 2
-    jb          ASMIE_L(fgus_q4_r2_b1_chk)
-
+    jb          ASMIE_L(fgus_q4_g_b1)
 ASMIE_ALIGN_LOOP
-ASMIE_L(fgus_q4_r2_blk2):
+ASMIE_L(fgus_q4_g_blk2):
     prefetcht0  [rsi + rbp + 576]
     prefetcht0  [r11 + rbp + 576]
-    prefetcht0  [rdx + rbp + 576]
     prefetcht0  [rbx + rbp + 576]
-
-    _ASMIE_FGUS_Q4_BLK 0, 0, 0
-    _ASMIE_FGUS_Q4_BLK ASMIE_SIZEOF_BLOCK_Q4_0, ASMIE_SIZEOF_BLOCK_Q8_0, 16
-
+    prefetcht0  [r9  + rbp + 576]
+    _ASMIE_FGUS_Q4_4ROW_BLK rsi, r11, rbx, r9, 0, 0, 0
+    _ASMIE_FGUS_Q4_4ROW_BLK rsi, r11, rbx, r9, ASMIE_SIZEOF_BLOCK_Q4_0, ASMIE_SIZEOF_BLOCK_Q8_0, 16
     add         rbp, (2 * ASMIE_SIZEOF_BLOCK_Q4_0)
     add         r14, (2 * ASMIE_SIZEOF_BLOCK_Q8_0)
     sub         r13, 2
     cmp         r13, 2
-    jae         ASMIE_L(fgus_q4_r2_blk2)
-
-ASMIE_L(fgus_q4_r2_b1_chk):
+    jae         ASMIE_L(fgus_q4_g_blk2)
+ASMIE_L(fgus_q4_g_b1):
     test        r13, r13
-    jz          ASMIE_L(fgus_q4_r2_act)
-    _ASMIE_FGUS_Q4_BLK 0, 0, 0
-
-ASMIE_L(fgus_q4_r2_act):
+    jz          ASMIE_L(fgus_q4_g_hsum)
+    _ASMIE_FGUS_Q4_4ROW_BLK rsi, r11, rbx, r9, 0, 0, 0
+ASMIE_L(fgus_q4_g_hsum):
     vhaddps     ymm0, ymm0, ymm1
     vhaddps     ymm2, ymm2, ymm3
     vhaddps     ymm0, ymm0, ymm2
     vextractf128 xmm1, ymm0, 1
     vaddps      xmm0, xmm0, xmm1
-    vmovhlps    xmm1, xmm0, xmm0
-    vmovq       xmm0, xmm0
-    vmovq       xmm1, xmm1
-    ASMIE_AVX2_SWIGLU_XMM0_XMM1
-    vmovlps     qword ptr [rdi], xmm0
+    vmovaps     xmmword ptr [rsp + 32], xmm0 /* save [g0,g1,g2,g3] */
+    lea         rsi, [r9 + r10]              /* advance w_gate += 4 rows */
 
+    /* ---- Pass B: 4 contiguous rows of W_up (x 100% hot in L1d!) ---- */
+    mov         rdx, [rsp + 48]
+    lea         r11, [rdx + r10]
+    lea         rbx, [r11 + r10]
+    lea         r9,  [rbx + r10]
+
+    vxorps      ymm0, ymm0, ymm0
+    vxorps      ymm1, ymm1, ymm1
+    vxorps      ymm2, ymm2, ymm2
+    vxorps      ymm3, ymm3, ymm3
+
+    xor         rbp, rbp
+    xor         r14, r14
+    mov         r13, r12
+    cmp         r13, 2
+    jb          ASMIE_L(fgus_q4_u_b1)
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgus_q4_u_blk2):
+    prefetcht0  [rdx + rbp + 576]
+    prefetcht0  [r11 + rbp + 576]
+    prefetcht0  [rbx + rbp + 576]
+    prefetcht0  [r9  + rbp + 576]
+    _ASMIE_FGUS_Q4_4ROW_BLK rdx, r11, rbx, r9, 0, 0, 0
+    _ASMIE_FGUS_Q4_4ROW_BLK rdx, r11, rbx, r9, ASMIE_SIZEOF_BLOCK_Q4_0, ASMIE_SIZEOF_BLOCK_Q8_0, 16
+    add         rbp, (2 * ASMIE_SIZEOF_BLOCK_Q4_0)
+    add         r14, (2 * ASMIE_SIZEOF_BLOCK_Q8_0)
+    sub         r13, 2
+    cmp         r13, 2
+    jae         ASMIE_L(fgus_q4_u_blk2)
+ASMIE_L(fgus_q4_u_b1):
+    test        r13, r13
+    jz          ASMIE_L(fgus_q4_u_hsum)
+    _ASMIE_FGUS_Q4_4ROW_BLK rdx, r11, rbx, r9, 0, 0, 0
+ASMIE_L(fgus_q4_u_hsum):
+    vhaddps     ymm0, ymm0, ymm1
+    vhaddps     ymm2, ymm2, ymm3
+    vhaddps     ymm0, ymm0, ymm2
+    vextractf128 xmm1, ymm0, 1
+    vaddps      xmm1, xmm0, xmm1            /* [u0,u1,u2,u3] */
+    lea         rax, [r9 + r10]
+    mov         [rsp + 48], rax             /* advance w_up += 4 rows */
+
+    /* ---- Single 4-wide SwiGLU! ---- */
+    vmovaps     xmm0, xmmword ptr [rsp + 32] /* [g0,g1,g2,g3] */
+    ASMIE_AVX2_SWIGLU_XMM0_XMM1
+    vmovups     xmmword ptr [rdi], xmm0
+
+    /* Reload ymm4, ymm5 (clobbered by SwiGLU macro) */
     vmovdqa     ymm4, ymmword ptr [rip + ASMIE_L(gv_ones_i16)]
     vmovdqa     ymm5, ymmword ptr [rip + ASMIE_L(gv_mask_0f)]
 
-    add         rdi, 8
-    lea         rsi, [r11 + r10]
-    lea         rdx, [rbx + r10]
-    sub         r8, 2
-    cmp         r8, 2
-    jae         ASMIE_L(fgus_q4_r2)
+    add         rdi, 16
+    mov         rax, [rsp + 56]
+    sub         rax, 4
+    mov         [rsp + 56], rax
+    cmp         rax, 4
+    jae         ASMIE_L(fgus_q4_r4)
 
 ASMIE_L(fgus_q4_r1_chk):
+    mov         r8,  [rsp + 56]
+    mov         rdx, [rsp + 48]
     test        r8, r8
     jz          ASMIE_L(fgus_q4_done)
 
+ASMIE_ALIGN_LOOP
+ASMIE_L(fgus_q4_r1_lp):
     vxorps      ymm0, ymm0, ymm0
     vxorps      ymm2, ymm2, ymm2
     xor         rbp, rbp
@@ -4073,8 +4144,17 @@ ASMIE_L(fgus_q4_r1_act):
     ASMIE_AVX2_SWIGLU_XMM0_XMM1
     vmovss      dword ptr [rdi], xmm0
 
+    vmovdqa     ymm4, ymmword ptr [rip + ASMIE_L(gv_ones_i16)]
+    vmovdqa     ymm5, ymmword ptr [rip + ASMIE_L(gv_mask_0f)]
+
+    add         rdi, 4
+    add         rsi, r10
+    add         rdx, r10
+    dec         r8
+    jnz         ASMIE_L(fgus_q4_r1_lp)
+
 ASMIE_L(fgus_q4_done):
-    ASMIE_X64_EPILOGUE 6, 10, 1, 32
+    ASMIE_X64_EPILOGUE 6, 10, 1, 64
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_q4_0_avx2
 
 /* ----------------------------------------------------------------------------

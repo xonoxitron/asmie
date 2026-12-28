@@ -1,5 +1,5 @@
 /*
- * ASMIE - Assembly Inference Engine (v0.4.1)
+ * ASMIE - Assembly Inference Engine (v0.5.0)
  * bindings/cpp/asmie.hpp - Header-Only Zero-Dependency C++17/C++20 RAII Wrapper
  *
  * Usage:
@@ -200,6 +200,8 @@ inline asmie_sandbox_status_t sandbox_lock(const SandboxConfig &cfg = SandboxCon
 /* Forward declarations */
 class Model;
 class Lora;
+class TokIndex;
+class GrammarCache;
 
 /* ============================================================================
  * 2. Zero-Malloc Constrained Decoding Grammar (JSON / ENUM FSM)
@@ -332,6 +334,26 @@ public:
     ContextParams &turboquant_kv(bool enabled = true) noexcept {
         if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_TURBOQUANT_KV; }
         else         { raw_.flags &= ~ASMIE_CTX_FLAG_TURBOQUANT_KV; }
+        return *this;
+    }
+    ContextParams &adaptive_turboquant(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT; }
+        return *this;
+    }
+    ContextParams &repack_weights(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_REPACK_WEIGHTS; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_REPACK_WEIGHTS; }
+        return *this;
+    }
+    ContextParams &fast_tokenizer(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_FAST_TOKENIZER; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_FAST_TOKENIZER; }
+        return *this;
+    }
+    ContextParams &flash_attn_v2(bool enabled = true) noexcept {
+        if (enabled) { raw_.flags |= ASMIE_CTX_FLAG_FLASH_ATTN_V2; }
+        else         { raw_.flags &= ~ASMIE_CTX_FLAG_FLASH_ATTN_V2; }
         return *this;
     }
     ContextParams &speculative_mode(asmie_spec_mode_t mode, uint32_t draft_k = 4U) noexcept {
@@ -838,6 +860,49 @@ public:
             std::rethrow_exception(bridge.exc);
         }
         check_status(st, "asmie_generate_speculative_ngram");
+        return stats;
+    }
+
+    inline void set_tok_index(const TokIndex *idx);
+    inline void set_grammar_cache(const GrammarCache *cache);
+
+    void set_adaptive_kv(const asmie_adaptive_kv_cfg_t *cfg) {
+        ensure_valid();
+        check_status(asmie_ctx_set_adaptive_kv(ctx_, cfg), "asmie_ctx_set_adaptive_kv");
+    }
+
+    void set_sampler_ext(const asmie_sampler_ext_t *ext) {
+        ensure_valid();
+        check_status(asmie_ctx_set_sampler_ext(ctx_, ext), "asmie_ctx_set_sampler_ext");
+    }
+
+    asmie_spec_stats_t generate_speculative_tree(
+        const std::vector<int32_t> &prompt_tokens,
+        uint32_t max_new_tokens,
+        const asmie_spec_tree_cfg_t *tcfg = nullptr,
+        const GenParams &params = GenParams(),
+        TokenCallback on_token = {}) {
+        ensure_valid();
+        asmie_spec_stats_t stats{};
+        CallbackBridge bridge{on_token ? &on_token : nullptr, nullptr, nullptr};
+        const asmie_token_cb cb = on_token ? &Context::trampoline : nullptr;
+        void *cb_ctx = on_token ? static_cast<void *>(&bridge) : nullptr;
+        const int32_t dummy_tok = 0;
+        const int32_t *prompt_ptr = prompt_tokens.empty() ? &dummy_tok : prompt_tokens.data();
+        const asmie_status_t st = asmie_generate_speculative_tree(
+            ctx_,
+            prompt_ptr,
+            prompt_tokens.size(),
+            max_new_tokens,
+            tcfg,
+            &params.raw().sampler,
+            cb,
+            cb_ctx,
+            &stats);
+        if (bridge.exc) {
+            std::rethrow_exception(bridge.exc);
+        }
+        check_status(st, "asmie_generate_speculative_tree");
         return stats;
     }
 
@@ -1377,6 +1442,355 @@ inline std::vector<float> linear_project(const std::vector<float> &in,
                  "asmie_linear_project_f32");
     return out;
 }
+
+/* ============================================================================
+ * 8. ASMIE v0.5.0 Acceleration RAII Wrappers (ASMIE_0.5)
+ * ============================================================================ */
+
+inline std::string_view accel_backend_name() noexcept {
+    const char *s = asmie_accel_backend_name();
+    return s ? std::string_view(s) : std::string_view("unknown");
+}
+
+inline uint32_t turboquant_packed_bytes_nbits(uint32_t d, uint32_t bits, uint32_t flags = 0U) noexcept {
+    return asmie_turboquant_packed_bytes_nbits(d, bits, flags);
+}
+
+inline std::vector<uint8_t> turboquant_pack_nbits(const std::vector<float> &src_rotated,
+                                                  uint32_t bits,
+                                                  uint32_t flags = 0U) {
+    if (src_rotated.empty() || src_rotated.size() > UINT32_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::turboquant_pack_nbits: invalid dim");
+    }
+    const uint32_t d = static_cast<uint32_t>(src_rotated.size());
+    const uint32_t need = asmie_turboquant_packed_bytes_nbits(d, bits, flags);
+    if (need == 0U) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::turboquant_pack_nbits: unsupported bit width");
+    }
+    std::vector<uint8_t> dst(need);
+    check_status(asmie_turboquant_pack_nbits(dst.data(), src_rotated.data(), d, bits, flags),
+                 "asmie_turboquant_pack_nbits");
+    return dst;
+}
+
+inline float turboquant_dot_nbits(const std::vector<float> &q_rotated,
+                                  const std::vector<uint8_t> &k_packed,
+                                  uint32_t bits,
+                                  uint32_t flags = 0U) {
+    if (q_rotated.empty() || q_rotated.size() > UINT32_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::turboquant_dot_nbits: invalid dim");
+    }
+    float out = 0.0f;
+    check_status(asmie_turboquant_dot_nbits(&out,
+                                            q_rotated.data(),
+                                            k_packed.data(),
+                                            static_cast<uint32_t>(q_rotated.size()),
+                                            bits,
+                                            flags),
+                 "asmie_turboquant_dot_nbits");
+    return out;
+}
+
+inline std::vector<float> turboquant_unpack_nbits(const std::vector<uint8_t> &src_packed,
+                                                  uint32_t d,
+                                                  uint32_t bits,
+                                                  uint32_t flags = 0U) {
+    std::vector<float> dst(d);
+    check_status(asmie_turboquant_unpack_nbits(dst.data(), src_packed.data(), d, bits, flags),
+                 "asmie_turboquant_unpack_nbits");
+    return dst;
+}
+
+inline size_t repack_bytes_required(asmie_dtype_t src_dtype,
+                                    size_t m,
+                                    size_t k,
+                                    asmie_repack_layout_t layout = ASMIE_REPACK_AUTO) noexcept {
+    return asmie_repack_bytes_required(src_dtype, m, k, layout);
+}
+
+inline std::vector<uint8_t> repack_weights(const void *src,
+                                           asmie_dtype_t src_dtype,
+                                           size_t m,
+                                           size_t k,
+                                           asmie_repack_layout_t layout = ASMIE_REPACK_AUTO) {
+    const size_t need = asmie_repack_bytes_required(src_dtype, m, k, layout);
+    if (need == 0U) {
+        throw Error(ASMIE_ERR_UNSUPPORTED, "asmie::repack_weights: unsupported layout/dtype");
+    }
+    std::vector<uint8_t> dst(need);
+    check_status(asmie_repack_weights(dst.data(), dst.size(), src, src_dtype, m, k, layout),
+                 "asmie_repack_weights");
+    return dst;
+}
+
+inline std::vector<float> gemv_repacked(const std::vector<uint8_t> &w_repacked,
+                                        const void *x_quant,
+                                        size_t m,
+                                        size_t k,
+                                        asmie_repack_layout_t layout) {
+    std::vector<float> y(m);
+    check_status(asmie_gemv_repacked(y.data(), w_repacked.data(), x_quant, m, k, layout),
+                 "asmie_gemv_repacked");
+    return y;
+}
+
+inline void sampler_apply_ext(std::vector<float> &logits,
+                              const std::vector<int32_t> &recent_tokens,
+                              asmie_sampler_ext_t &ext,
+                              uint64_t &rng_state) {
+    if (logits.empty() || logits.size() > UINT32_MAX || recent_tokens.size() > UINT32_MAX) {
+        throw Error(ASMIE_ERR_INVALID_ARG, "asmie::sampler_apply_ext: invalid size");
+    }
+    check_status(asmie_sampler_apply_ext(logits.data(),
+                                         static_cast<uint32_t>(logits.size()),
+                                         recent_tokens.empty() ? nullptr : recent_tokens.data(),
+                                         static_cast<uint32_t>(recent_tokens.size()),
+                                         &ext,
+                                         &rng_state),
+                 "asmie_sampler_apply_ext");
+}
+
+#if !ASMIE_FREESTANDING
+
+class TokIndex {
+public:
+    TokIndex() noexcept = default;
+    ~TokIndex() { reset(); }
+
+    TokIndex(const TokIndex &) = delete;
+    TokIndex &operator=(const TokIndex &) = delete;
+
+    TokIndex(TokIndex &&other) noexcept : idx_(other.idx_) { other.idx_ = nullptr; }
+    TokIndex &operator=(TokIndex &&other) noexcept {
+        if (this != &other) {
+            reset();
+            idx_ = other.idx_;
+            other.idx_ = nullptr;
+        }
+        return *this;
+    }
+
+    static TokIndex create(const Model &model) {
+        TokIndex t;
+        check_status(asmie_tok_index_create(&t.idx_, &model.tokenizer()), "asmie_tok_index_create");
+        return t;
+    }
+
+    void reset() noexcept {
+        if (idx_) {
+            asmie_tok_index_destroy(idx_);
+            idx_ = nullptr;
+        }
+    }
+
+    explicit operator bool() const noexcept { return idx_ != nullptr; }
+    const asmie_tok_index_t *raw() const noexcept { return idx_; }
+
+    std::vector<int32_t> tokenize(std::string_view text, bool add_bos = true) const {
+        if (!idx_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::TokIndex is empty");
+        }
+        size_t cap = text.size() + 16U;
+        if (cap < 64U) { cap = 64U; }
+        const char *ptr = text.empty() ? "" : text.data();
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::vector<int32_t> ids(cap);
+            size_t count = 0U;
+            const asmie_status_t st = asmie_tokenize_indexed(
+                idx_, ptr, text.size(), ids.data(), ids.size(), &count, add_bos);
+            if (st == ASMIE_OK) {
+                ids.resize(count);
+                return ids;
+            }
+            if (st != ASMIE_ERR_BOUNDS && st != ASMIE_ERR_OOM) {
+                check_status(st, "asmie_tokenize_indexed");
+            }
+            cap = (count > cap) ? (count + 16U) : (cap * 2U + 32U);
+        }
+        throw Error(ASMIE_ERR_BOUNDS, "asmie_tokenize_indexed: buffer exceeded limit");
+    }
+
+    std::string detokenize_batch(const std::vector<int32_t> &ids) const {
+        if (!idx_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::TokIndex is empty");
+        }
+        if (ids.empty()) {
+            return {};
+        }
+        size_t cap = ids.size() * 16U + 64U;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            std::string out(cap, '\0');
+            size_t out_len = 0U;
+            const asmie_status_t st = asmie_detokenize_batch(
+                idx_, ids.data(), ids.size(), out.data(), out.size(), &out_len);
+            if (st == ASMIE_OK) {
+                out.resize(out_len);
+                return out;
+            }
+            if (st != ASMIE_ERR_BOUNDS) {
+                check_status(st, "asmie_detokenize_batch");
+            }
+            cap = (out_len > cap) ? (out_len + 64U) : (cap * 2U + 64U);
+        }
+        throw Error(ASMIE_ERR_BOUNDS, "asmie_detokenize_batch: buffer exceeded limit");
+    }
+
+private:
+    asmie_tok_index_t *idx_ = nullptr;
+};
+
+class GrammarCache {
+public:
+    GrammarCache() noexcept = default;
+    ~GrammarCache() { reset(); }
+
+    GrammarCache(const GrammarCache &) = delete;
+    GrammarCache &operator=(const GrammarCache &) = delete;
+
+    GrammarCache(GrammarCache &&other) noexcept : cache_(other.cache_) { other.cache_ = nullptr; }
+    GrammarCache &operator=(GrammarCache &&other) noexcept {
+        if (this != &other) {
+            reset();
+            cache_ = other.cache_;
+            other.cache_ = nullptr;
+        }
+        return *this;
+    }
+
+    static GrammarCache create_json(const Model &model) {
+        GrammarCache gc;
+        check_status(asmie_grammar_cache_create(&gc.cache_, &model.tokenizer(),
+                                                ASMIE_GRAMMAR_JSON, nullptr, 0U),
+                     "asmie_grammar_cache_create");
+        return gc;
+    }
+
+    static GrammarCache create_spec(const Model &model,
+                                    asmie_grammar_v5_kind_t kind,
+                                    std::string_view spec) {
+        GrammarCache gc;
+        check_status(asmie_grammar_cache_create_spec(&gc.cache_, &model.tokenizer(),
+                                                     kind, spec.data(), spec.size()),
+                     "asmie_grammar_cache_create_spec");
+        return gc;
+    }
+
+    static GrammarCache load_file(const Model &model, const std::string &path) {
+        GrammarCache gc;
+        check_status(asmie_grammar_cache_load_file(&gc.cache_, &model.tokenizer(), path.c_str()),
+                     "asmie_grammar_cache_load_file");
+        return gc;
+    }
+
+    void save_file(const std::string &path) const {
+        if (!cache_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::GrammarCache is empty");
+        }
+        check_status(asmie_grammar_cache_save_file(cache_, path.c_str()),
+                     "asmie_grammar_cache_save_file");
+    }
+
+    void reset() noexcept {
+        if (cache_) {
+            asmie_grammar_cache_destroy(cache_);
+            cache_ = nullptr;
+        }
+    }
+
+    explicit operator bool() const noexcept { return cache_ != nullptr; }
+    const asmie_grammar_cache_t *raw() const noexcept { return cache_; }
+
+private:
+    asmie_grammar_cache_t *cache_ = nullptr;
+};
+
+class RadixCache {
+public:
+    RadixCache() noexcept = default;
+    ~RadixCache() { reset(); }
+
+    RadixCache(const RadixCache &) = delete;
+    RadixCache &operator=(const RadixCache &) = delete;
+
+    RadixCache(RadixCache &&other) noexcept : cache_(other.cache_) { other.cache_ = nullptr; }
+    RadixCache &operator=(RadixCache &&other) noexcept {
+        if (this != &other) {
+            reset();
+            cache_ = other.cache_;
+            other.cache_ = nullptr;
+        }
+        return *this;
+    }
+
+    static RadixCache create(const asmie_radix_cfg_t *cfg = nullptr) {
+        RadixCache rc;
+        check_status(asmie_radix_cache_create(&rc.cache_, cfg), "asmie_radix_cache_create");
+        return rc;
+    }
+
+    void reset() noexcept {
+        if (cache_) {
+            asmie_radix_cache_destroy(cache_);
+            cache_ = nullptr;
+        }
+    }
+
+    void clear() {
+        ensure_valid();
+        asmie_radix_cache_clear(cache_);
+    }
+
+    void insert(const Context &ctx, const std::vector<int32_t> &tokens) {
+        ensure_valid();
+        check_status(asmie_radix_cache_insert(cache_, ctx.raw(), tokens.data(), tokens.size()),
+                     "asmie_radix_cache_insert");
+    }
+
+    size_t longest_match(const std::vector<int32_t> &tokens, uint64_t *match_id_out = nullptr) const {
+        ensure_valid();
+        return asmie_radix_cache_longest_match(cache_, tokens.data(), tokens.size(), match_id_out);
+    }
+
+    size_t restore(Context &ctx, const std::vector<int32_t> &tokens) {
+        ensure_valid();
+        size_t matched = 0U;
+        check_status(asmie_radix_cache_restore(cache_, ctx.raw(), tokens.data(), tokens.size(), &matched),
+                     "asmie_radix_cache_restore");
+        return matched;
+    }
+
+    asmie_radix_stats_t stats() const {
+        ensure_valid();
+        asmie_radix_stats_t st{};
+        check_status(asmie_radix_cache_stats(cache_, &st), "asmie_radix_cache_stats");
+        return st;
+    }
+
+    explicit operator bool() const noexcept { return cache_ != nullptr; }
+
+private:
+    void ensure_valid() const {
+        if (!cache_) {
+            throw Error(ASMIE_ERR_STATE, "asmie::RadixCache is empty");
+        }
+    }
+
+    asmie_radix_cache_t *cache_ = nullptr;
+};
+
+inline void Context::set_tok_index(const TokIndex *idx) {
+    ensure_valid();
+    check_status(asmie_ctx_set_tok_index(ctx_, idx ? idx->raw() : nullptr),
+                 "asmie_ctx_set_tok_index");
+}
+
+inline void Context::set_grammar_cache(const GrammarCache *cache) {
+    ensure_valid();
+    check_status(asmie_ctx_set_grammar_cache(ctx_, cache ? cache->raw() : nullptr),
+                 "asmie_ctx_set_grammar_cache");
+}
+
+#endif /* !ASMIE_FREESTANDING */
 
 } /* namespace asmie */
 

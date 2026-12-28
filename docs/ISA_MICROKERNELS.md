@@ -27,8 +27,8 @@ Every platform selects the highest supported microkernel tier via `asmie_kernels
 
 | Arch | Priority Tier | Required ISA Extensions | Vector Width | Primary Hot Instructions | Target Footprint / Class |
 | :--- | :---: | :--- | :---: | :--- | :--- |
-| **x86_64** | 1 | `AVX-512F + BW + VL + VNNI (+FP16)` | 512-bit (`zmm0..31`) | `vfmadd231ps`, `vpdpbusd`, `vpshufb zmm` | Xeon / EPYC / Zen4+ |
-| **x86_64** | 2 | `AVX2 + FMA + F16C` *(Host Native)* | 256-bit (`ymm0..15`) | `vfmadd231ps`, `vpmaddubsw`, `vpshufb`, `vcvtph2ps` | Desktop / Laptop / Cloud |
+| **x86_64** | 1 | `AVX-512F + BW + VL + VNNI (+BF16/+FP16)` | 512-bit (`zmm0..31`) | `vfmadd231ps`, `vpdpbusd`, `vdpbf16ps`, `vpshufb zmm` | Xeon / EPYC / Zen4+ |
+| **x86_64** | 2 | `AVX2 + FMA + F16C (+AVX-VNNI)` *(Host Native)* | 256-bit (`ymm0..15`) | `vfmadd231ps`, `{vex} vpdpbusd`, `vpmaddubsw`, `vpshufb`, `vcvtph2ps` | Desktop / Laptop / Cloud (Alder Lake+ AVX-VNNI) |
 | **x86_64** | 3 | `SSE2 (+SSSE3)` *(Baseline)* | 128-bit (`xmm0..15`) | `mulps`, `addps`, `pmaddubsw`, `pshufb` | Any x86_64 since 2003 |
 | **AArch64** | 1 | `SVE2` | VLA 128-2048b (`z0..31`) | `fmla z`, `sdot z`, `tbl z` | Neoverse V2 / Graviton4 / ARMv9 |
 | **AArch64** | 2 | `NEON + DotProd + I8MM + FP16` | 128-bit (`v0..31`) | `smmla`, `sdot`, `fmla v.8h`, `tbl` | Apple M2-M4 / Graviton3 / Cortex-X2+ |
@@ -939,7 +939,21 @@ WebAssembly kernels live in `src/kernels/wasm/*.wat` (compiled via `wat2wasm` or
 
 Every Phase 2 assembly kernel MUST pass:
 1. **Cross-Assembler Cleanliness**: Zero warnings under `gcc`, `aarch64-linux-gnu-gcc`, and `arm-none-eabi-gcc` (`-mcpu=cortex-m0plus`, `-mcpu=cortex-m4`, `-mcpu=cortex-m55`), non-executable `.note.GNU-stack`, `.thumb_func` bit-0 verified via `readelf -s`.
-2. **ABI & Stack-Canary Compliance**: Verified calling-convention harness confirming all callee-saved GPRs (`rbx, rbp, r12-r15`, plus `rdi, rsi, xmm6-xmm15` on Win64; `x19-x28, d8-d15` on AArch64; `r4-r11, s16-s31` on ARM32) are bit-identically preserved and stack alignment (`16B` / `8B`) holds across edge sizes (`n = 0, 1, 7, 15, 31, 32, 33, 128, 256, 4096`).
+2. **ABI & Stack-Canary Compliance**: Verified calling-convention harness (`tests/test_isa_parity.c`, including the `v0.5.0` explicit Win64 `XMM6..XMM15` callee-saved register canary) confirming all callee-saved GPRs (`rbx, rbp, r12-r15`, plus `rdi, rsi, xmm6-xmm15` on Win64; `x19-x28, d8-d15` on AArch64; `r4-r11, s16-s31` on ARM32) are bit-identically preserved and stack alignment (`16B` / `8B`) holds across edge sizes (`n = 0, 1, 7, 15, 31, 32, 33, 128, 256, 4096`).
 3. **Numerical Parity vs Freestanding C99 Reference**:
    - Integer dot products (`Q8_0`, `Q4_0`, `Q4_K`, `TQ1_58`): **exact bit-for-bit integer sum parity**, final FP32 relative error `< 1e-5`.
    - Transcendentals (`expf`, `rmsnorm`, `swiglu`, `softmax`, `flash_attn_head_f32`): max relative error `< 1e-5` (and `<= 3 ULP` for `expf` across `[-87.3, +88.3]`).
+
+### 9.3 `v0.5.0` Canonical Repacked Weight Layouts & Extended Microkernels (`asmie_kops_v5_t`)
+
+`v0.5.0` adds online SIMD weight repacking (`include/asmie/asmie_accel.h`, `src/accel/asmie_repack.c`) with fixed canonical byte layouts shared across x86-64 (`AVX2`/`AVX-VNNI`/`AVX-512`) and AArch64 (`NEON`/`DotProd`/`I8MM` KleidiAI-style `smmla`):
+
+| Repack Layout | Group Rows (`R`) | Block Elements (`QK`) | Bytes / Tile | Packing Layout |
+| :--- | :---: | :---: | :---: | :--- |
+| `ASMIE_REPACK_Q4_0_R4` | 4 | 32 | **72 B** | `f16 d[4]` (+0), row-contiguous `qs[4][16]` (+8) |
+| `ASMIE_REPACK_Q4_0_R8` | 8 | 32 | **144 B** | `f16 d[8]` (+0), row-contiguous `qs[8][16]` (+16) |
+| `ASMIE_REPACK_Q8_0_R8` | 8 | 32 | **272 B** | `f16 d[8]` (+0), row-contiguous `qs[8][32]` (+16) |
+| `ASMIE_REPACK_Q4_K_R4` | 4 | 256 | **608 B** | 4-row interleaved `Q4_K` super-block header + `qs` |
+| `ASMIE_REPACK_Q4_K_R8` | 8 | 256 | **1,216 B** | 8-row interleaved `Q4_K` super-block header + `qs` |
+
+All `v0.5.0` kernels (repacked GEMV, arbitrary-`M` tiled `Q4_K`/`Q6_K`/`MXFP4`/`TQ1_58` GEMM, FA-2 GQA/tree attention, 1-bit QJL inner product, and hardware CRC32) are registered via private `asmie_kops_v5_t` without changing `sizeof(asmie_kops_t) == 472`.

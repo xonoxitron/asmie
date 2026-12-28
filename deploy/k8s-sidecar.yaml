@@ -1,4 +1,4 @@
-# ASMIE - Assembly Inference Engine v0.4.1
+# ASMIE - Assembly Inference Engine v0.5.0
 # Hardened Kubernetes Pod Sidecar Pattern (OpenAI + Ollama + Prometheus Metrics)
 #
 # Demonstrates running `asmie-sidecar` alongside an application container inside
@@ -17,7 +17,7 @@ metadata:
   name: app-with-asmie-sidecar
   labels:
     app.kubernetes.io/name: asmie-sidecar
-    app.kubernetes.io/version: "0.4.1"
+    app.kubernetes.io/version: "0.5.0"
     app.kubernetes.io/component: inference-sidecar
 spec:
   replicas: 1
@@ -28,7 +28,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: asmie-sidecar
-        app.kubernetes.io/version: "0.4.1"
+        app.kubernetes.io/version: "0.5.0"
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: "11434"
@@ -44,7 +44,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: asmie-sidecar
-          image: ghcr.io/xonoxitron/asmie-sidecar:0.4.1
+          image: ghcr.io/xonoxitron/asmie-sidecar:0.5.0
           imagePullPolicy: IfNotPresent
           args:
             - "--host"
@@ -116,7 +116,7 @@ spec:
             - name: tmp-dir
               mountPath: /tmp
         - name: workload-app
-          image: python:3.12-slim-bookworm
+          image: python:3.13-slim-bookworm
           imagePullPolicy: IfNotPresent
           command:
             - "python3"

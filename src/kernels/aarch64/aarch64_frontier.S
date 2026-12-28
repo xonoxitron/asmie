@@ -37,9 +37,42 @@ ASMIE_L(mxfp4_e2m1_x2_lut):
     .text
 
 /* ============================================================================
+ * Helper Macros for Register-Resident 64-Point FWHT (Stages 1..6 in 16 Q-regs)
+ * ============================================================================ */
+
+/* Complete 8-point FWHT on (va, vb) in place; uses v24..v29 as scratch. */
+.macro A64_FWHT8 va, vb
+    uzp1    v24.4s, \va\().4s, \vb\().4s
+    uzp2    v25.4s, \va\().4s, \vb\().4s
+    fadd    v26.4s, v24.4s, v25.4s
+    fsub    v27.4s, v24.4s, v25.4s
+    zip1    v28.4s, v26.4s, v27.4s
+    zip2    v29.4s, v26.4s, v27.4s
+    trn1    v24.2d, v28.2d, v29.2d
+    trn2    v25.2d, v28.2d, v29.2d
+    fadd    v26.4s, v24.4s, v25.4s
+    fsub    v27.4s, v24.4s, v25.4s
+    zip1    v28.2d, v26.2d, v27.2d
+    zip2    v29.2d, v26.2d, v27.2d
+    fadd    \va\().4s, v28.4s, v29.4s
+    fsub    \vb\().4s, v28.4s, v29.4s
+.endm
+
+/* In-place butterfly (va, vb) -> (va + vb, va - vb) using v24 scratch. */
+.macro A64_FWHT_BFLY va, vb
+    fadd    v24.4s, \va\().4s, \vb\().4s
+    fsub    \vb\().4s, \va\().4s, \vb\().4s
+    mov     \va\().16b, v24.16b
+.endm
+
+/* ============================================================================
  * 1. In-Place Unscaled Fast Walsh-Hadamard Transform (FWHT)
  *    void asmie_fwht_f32_neon(float *x, uint32_t n)
- *    x0 = x, w1 = n (power of 2; fast path for n >= 8, safe for n = 0,1,2,4)
+ *    x0 = x, w1 = n (power of 2)
+ *    - n >= 64 : Fused 6-stage 64-pt register-resident kernel (16 Q-regs
+ *                v0..v7, v16..v23 -> 1 load + 1 store for d=64, 0 spills!)
+ *    - n = 16,32 : Fused 4-stage 16-pt register-resident kernel
+ *    - n = 2,4,8 : Dedicated zero-spill fast paths
  *    Leaf function: ZERO stack spills, ZERO callee-saved regs clobbered!
  * ============================================================================ */
 ASMIE_FUNC_HIDDEN asmie_fwht_f32_neon
@@ -47,38 +80,96 @@ ASMIE_FUNC_HIDDEN asmie_fwht_f32_neon
     mov     w1, w1                          /* zero-extend n into x1 */
     cmp     x1, #2
     b.lo    ASMIE_L(fwht_done)
+    cmp     x1, #64
+    b.lo    ASMIE_L(fwht_lt64)
+
+    /* --- Fused Stages 1..6 (complete 64-pt FWHT purely in v0..v7, v16..v23!) --- */
+    mov     x2, x0
+    lsr     x3, x1, #6                      /* n / 64 blocks */
+ASMIE_ALIGN_LOOP
+ASMIE_L(fwht_64_blk):
+    ldp     q0,  q1,  [x2, #0]
+    ldp     q2,  q3,  [x2, #32]
+    ldp     q4,  q5,  [x2, #64]
+    ldp     q6,  q7,  [x2, #96]
+    ldp     q16, q17, [x2, #128]
+    ldp     q18, q19, [x2, #160]
+    ldp     q20, q21, [x2, #192]
+    ldp     q22, q23, [x2, #224]
+
+    /* Stages 1, 2, 3 (8-pt FWHT on each pair) */
+    A64_FWHT8 v0,  v1
+    A64_FWHT8 v2,  v3
+    A64_FWHT8 v4,  v5
+    A64_FWHT8 v6,  v7
+    A64_FWHT8 v16, v17
+    A64_FWHT8 v18, v19
+    A64_FWHT8 v20, v21
+    A64_FWHT8 v22, v23
+
+    /* Stage 4 (stride 8 = 2 Q-regs) */
+    A64_FWHT_BFLY v0,  v2
+    A64_FWHT_BFLY v1,  v3
+    A64_FWHT_BFLY v4,  v6
+    A64_FWHT_BFLY v5,  v7
+    A64_FWHT_BFLY v16, v18
+    A64_FWHT_BFLY v17, v19
+    A64_FWHT_BFLY v20, v22
+    A64_FWHT_BFLY v21, v23
+
+    /* Stage 5 (stride 16 = 4 Q-regs) */
+    A64_FWHT_BFLY v0,  v4
+    A64_FWHT_BFLY v1,  v5
+    A64_FWHT_BFLY v2,  v6
+    A64_FWHT_BFLY v3,  v7
+    A64_FWHT_BFLY v16, v20
+    A64_FWHT_BFLY v17, v21
+    A64_FWHT_BFLY v18, v22
+    A64_FWHT_BFLY v19, v23
+
+    /* Stage 6 (stride 32 = 8 Q-regs) */
+    A64_FWHT_BFLY v0,  v16
+    A64_FWHT_BFLY v1,  v17
+    A64_FWHT_BFLY v2,  v18
+    A64_FWHT_BFLY v3,  v19
+    A64_FWHT_BFLY v4,  v20
+    A64_FWHT_BFLY v5,  v21
+    A64_FWHT_BFLY v6,  v22
+    A64_FWHT_BFLY v7,  v23
+
+    stp     q0,  q1,  [x2, #0]
+    stp     q2,  q3,  [x2, #32]
+    stp     q4,  q5,  [x2, #64]
+    stp     q6,  q7,  [x2, #96]
+    stp     q16, q17, [x2, #128]
+    stp     q18, q19, [x2, #160]
+    stp     q20, q21, [x2, #192]
+    stp     q22, q23, [x2, #224]
+    add     x2, x2, #256
+    subs    x3, x3, #1
+    b.ne    ASMIE_L(fwht_64_blk)
+
+    mov     x4, #64                         /* resume outer stages at h = 64 */
+    b       ASMIE_L(fwht_stage_chk)
+
+ASMIE_L(fwht_lt64):
     cmp     x1, #8
     b.lo    ASMIE_L(fwht_small)
 
-    /* --- Fused Stages 1, 2, 3 (strides 1, 2, 4 -> complete 8-pt FWHT) --- */
-    mov     x2, x0                          /* p = x */
-    lsr     x3, x1, #3                      /* n / 8 blocks */
+    /* --- Fused Stages 1..3 (8-pt FWHT) for n = 8, 16, 32 --- */
+    mov     x2, x0
+    lsr     x3, x1, #3
 ASMIE_ALIGN_LOOP
 ASMIE_L(fwht_s123):
-    ldp     q0, q1, [x2]                    /* v0=[x0..x3], v1=[x4..x7] */
-    /* Stage 1 (stride 1) */
-    uzp1    v2.4s, v0.4s, v1.4s             /* [x0, x2, x4, x6] */
-    uzp2    v3.4s, v0.4s, v1.4s             /* [x1, x3, x5, x7] */
-    fadd    v4.4s, v2.4s, v3.4s             /* [s0, s2, s4, s6] */
-    fsub    v5.4s, v2.4s, v3.4s             /* [d0, d2, d4, d6] */
-    zip1    v0.4s, v4.4s, v5.4s             /* [s0, d0, s2, d2] */
-    zip2    v1.4s, v4.4s, v5.4s             /* [s4, d4, s6, d6] */
-    /* Stage 2 (stride 2) */
-    trn1    v2.2d, v0.2d, v1.2d             /* [(s0,d0), (s4,d4)] */
-    trn2    v3.2d, v0.2d, v1.2d             /* [(s2,d2), (s6,d6)] */
-    fadd    v4.4s, v2.4s, v3.4s
-    fsub    v5.4s, v2.4s, v3.4s
-    zip1    v0.2d, v4.2d, v5.2d             /* 4-pt FWHT of x[0..3] */
-    zip2    v1.2d, v4.2d, v5.2d             /* 4-pt FWHT of x[4..7] */
-    /* Stage 3 (stride 4) */
-    fadd    v2.4s, v0.4s, v1.4s
-    fsub    v3.4s, v0.4s, v1.4s
-    stp     q2, q3, [x2], #32
+    ldp     q0, q1, [x2]
+    A64_FWHT8 v0, v1
+    stp     q0, q1, [x2], #32
     subs    x3, x3, #1
     b.ne    ASMIE_L(fwht_s123)
 
-    /* --- Stages h = 8, 16, 32, ... < n (all h multiples of 8 floats!) --- */
     mov     x4, #8                          /* h = 8 */
+
+    /* --- Outer stages h = 8/64, ... < n (all h multiples of 8 floats!) --- */
 ASMIE_L(fwht_stage_chk):
     cmp     x4, x1
     b.hs    ASMIE_L(fwht_done)
@@ -142,6 +233,110 @@ ASMIE_L(fwht_n4):
 ASMIE_L(fwht_done):
     ret
 ASMIE_FUNC_END asmie_fwht_f32_neon
+
+/* ============================================================================
+ * 1b. Vectorized NEON Rademacher Sign-Flip + Optional Scale Pass for FWHT
+ *     void asmie_fwht_sign_scale_f32_neon(float *x, const uint32_t *masks,
+ *                                         uint32_t n, float scale)
+ *     x0 = x, x1 = sign_masks (each 0x00000000 or 0x80000000; NULL = scale only),
+ *     w2 = n, s0 = scale (1.0f = sign flip only).
+ *     Processes 16 floats/iter purely in NEON (eor + fmul)!
+ * ============================================================================ */
+ASMIE_FUNC_HIDDEN asmie_fwht_sign_scale_f32_neon
+    cbz     x0, ASMIE_L(fwss_done)
+    mov     w2, w2
+    cbz     x2, ASMIE_L(fwss_done)
+    dup     v16.4s, v0.s[0]                 /* scale */
+    cbz     x1, ASMIE_L(fwss_scale_only)
+
+    cmp     x2, #16
+    b.lo    ASMIE_L(fwss_m4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(fwss_m16):
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    ldp     q4, q5, [x1], #32
+    ldp     q6, q7, [x1], #32
+    fmul    v0.4s, v0.4s, v16.4s
+    fmul    v1.4s, v1.4s, v16.4s
+    fmul    v2.4s, v2.4s, v16.4s
+    fmul    v3.4s, v3.4s, v16.4s
+    eor     v0.16b, v0.16b, v4.16b
+    eor     v1.16b, v1.16b, v5.16b
+    eor     v2.16b, v2.16b, v6.16b
+    eor     v3.16b, v3.16b, v7.16b
+    stp     q0, q1, [x0], #32
+    stp     q2, q3, [x0], #32
+    sub     x2, x2, #16
+    cmp     x2, #16
+    b.hs    ASMIE_L(fwss_m16)
+
+ASMIE_L(fwss_m4):
+    cmp     x2, #4
+    b.lo    ASMIE_L(fwss_m1)
+ASMIE_L(fwss_m4l):
+    ldr     q0, [x0]
+    ldr     q4, [x1], #16
+    fmul    v0.4s, v0.4s, v16.4s
+    eor     v0.16b, v0.16b, v4.16b
+    str     q0, [x0], #16
+    sub     x2, x2, #4
+    cmp     x2, #4
+    b.hs    ASMIE_L(fwss_m4l)
+
+ASMIE_L(fwss_m1):
+    cbz     x2, ASMIE_L(fwss_done)
+ASMIE_L(fwss_m1l):
+    ldr     s0, [x0]
+    ldr     w4, [x1], #4
+    fmul    s0, s0, s16
+    fmov    w5, s0
+    eor     w5, w5, w4
+    str     w5, [x0], #4
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(fwss_m1l)
+    ret
+
+ASMIE_L(fwss_scale_only):
+    cmp     x2, #16
+    b.lo    ASMIE_L(fwss_s4)
+ASMIE_ALIGN_LOOP
+ASMIE_L(fwss_s16):
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    fmul    v0.4s, v0.4s, v16.4s
+    fmul    v1.4s, v1.4s, v16.4s
+    fmul    v2.4s, v2.4s, v16.4s
+    fmul    v3.4s, v3.4s, v16.4s
+    stp     q0, q1, [x0], #32
+    stp     q2, q3, [x0], #32
+    sub     x2, x2, #16
+    cmp     x2, #16
+    b.hs    ASMIE_L(fwss_s16)
+
+ASMIE_L(fwss_s4):
+    cmp     x2, #4
+    b.lo    ASMIE_L(fwss_s1)
+ASMIE_L(fwss_s4l):
+    ldr     q0, [x0]
+    fmul    v0.4s, v0.4s, v16.4s
+    str     q0, [x0], #16
+    sub     x2, x2, #4
+    cmp     x2, #4
+    b.hs    ASMIE_L(fwss_s4l)
+
+ASMIE_L(fwss_s1):
+    cbz     x2, ASMIE_L(fwss_done)
+ASMIE_L(fwss_s1l):
+    ldr     s0, [x0]
+    fmul    s0, s0, s16
+    str     s0, [x0], #4
+    subs    x2, x2, #1
+    b.ne    ASMIE_L(fwss_s1l)
+
+ASMIE_L(fwss_done):
+    ret
+ASMIE_FUNC_END asmie_fwht_sign_scale_f32_neon
 
 /* ============================================================================
  * Helper Macro: Decode OCP MX v1.0 E8M0 exponent in \wreg -> 0.5 * 2^(e-127)

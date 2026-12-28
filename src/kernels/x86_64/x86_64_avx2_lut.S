@@ -207,12 +207,27 @@ ASMIE_FUNC_END asmie_lut_build_tq1_58_avx2
 
 /* ============================================================================
  * 2. void asmie_vec_dot_tq1_58_lut_avx2(float *out, const void *w_row, const void *lut, size_t n)
- *    Row-major `asmie_block_tq1_58_t` (34B) x `asmie_lut_block_tq1_58_t` (1056B).
- *    Split-half nibble layout: qs[j]&0xF -> lut[j], qs[j]>>4 -> lut[j+32].
- *    Exact bit-for-bit integer accumulation!
+ *    High-IPC 8-byte unrolled 4-accumulator LUT dot product (saturates both
+ *    L1d load ports at 2 lookups/cycle, zero vpgatherdd latency stall!):
+ *      - Loads 8 packed weight bytes into a 64-bit GPR once per 16 LUT lookups
+ *      - Accumulates into 4 independent int32 chains to hide add dependency
+ *      - Bit-exact integer parity with portable C!
  * ============================================================================ */
+.macro _ASMIE_TQ_VDOT_PAIR lo_off, hi_off, acc_lo, acc_hi
+    mov         r9, r8
+    and         r9d, 0x0F
+    movsx       r9d, byte ptr [r10 + r9 + \lo_off]
+    add         \acc_lo, r9d
+    shr         r8, 4
+    mov         r9, r8
+    and         r9d, 0x0F
+    movsx       r9d, byte ptr [r11 + r9 + \hi_off]
+    add         \acc_hi, r9d
+    shr         r8, 4
+.endm
+
 ASMIE_FUNC_HIDDEN asmie_vec_dot_tq1_58_lut_avx2
-    ASMIE_X64_PROLOGUE 4, 2, 0, 1, 0        /* rbx, rbp; xmm0..xmm2 */
+    ASMIE_X64_PROLOGUE 4, 3, 0, 1, 0        /* rbx, rbp, r12; xmm0..xmm5 */
 
     vxorps      xmm0, xmm0, xmm0
     shr         rcx, 7                      /* nb = n / 128 */
@@ -221,62 +236,72 @@ ASMIE_FUNC_HIDDEN asmie_vec_dot_tq1_58_lut_avx2
 
 ASMIE_ALIGN_LOOP
 ASMIE_L(vdot_tq_blk):
-    xor         r8d, r8d                    /* exact int32 block sum */
-    xor         r9,  r9                     /* j = 0..31 */
-    lea         r10, [rdx + 0]              /* lut[0..31] ptr (step 16) */
-    lea         r11, [rdx + 512]            /* lut[32..63] ptr (step 16) */
+    xor         eax, eax
+    xor         ebx, ebx
+    xor         ebp, ebp
+    xor         r12d, r12d
+    mov         r10, rdx                    /* lut[0..31] */
+    lea         r11, [rdx + 512]            /* lut[32..63] */
 
-ASMIE_ALIGN_LOOP
-ASMIE_L(vdot_tq_j4):
-    /* Unroll 4 bytes (8 pairs = 16 ternary MACs) per iter */
-    movzx       eax, byte ptr [rsi + ASMIE_OFF_TQ1_58_QS + r9 + 0]
-    mov         ebx, eax
-    and         eax, 0x0F
-    shr         ebx, 4
-    movsx       ebp, byte ptr [r10 + rax +  0]
-    add         r8d, ebp
-    movsx       ebp, byte ptr [r11 + rbx +  0]
-    add         r8d, ebp
+    /* Chunk 0: bytes 0..7 -> lut[0..7] & lut[32..39] */
+    mov         r8, qword ptr [rsi + ASMIE_OFF_TQ1_58_QS + 0]
+    _ASMIE_TQ_VDOT_PAIR   0,   0, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  16,  16, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  32,  32, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  48,  48, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  64,  64, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  80,  80, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  96,  96, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR 112, 112, ebp, r12d
 
-    movzx       eax, byte ptr [rsi + ASMIE_OFF_TQ1_58_QS + r9 + 1]
-    mov         ebx, eax
-    and         eax, 0x0F
-    shr         ebx, 4
-    movsx       ebp, byte ptr [r10 + rax + 16]
-    add         r8d, ebp
-    movsx       ebp, byte ptr [r11 + rbx + 16]
-    add         r8d, ebp
+    /* Chunk 1: bytes 8..15 -> lut[8..15] & lut[40..47] */
+    add         r10, 128
+    add         r11, 128
+    mov         r8, qword ptr [rsi + ASMIE_OFF_TQ1_58_QS + 8]
+    _ASMIE_TQ_VDOT_PAIR   0,   0, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  16,  16, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  32,  32, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  48,  48, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  64,  64, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  80,  80, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  96,  96, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR 112, 112, ebp, r12d
 
-    movzx       eax, byte ptr [rsi + ASMIE_OFF_TQ1_58_QS + r9 + 2]
-    mov         ebx, eax
-    and         eax, 0x0F
-    shr         ebx, 4
-    movsx       ebp, byte ptr [r10 + rax + 32]
-    add         r8d, ebp
-    movsx       ebp, byte ptr [r11 + rbx + 32]
-    add         r8d, ebp
+    /* Chunk 2: bytes 16..23 -> lut[16..23] & lut[48..55] */
+    add         r10, 128
+    add         r11, 128
+    mov         r8, qword ptr [rsi + ASMIE_OFF_TQ1_58_QS + 16]
+    _ASMIE_TQ_VDOT_PAIR   0,   0, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  16,  16, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  32,  32, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  48,  48, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  64,  64, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  80,  80, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  96,  96, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR 112, 112, ebp, r12d
 
-    movzx       eax, byte ptr [rsi + ASMIE_OFF_TQ1_58_QS + r9 + 3]
-    mov         ebx, eax
-    and         eax, 0x0F
-    shr         ebx, 4
-    movsx       ebp, byte ptr [r10 + rax + 48]
-    add         r8d, ebp
-    movsx       ebp, byte ptr [r11 + rbx + 48]
-    add         r8d, ebp
+    /* Chunk 3: bytes 24..31 -> lut[24..31] & lut[56..63] */
+    add         r10, 128
+    add         r11, 128
+    mov         r8, qword ptr [rsi + ASMIE_OFF_TQ1_58_QS + 24]
+    _ASMIE_TQ_VDOT_PAIR   0,   0, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  16,  16, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  32,  32, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  48,  48, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  64,  64, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR  80,  80, ebp, r12d
+    _ASMIE_TQ_VDOT_PAIR  96,  96, eax, ebx
+    _ASMIE_TQ_VDOT_PAIR 112, 112, ebp, r12d
 
-    add         r10, 64
-    add         r11, 64
-    add         r9,  4
-    cmp         r9,  32
-    jb          ASMIE_L(vdot_tq_j4)
+    add         eax, ebx
+    add         ebp, r12d
+    add         eax, ebp
+    vcvtsi2ss   xmm2, xmm2, eax
 
-    /* Scale by f16_to_f32(w.d) * lut.d and accumulate */
-    movzx       eax, word ptr [rsi + ASMIE_OFF_TQ1_58_D]
-    vmovd       xmm1, eax
+    movzx       r9d, word ptr [rsi + ASMIE_OFF_TQ1_58_D]
+    vmovd       xmm1, r9d
     vcvtph2ps   xmm1, xmm1
     vmulss      xmm1, xmm1, dword ptr [rdx + ASMIE_OFF_TQ1_58_LUT_D]
-    vcvtsi2ss   xmm2, xmm2, r8d
     vfmadd231ss xmm0, xmm2, xmm1
 
     add         rsi, ASMIE_SIZEOF_BLOCK_TQ1_58
@@ -286,7 +311,7 @@ ASMIE_L(vdot_tq_j4):
 
 ASMIE_L(vdot_tq_done):
     vmovss      dword ptr [rdi], xmm0
-    ASMIE_X64_EPILOGUE 2, 0, 1, 0
+    ASMIE_X64_EPILOGUE 3, 0, 1, 0
 ASMIE_FUNC_END asmie_vec_dot_tq1_58_lut_avx2
 
 /* ============================================================================
@@ -800,6 +825,10 @@ ASMIE_SECTION_RODATA
 ASMIE_ALIGN_32
 ASMIE_L(lut_mask_0f):
     .fill 32, 1, 0x0F
+ASMIE_L(lut_gath_off):
+    .long 0, 16, 32, 48, 64, 80, 96, 112
+ASMIE_L(lut_mask_0f_d):
+    .long 15, 15, 15, 15, 15, 15, 15, 15
 ASMIE_L(lut_ones_u8):
     .fill 32, 1, 0x01
 ASMIE_L(lut_abs_mask):

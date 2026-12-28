@@ -22,25 +22,60 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install toolchains, Ninja, shellcheck, Node.js & Python
+      - name: Install toolchains, Ninja, shellcheck, QEMU, Node.js & Python
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ make cmake ninja-build shellcheck nodejs \
+            gcc g++ make cmake ninja-build shellcheck nodejs qemu-user-static \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross \
             gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross \
             gcc-arm-none-eabi binutils-arm-none-eabi \
             python3 python3-pil
 
-      - name: Strict 9-target header ABI check (all 10 public headers incl. asmie_nano, asmie_frontier, asmie_multimodal)
+      - name: Strict 9-target header ABI check (all 11 public headers incl. asmie_accel, asmie_nano, asmie_frontier, asmie_multimodal)
         run: |
           python3 scripts/check_version_parity.py
           make check-headers
 
-      - name: Build native library, shared library, CLI & run full test suite (all 8 C suites incl. test_frontier)
+      - name: Build native library, shared library, CLI & run full test suite (all 10 C suites incl. test_v5_accel & test_zero_malloc_hotpath)
         run: |
           make PROFILE=native all shared
           make PROFILE=native test
+
+      - name: Enforce explicit 0-malloc decode hot-path gate (-Wl,--wrap=malloc/calloc/realloc/free)
+        run: |
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -DASMIE_WRAP_MALLOC \
+            -Iinclude -Itests tests/test_zero_malloc_hotpath.c build/native/libasmie.a \
+            -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
+            -lm -lpthread -o build/native/tests/test_zero_malloc_wrapped
+          build/native/tests/test_zero_malloc_wrapped
+
+      - name: Live x86_64 multi-ISA QEMU verification (Haswell AVX2 + qemu64 SSE2 + AVX-512 ZMM audit)
+        run: |
+          set -euo pipefail
+          for cpu in "Haswell" "qemu64"; do
+            echo "=== Live QEMU x86_64 tier: -cpu $cpu ==="
+            qemu-x86_64-static -cpu "$cpu" build/native/tests/test_kernels
+            qemu-x86_64-static -cpu "$cpu" build/native/tests/test_isa_parity
+            qemu-x86_64-static -cpu "$cpu" build/native/tests/test_frontier
+            qemu-x86_64-static -cpu "$cpu" build/native/tests/test_v5_accel
+          done
+          # Verify compiled 512-bit ZMM AVX-512/VNNI instructions in libasmie.so
+          ZMM_VNNI=$(objdump -d build/native/libasmie.so | grep -c 'vpdpbusd.*%zmm' || true)
+          ZMM_FMA=$(objdump -d build/native/libasmie.so | grep -c 'vfmadd231ps.*%zmm' || true)
+          echo "Verified ZMM AVX-512 instructions in libasmie.so: vpdpbusd=${ZMM_VNNI}, vfmadd231ps=${ZMM_FMA}"
+          test "$ZMM_VNNI" -ge 50
+          test "$ZMM_FMA" -ge 50
+          # Opportunistically execute live AVX-512 under QEMU TCG when supported by the runner's QEMU version
+          if qemu-x86_64-static -cpu max build/native/asmie-cli --host-features --json 2>/dev/null | grep -q '"x86-avx512f"'; then
+            echo "=== Live QEMU x86_64 AVX-512 TCG supported -> running full AVX-512 suite ==="
+            qemu-x86_64-static -cpu max build/native/tests/test_kernels
+            qemu-x86_64-static -cpu max build/native/tests/test_isa_parity
+            qemu-x86_64-static -cpu max build/native/tests/test_frontier
+            qemu-x86_64-static -cpu max build/native/tests/test_v5_accel
+          else
+            echo "Note: runner qemu-x86_64-static TCG does not emulate AVX-512; ZMM disassembly + Haswell/qemu64 live tests passed."
+          fi
 
       - name: Run live hardware roofline & head-to-head proof suite (bench_prove.py --quick)
         run: |
@@ -60,8 +95,14 @@ jobs:
           ./scripts/asmie-up --selftest
           bash tests/test_e2e_dx.sh
 
-      - name: Build pure freestanding ISO C99 portable profile (zero libc, zero asm)
-        run: make PROFILE=portable lib
+      - name: Build pure freestanding ISO C99 portable profile (zero libc, zero asm) & audit link purity
+        run: |
+          set -euo pipefail
+          make PROFILE=portable lib
+          DEF=$(nm --defined-only build/portable/libasmie.a | awk 'NF==3 && $2 ~ /^[A-Za-z]$/ {print $3}' | sort -u)
+          UNDEF=$(nm -u build/portable/libasmie.a | awk '$1=="U" {print $2}' | sort -u)
+          EXT=$(comm -23 <(printf '%s\n' "$UNDEF") <(printf '%s\n' "$DEF") | grep -Ev '^_GLOBAL_OFFSET_TABLE_$|^__aeabi_' || true)
+          test -z "$EXT" || { echo "FAIL: External libc/libm symbols in portable build: $EXT"; exit 1; }
 
       - name: Build & run full test suite under ASan + UBSan + LSan
         run: make PROFILE=sanitize test
@@ -84,12 +125,12 @@ jobs:
           shellcheck -S style -s bash scripts/install.sh
           shellcheck -S style -s sh scripts/asmie-up
           shellcheck tests/test_e2e_dx.sh
-          python3 -m py_compile bindings/python/asmie.py tools/asmie_up.py examples/22_ollama_openai_sidecar/asmie_sidecar.py
+          python3 -m py_compile bindings/python/asmie.py tools/asmie_up.py examples/22_ollama_openai_sidecar/asmie_sidecar.py bench/run_head_to_head.py bench/compare_json.py benchmarks/bench_prove.py scripts/check_version_parity.py
           for std in c++17 c++20; do
             g++ -std="$std" -Wall -Wextra -Werror -pedantic -Wshadow -Iinclude -Ibindings/cpp \
               -x c++ -c -o /dev/null - << 'EOF'
           #include "asmie.hpp"
-          int check_cpp_binding() { return static_cast<int>(asmie::detect_isa() & ASMIE_ISA_PORTABLE); }
+          int check_cpp_binding() { return static_cast<int>(asmie::detect_isa() & ASMIE_ISA_PORTABLE) + static_cast<int>(asmie::turboquant_packed_bytes_nbits(128U, 3U, 0U)); }
           EOF
           done
           ASMIE_LIB_PATH="$(pwd)/build/native/libasmie.so" python3 -c "
@@ -111,8 +152,10 @@ jobs:
               with asmie.AsmieNanoContext(nm) as nctx:
                   logits = nctx.forward(1)
                   assert len(logits) == 64
-          print('Frontier backend:', asmie.frontier_backend_name())
+          print('Frontier backend:', asmie.frontier_backend_name(), '| Accel backend:', asmie.accel_backend_name())
           assert asmie.turboquant_packed_bytes(128) == 50
+          assert asmie.turboquant_packed_bytes_nbits(128, 3, asmie.ADAPTIVE_KV_FLAG_QJL_RESIDUAL) == 68
+          assert asmie.repack_bytes_required(asmie.DTYPE_Q4_0, 8, 256, asmie.REPACK_Q4_0_R8) == 1152
           "
           ASMIE_CLI_PATH="$(pwd)/build/native/asmie-cli" node bindings/node/test_node.mjs
           if command -v go >/dev/null 2>&1; then
@@ -172,11 +215,24 @@ jobs:
             gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf libc6-dev-armhf-cross \
             qemu-user-static make python3
 
-      - name: Cross-compile & live-test AArch64 (SVE2/I8MM/DotProd/NEON) on QEMU
+      - name: Cross-compile & live-test AArch64 across 4 CPU tiers (NEON, SDOT, I8MM, SVE2) + BTI audit on QEMU
         run: |
+          set -euo pipefail
           make PROFILE=aarch64 all shared
           aarch64-linux-gnu-readelf -h build/aarch64/asmie-cli | grep -i "AArch64"
+          # Verify AArch64 BTI note on every ASMIE compiled PIC object (cross CRT objects lack BTI notes)
+          for obj in $(find build/aarch64/pic -name '*.o' | sort); do
+            aarch64-linux-gnu-readelf -n "$obj" | grep -q 'AArch64 feature:.*BTI' || { echo "FAIL: Missing BTI note in $obj"; exit 1; }
+          done
+          # Full suite on SVE2 (-cpu max)
           make PROFILE=aarch64 QEMU="qemu-aarch64-static -cpu max" test
+          # Targeted ISA-tier verification across NEON (cortex-a53), SDOT (neoverse-n1) & I8MM (max,sve=off)
+          for cpu in "cortex-a53" "neoverse-n1" "max,sve=off"; do
+            echo "=== Live QEMU AArch64 tier: -cpu $cpu ==="
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static -cpu "$cpu" build/aarch64/tests/test_kernels
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static -cpu "$cpu" build/aarch64/tests/test_isa_parity
+            QEMU_LD_PREFIX=/usr/aarch64-linux-gnu qemu-aarch64-static -cpu "$cpu" build/aarch64/tests/test_v5_accel
+          done
 
       - name: Cross-compile & live-test ARMv7-A hard-float (NEON/DSP) on QEMU
         run: |
@@ -205,25 +261,22 @@ jobs:
           make mcu-nano
           make -C mcu verify-nano-isa run-nano-sim verify-nano-qemu
 
-      - name: Enforce strict Full (<24 KB / <16 KB) & ASMIE-NANO (<3 KB / <2 KB) size gates
+      - name: Enforce exact <= v0.4.1 bare-metal byte-lock gates across all 6 Cortex-M ELFs
         run: |
-          for elf in build/mcu/asmie_cm4f.elf build/mcu/asmie_cm4.elf build/mcu/asmie_cm0plus.elf; do
+          set -euo pipefail
+          for spec in \
+            "build/mcu/asmie_cm4f.elf:19304:14576" \
+            "build/mcu/asmie_cm4.elf:21032:14576" \
+            "build/mcu/asmie_cm0plus.elf:24388:14576" \
+            "build/mcu/asmie_nano_cm0plus.elf:2956:1528" \
+            "build/mcu/asmie_nano_cm3_8k.elf:2896:1528" \
+            "build/mcu/asmie_nano_cm4.elf:2952:1528"; do
+            IFS=':' read -r elf max_t max_s <<< "$spec"
             TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
-            DATA_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data" {print $2}')
-            BSS_B=$(arm-none-eabi-size -A "$elf"  | awk '$1==".bss"  {print $2}')
-            SRAM_B=$((DATA_B + BSS_B))
-            echo "Checking Full $elf: .text=${TEXT_B} B (limit 24576 B), SRAM=${SRAM_B} B (limit 16384 B)"
-            test "$TEXT_B" -lt 24576
-            test "$SRAM_B" -lt 16384
-          done
-          for elf in build/mcu/asmie_nano_cm0plus.elf build/mcu/asmie_nano_cm3_8k.elf build/mcu/asmie_nano_cm4.elf; do
-            TEXT_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".text" {print $2}')
-            DATA_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data" {print $2}')
-            BSS_B=$(arm-none-eabi-size -A "$elf"  | awk '$1==".bss"  {print $2}')
-            SRAM_B=$((DATA_B + BSS_B))
-            echo "Checking Nano $elf: .text=${TEXT_B} B (limit 3072 B), SRAM=${SRAM_B} B (limit 2048 B)"
-            test "$TEXT_B" -lt 3072
-            test "$SRAM_B" -lt 2048
+            SRAM_B=$(arm-none-eabi-size -A "$elf" | awk '$1==".data"||$1==".bss" {sum+=$2} END {print sum+0}')
+            echo "Zero-regression MCU gate $elf: .text=${TEXT_B} B (<=${max_t} B), SRAM=${SRAM_B} B (<=${max_s} B)"
+            test "$TEXT_B" -le "$max_t"
+            test "$SRAM_B" -le "$max_s"
           done
 
   # 4. macOS (Mach-O x86_64 Live + Apple Silicon arm64 Mach-O Assembly)
@@ -233,12 +286,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Build native Mach-O static, shared (.dylib), CLI, examples & run tests
+      - name: Build native Mach-O static, shared (.dylib), CLI, examples & run tests + export audit
         run: |
           make PROFILE=native all shared examples
           make PROFILE=native test
           make PROFILE=native test-examples
           make demo
+          LEAKS=$(nm -gU build/native/libasmie.dylib | awk '$2=="T" {print $3}' | grep -Ev '^_asmie_' || true)
+          test -z "$LEAKS" || { echo "FAIL: Unexpected Mach-O exports: $LEAKS"; exit 1; }
 
       - name: Cross-assemble all Apple Silicon arm64 Mach-O assembly kernels
         run: |
@@ -291,6 +346,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ctest --test-dir build/win-mingw --output-on-failure
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dll = Get-ChildItem -Path build/win-mingw -Filter "*asmie*.dll" | Select-Object -First 1
+          if (-not $dll) { Write-Error "Missing built Windows DLL"; exit 1 }
+          $exp = objdump -p $dll.FullName
+          if (-not ($exp -match "asmie_accel_backend_name")) {
+            Write-Error "Missing ASMIE_0.5 export in $($dll.Name)"; exit 1
+          }
 
       - name: Build & test with MSVC (Portable C99 + C++17 header check)
         if: matrix.toolchain == 'msvc'

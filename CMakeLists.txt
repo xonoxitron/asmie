@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.18)
 
 project(asmie
-    VERSION 0.4.1
+    VERSION 0.5.0
     DESCRIPTION "ASMIE - Pure Cross-Platform Assembly LLM Inference Engine"
     LANGUAGES C ASM
 )
@@ -175,6 +175,7 @@ file(GLOB ASMIE_CORE_SRCS CONFIGURE_DEPENDS
     "src/runtime/*.c"
     "src/nano/*.c"
     "src/frontier/*.c"
+    "src/accel/*.c"
     "src/multimodal/*.c"
     "src/kernels/common/*.c"
     "src/kernels/portable/*.c"
@@ -228,6 +229,9 @@ if(ASMIE_LIB_SRCS)
                     LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/pkg/libasmie.map"
                 )
             endif()
+        endif()
+        if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pkg/libasmie.def")
+            target_sources(asmie_shared PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/pkg/libasmie.def")
         endif()
         list(APPEND ASMIE_INSTALL_TARGETS asmie_shared)
     endif()

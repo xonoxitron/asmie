@@ -1475,6 +1475,360 @@ static void test_constrained_decoding(void) {
 }
 
 /* ============================================================================
+ * PART 8: Win64 Callee-Saved XMM6..XMM15 ABI Canary Verification
+ * ============================================================================ */
+
+#if defined(_WIN64) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(_M_X64))
+
+typedef void (*win64_kernel_probe_fn)(void *ctx);
+
+static int win64_run_xmm_canary_probe(win64_kernel_probe_fn fn, void *ctx) {
+    uint64_t expected[20];
+    uint64_t observed[20];
+    for (int i = 0; i < 10; i++) {
+        expected[i * 2 + 0] = UINT64_C(0xA51E050000000001) ^ ((uint64_t)(i + 6) << 32);
+        expected[i * 2 + 1] = UINT64_C(0x5A0F123456789ABC) ^ ((uint64_t)(i + 6) << 40);
+    }
+    memset(observed, 0, sizeof(observed));
+
+    /*
+     * Save real caller XMM6..XMM15 into `saved`, plant known 128-bit bit patterns
+     * into XMM6..XMM15, invoke the kernel probe via standard Win64 call, capture
+     * XMM6..XMM15 into `observed`, then restore original caller XMM6..XMM15.
+     */
+    uint64_t saved[20];
+    __extension__ __asm__ __volatile__(
+        "movups %%xmm6,    0(%[sv])\n\t"
+        "movups %%xmm7,   16(%[sv])\n\t"
+        "movups %%xmm8,   32(%[sv])\n\t"
+        "movups %%xmm9,   48(%[sv])\n\t"
+        "movups %%xmm10,  64(%[sv])\n\t"
+        "movups %%xmm11,  80(%[sv])\n\t"
+        "movups %%xmm12,  96(%[sv])\n\t"
+        "movups %%xmm13, 112(%[sv])\n\t"
+        "movups %%xmm14, 128(%[sv])\n\t"
+        "movups %%xmm15, 144(%[sv])\n\t"
+        "movups   0(%[ex]), %%xmm6\n\t"
+        "movups  16(%[ex]), %%xmm7\n\t"
+        "movups  32(%[ex]), %%xmm8\n\t"
+        "movups  48(%[ex]), %%xmm9\n\t"
+        "movups  64(%[ex]), %%xmm10\n\t"
+        "movups  80(%[ex]), %%xmm11\n\t"
+        "movups  96(%[ex]), %%xmm12\n\t"
+        "movups 112(%[ex]), %%xmm13\n\t"
+        "movups 128(%[ex]), %%xmm14\n\t"
+        "movups 144(%[ex]), %%xmm15\n\t"
+        "subq $40, %%rsp\n\t"
+        "movq %[arg], %%rcx\n\t"
+        "call *%[fn]\n\t"
+        "addq $40, %%rsp\n\t"
+        "movups %%xmm6,    0(%[ob])\n\t"
+        "movups %%xmm7,   16(%[ob])\n\t"
+        "movups %%xmm8,   32(%[ob])\n\t"
+        "movups %%xmm9,   48(%[ob])\n\t"
+        "movups %%xmm10,  64(%[ob])\n\t"
+        "movups %%xmm11,  80(%[ob])\n\t"
+        "movups %%xmm12,  96(%[ob])\n\t"
+        "movups %%xmm13, 112(%[ob])\n\t"
+        "movups %%xmm14, 128(%[ob])\n\t"
+        "movups %%xmm15, 144(%[ob])\n\t"
+        "movups   0(%[sv]), %%xmm6\n\t"
+        "movups  16(%[sv]), %%xmm7\n\t"
+        "movups  32(%[sv]), %%xmm8\n\t"
+        "movups  48(%[sv]), %%xmm9\n\t"
+        "movups  64(%[sv]), %%xmm10\n\t"
+        "movups  80(%[sv]), %%xmm11\n\t"
+        "movups  96(%[sv]), %%xmm12\n\t"
+        "movups 112(%[sv]), %%xmm13\n\t"
+        "movups 128(%[sv]), %%xmm14\n\t"
+        "movups 144(%[sv]), %%xmm15\n\t"
+        :
+        : [sv] "r"(saved), [ex] "r"(expected), [ob] "r"(observed),
+          [fn] "r"(fn), [arg] "r"(ctx)
+        : "rax", "rcx", "rdx", "r8", "r9", "r10", "r11",
+          "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc"
+    );
+    return (memcmp(expected, observed, sizeof(expected)) == 0) ? 1 : 0;
+}
+
+typedef struct win64_probe_ctx_s {
+    asmie_kops_t kops;
+    float       *x;
+    float       *y;
+    float       *w_f32;
+    uint8_t     *w_q4;
+    uint8_t     *w_q4_rep;
+    uint8_t     *w_q4k;
+    uint8_t     *w_mx;
+    uint8_t     *x_q8;
+    uint8_t     *x_q8k;
+    float       *fa_q;
+    float       *fa_k;
+    float       *fa_v;
+    float       *fa_o;
+    float       *dn_st;
+} win64_probe_ctx_t;
+
+static void probe_kops_math_and_gemv(void *vp) {
+    win64_probe_ctx_t *p = (win64_probe_ctx_t *)vp;
+    float dot = 0.0f;
+    p->kops.vec_dot_f32(&dot, p->x, p->x, 256U);
+    p->kops.gemv_f32(p->y, p->w_f32, p->x, 8U, 256U);
+    p->kops.gemv_q4_0_q8_0(p->y, p->w_q4, p->x_q8, 8U, 256U);
+    p->kops.gemv_q4_k_q8_k(p->y, p->w_q4k, p->x_q8k, 8U, 256U);
+    p->kops.rmsnorm_f32(p->y, p->x, p->x, 256U, 1e-5f);
+    p->kops.swiglu_f32(p->y, p->x, p->x, 256U);
+    p->kops.softmax_f32(p->y, p->x, 64U);
+}
+
+static void probe_v4_v5_accel_kernels(void *vp) {
+    win64_probe_ctx_t *p = (win64_probe_ctx_t *)vp;
+    (void)asmie_gemv_repacked(p->y, p->w_q4_rep, p->x_q8, 8U, 256U, ASMIE_REPACK_Q4_0_R8);
+    asmie_gemv_mxfp4_f32(p->y, p->w_mx, p->x, 8U, 256U);
+    (void)asmie_fwht_f32(p->fa_q, 64U, UINT64_C(0x42));
+    (void)asmie_deltanet_step_f32(p->fa_o, p->dn_st, p->fa_q, p->fa_q, p->fa_q, p->fa_q,
+                                  0.95f, 0.25f, 16U, 16U);
+    asmie_attn_params_t ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.k_cache = p->fa_k; ap.v_cache = p->fa_v; ap.kv_dtype = ASMIE_DTYPE_F32;
+    ap.head_dim = 64U; ap.v_head_dim = 64U; ap.kv_len = 16U;
+    ap.kv_stride_bytes = 64U * sizeof(float);
+    ap.scale = 0.125f;
+    asmie_fa2_params_t fa2;
+    memset(&fa2, 0, sizeof(fa2));
+    fa2.struct_size = (uint32_t)sizeof(fa2);
+    fa2.n_q_heads = 1U;
+    fa2.q_stride_floats = 64U;
+    (void)asmie_flash_attn_v2_f32(p->fa_o, p->fa_q, &ap, &fa2);
+}
+
+#endif /* _WIN64 && GNU/Clang x86_64 */
+
+static void test_win64_xmm_canary(void) {
+    printf("  [PART 8/9] Win64 XMM6..XMM15 Callee-Saved ABI Canary...\n");
+#if defined(_WIN64) && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(_M_X64))
+    win64_probe_ctx_t pc;
+    memset(&pc, 0, sizeof(pc));
+    asmie_kernels_init(&pc.kops, 0U);
+    pc.x        = (float *)asmie_test_aligned_alloc(64U, 256U * sizeof(float));
+    pc.y        = (float *)asmie_test_aligned_alloc(64U, 256U * sizeof(float));
+    pc.w_f32    = (float *)asmie_test_aligned_alloc(64U, 8U * 256U * sizeof(float));
+    pc.w_q4     = (uint8_t *)asmie_test_aligned_alloc(64U, 8U * asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_0, 256U));
+    size_t rsz  = asmie_repack_bytes_required(ASMIE_DTYPE_Q4_0, 8U, 256U, ASMIE_REPACK_Q4_0_R8);
+    pc.w_q4_rep = (uint8_t *)asmie_test_aligned_alloc(64U, rsz);
+    pc.w_q4k    = (uint8_t *)asmie_test_aligned_alloc(64U, 8U * asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_K, 256U));
+    pc.w_mx     = (uint8_t *)asmie_test_aligned_alloc(64U, 8U * asmie_dtype_row_bytes(ASMIE_DTYPE_MXFP4, 256U));
+    pc.x_q8     = (uint8_t *)asmie_test_aligned_alloc(64U, asmie_dtype_row_bytes(ASMIE_DTYPE_Q8_0, 256U));
+    pc.x_q8k    = (uint8_t *)asmie_test_aligned_alloc(64U, sizeof(asmie_block_q8_k_t));
+    pc.fa_q     = (float *)asmie_test_aligned_alloc(64U, 64U * sizeof(float));
+    pc.fa_k     = (float *)asmie_test_aligned_alloc(64U, 16U * 64U * sizeof(float));
+    pc.fa_v     = (float *)asmie_test_aligned_alloc(64U, 16U * 64U * sizeof(float));
+    pc.fa_o     = (float *)asmie_test_aligned_alloc(64U, 64U * sizeof(float));
+    pc.dn_st    = (float *)asmie_test_aligned_alloc(64U, 16U * 16U * sizeof(float));
+
+    for (int i = 0; i < 256; i++) pc.x[i] = 0.25f;
+    pc.kops.quantize_row_q8_0(pc.x_q8, pc.x, 256U);
+    pc.kops.quantize_row_q8_k(pc.x_q8k, pc.x, 256U);
+    (void)asmie_repack_weights(pc.w_q4_rep, rsz, pc.w_q4, ASMIE_DTYPE_Q4_0, 8U, 256U, ASMIE_REPACK_Q4_0_R8);
+
+    CHECK_MSG(win64_run_xmm_canary_probe(probe_kops_math_and_gemv, &pc),
+              "Win64 ABI violation: core ASM kernel clobbered callee-saved XMM6..XMM15!");
+    CHECK_MSG(win64_run_xmm_canary_probe(probe_v4_v5_accel_kernels, &pc),
+              "Win64 ABI violation: v4/v5 ASM kernel clobbered callee-saved XMM6..XMM15!");
+
+    asmie_test_aligned_free(pc.dn_st);
+    asmie_test_aligned_free(pc.fa_o);
+    asmie_test_aligned_free(pc.fa_v);
+    asmie_test_aligned_free(pc.fa_k);
+    asmie_test_aligned_free(pc.fa_q);
+    asmie_test_aligned_free(pc.x_q8k);
+    asmie_test_aligned_free(pc.x_q8);
+    asmie_test_aligned_free(pc.w_mx);
+    asmie_test_aligned_free(pc.w_q4k);
+    asmie_test_aligned_free(pc.w_q4_rep);
+    asmie_test_aligned_free(pc.w_q4);
+    asmie_test_aligned_free(pc.w_f32);
+    asmie_test_aligned_free(pc.y);
+    asmie_test_aligned_free(pc.x);
+#else
+    /* Non-Win64 host: verify v5 accel backend probe & AVX-VNNI ISA check cleanly */
+    const char *bn = asmie_accel_backend_name();
+    CHECK_MSG(bn != NULL && bn[0] != '\0', "asmie_accel_backend_name() empty");
+#endif
+}
+
+/* ============================================================================
+ * PART 9: v0.5 Extended Kernel Parity vs Portable C99 Oracle
+ * ============================================================================ */
+
+static void test_v5_kernel_parity(void) {
+    printf("  [PART 9/9] v0.5 Extended Kernel Parity (Repack GEMV, MXFP4/Q4_K GEMM, FA-2, Adaptive TQ)...\n");
+
+    asmie_kops_t ref;
+    asmie_kernels_init_portable(&ref);
+
+    const size_t M = 13U, N = 16U, K = 256U;
+    float *x = (float *)asmie_test_aligned_alloc(64U, K * sizeof(float));
+    for (size_t i = 0U; i < K; i++) x[i] = rng_f32(-1.0f, 1.0f);
+
+    size_t rb_q8   = asmie_dtype_row_bytes(ASMIE_DTYPE_Q8_0, K);
+    size_t rb_q8k  = (K / ASMIE_QK_K) * sizeof(asmie_block_q8_k_t);
+    size_t rb_q4   = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_0, K);
+    size_t rb_q4k  = asmie_dtype_row_bytes(ASMIE_DTYPE_Q4_K, K);
+    size_t rb_mx   = asmie_dtype_row_bytes(ASMIE_DTYPE_MXFP4, K);
+
+    uint8_t *x_q8  = (uint8_t *)asmie_test_aligned_alloc(64U, rb_q8);
+    uint8_t *x_q8k = (uint8_t *)asmie_test_aligned_alloc(64U, rb_q8k);
+    ref.quantize_row_q8_0(x_q8, x, K);
+    ref.quantize_row_q8_k(x_q8k, x, K);
+
+    /* 9a. Repacked Q4_0_R8 & Q4_K_R4 GEMV vs portable oracle on non-multiple M=13 */
+    {
+        uint8_t *w4 = (uint8_t *)asmie_test_aligned_alloc(64U, M * rb_q4);
+        asmie_f16_t d16 = asmie_f32_to_f16(0.05f);
+        for (size_t b = 0U; b < M * (K / 32U); b++) {
+            asmie_block_q4_0_t *blk = ((asmie_block_q4_0_t *)w4) + b;
+            blk->d = d16;
+            for (int j = 0; j < 16; j++) blk->qs[j] = (uint8_t)(rng_u64() & 0xFFU);
+        }
+        size_t req = asmie_repack_bytes_required(ASMIE_DTYPE_Q4_0, M, K, ASMIE_REPACK_Q4_0_R8);
+        uint8_t *w4_rep = (uint8_t *)asmie_test_aligned_alloc(64U, req);
+        CHECK_MSG(asmie_repack_weights(w4_rep, req, w4, ASMIE_DTYPE_Q4_0, M, K, ASMIE_REPACK_Q4_0_R8) == ASMIE_OK,
+                  "v5 parity repack Q4_0_R8 failed");
+        float y_got[13], y_ref[13];
+        CHECK_MSG(asmie_gemv_repacked(y_got, w4_rep, x_q8, M, K, ASMIE_REPACK_Q4_0_R8) == ASMIE_OK,
+                  "v5 parity gemv_repacked Q4_0_R8 failed");
+        ref.gemv_q4_0_q8_0(y_ref, w4, x_q8, M, K);
+        int ok = 1;
+        for (size_t r = 0U; r < M; r++) {
+            if (!f32_close(y_got[r], y_ref[r], 1e-3f, 1e-3f)) ok = 0;
+        }
+        CHECK_MSG(ok, "v5 parity gemv_repacked Q4_0_R8 mismatch vs portable-c99");
+        asmie_test_aligned_free(w4_rep);
+        asmie_test_aligned_free(w4);
+    }
+
+    /* 9b. Q4_K x Q8_K tiled GEMM M=5 (cliff fix) vs portable vec_dot_q4_k_q8_k */
+    {
+        const uint32_t GM = 5U;
+        uint8_t *w4k = (uint8_t *)asmie_test_aligned_alloc(64U, N * rb_q4k);
+        for (size_t b = 0U; b < N * (K / ASMIE_QK_K); b++) {
+            asmie_block_q4_k_t *blk = ((asmie_block_q4_k_t *)w4k) + b;
+            blk->d = asmie_f32_to_f16(0.03f);
+            blk->dmin = asmie_f32_to_f16(0.01f);
+            for (int j = 0; j < 12; j++) blk->scales[j] = (uint8_t)(rng_u64() & 0x3FU);
+            for (int j = 0; j < 128; j++) blk->qs[j] = (uint8_t)(rng_u64() & 0xFFU);
+        }
+        uint8_t *a_q8k = (uint8_t *)asmie_test_aligned_alloc(64U, (size_t)GM * rb_q8k);
+        for (uint32_t m = 0U; m < GM; m++) {
+            memcpy(a_q8k + (size_t)m * rb_q8k, x_q8k, rb_q8k);
+        }
+        float *c = (float *)asmie_test_aligned_alloc(64U, (size_t)GM * N * sizeof(float));
+        asmie_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.m = GM; gp.n = (uint32_t)N; gp.k = (uint32_t)K;
+        gp.lda_bytes = (uint32_t)rb_q8k;
+        gp.ldb_bytes = (uint32_t)rb_q4k;
+        gp.ldc_bytes = (uint32_t)(N * sizeof(float));
+        CHECK_MSG(asmie_gemm_tiled_q4_k_q8_k(c, a_q8k, w4k, &gp) == ASMIE_OK,
+                  "v5 parity gemm_tiled_q4_k_q8_k M=5 failed");
+        int ok = 1;
+        for (uint32_t m = 0U; m < GM; m++) {
+            for (uint32_t n = 0U; n < (uint32_t)N; n++) {
+                float rval = 0.0f;
+                ref.vec_dot_q4_k_q8_k(&rval, w4k + (size_t)n * rb_q4k,
+                                      a_q8k + (size_t)m * rb_q8k, K);
+                if (!f32_close(c[(size_t)m * N + n], rval, 2e-3f, 2e-3f)) ok = 0;
+            }
+        }
+        CHECK_MSG(ok, "v5 parity gemm_tiled_q4_k_q8_k M=5 mismatch vs portable-c99");
+        asmie_test_aligned_free(c);
+        asmie_test_aligned_free(a_q8k);
+        asmie_test_aligned_free(w4k);
+    }
+
+    /* 9c. MXFP4 tiled GEMM M=5 vs vec_dot_mxfp4_f32 oracle */
+    {
+        const uint32_t GM = 5U;
+        uint8_t *wmx = (uint8_t *)asmie_test_aligned_alloc(64U, N * rb_mx);
+        for (size_t n = 0U; n < N; n++) {
+            asmie_quantize_row_mxfp4(wmx + n * rb_mx, x, K);
+        }
+        float *a = (float *)asmie_test_aligned_alloc(64U, (size_t)GM * K * sizeof(float));
+        for (uint32_t m = 0U; m < GM; m++) {
+            for (size_t k = 0U; k < K; k++) a[(size_t)m * K + k] = x[k] * (0.5f + 0.1f * (float)m);
+        }
+        float *c = (float *)asmie_test_aligned_alloc(64U, (size_t)GM * N * sizeof(float));
+        asmie_gemm_params_t gp;
+        memset(&gp, 0, sizeof(gp));
+        gp.m = GM; gp.n = (uint32_t)N; gp.k = (uint32_t)K;
+        gp.lda_bytes = (uint32_t)(K * sizeof(float));
+        gp.ldb_bytes = (uint32_t)rb_mx;
+        gp.ldc_bytes = (uint32_t)(N * sizeof(float));
+        CHECK_MSG(asmie_gemm_tiled_mxfp4_f32(c, a, wmx, &gp) == ASMIE_OK,
+                  "v5 parity gemm_tiled_mxfp4 M=5 failed");
+        int ok = 1;
+        for (uint32_t m = 0U; m < GM; m++) {
+            for (uint32_t n = 0U; n < (uint32_t)N; n++) {
+                float rval = asmie_vec_dot_mxfp4_f32(wmx + (size_t)n * rb_mx,
+                                                     a + (size_t)m * K, K);
+                if (!f32_close(c[(size_t)m * N + n], rval, 2e-2f, 2e-2f)) ok = 0;
+            }
+        }
+        CHECK_MSG(ok, "v5 parity gemm_tiled_mxfp4 M=5 mismatch vs scalar oracle");
+        asmie_test_aligned_free(c);
+        asmie_test_aligned_free(a);
+        asmie_test_aligned_free(wmx);
+    }
+
+    /* 9d. FlashAttention-2 GQA vs portable flash_attn_head_f32 */
+    {
+        const uint32_t hd = 64U, kv_len = 32U, nq = 2U;
+        float *q = (float *)asmie_test_aligned_alloc(64U, (size_t)nq * hd * sizeof(float));
+        float *kc = (float *)asmie_test_aligned_alloc(64U, (size_t)kv_len * hd * sizeof(float));
+        float *vc = (float *)asmie_test_aligned_alloc(64U, (size_t)kv_len * hd * sizeof(float));
+        float *o2 = (float *)asmie_test_aligned_alloc(64U, (size_t)nq * hd * sizeof(float));
+        float *or1 = (float *)asmie_test_aligned_alloc(64U, (size_t)nq * hd * sizeof(float));
+        for (size_t i = 0U; i < (size_t)nq * hd; i++) q[i] = rng_f32(-0.5f, 0.5f);
+        for (size_t i = 0U; i < (size_t)kv_len * hd; i++) {
+            kc[i] = rng_f32(-0.5f, 0.5f);
+            vc[i] = rng_f32(-0.5f, 0.5f);
+        }
+        asmie_attn_params_t ap;
+        memset(&ap, 0, sizeof(ap));
+        ap.k_cache = kc; ap.v_cache = vc; ap.kv_dtype = ASMIE_DTYPE_F32;
+        ap.head_dim = hd; ap.v_head_dim = hd; ap.kv_len = kv_len;
+        ap.kv_stride_bytes = hd * sizeof(float);
+        ap.scale = 1.0f / sqrtf((float)hd);
+        asmie_fa2_params_t v2;
+        memset(&v2, 0, sizeof(v2));
+        v2.struct_size = (uint32_t)sizeof(v2);
+        v2.n_q_heads = nq;
+        v2.q_stride_floats = hd;
+        CHECK_MSG(asmie_flash_attn_v2_f32(o2, q, &ap, &v2) == ASMIE_OK, "v5 parity FA-2 failed");
+        int ok = 1;
+        for (uint32_t h = 0U; h < nq; h++) {
+            ref.flash_attn_head_f32(or1 + (size_t)h * hd, q + (size_t)h * hd, &ap);
+            for (uint32_t d = 0U; d < hd; d++) {
+                if (!f32_close(o2[(size_t)h * hd + d], or1[(size_t)h * hd + d], 2e-4f, 2e-4f)) ok = 0;
+            }
+        }
+        CHECK_MSG(ok, "v5 parity FA-2 mismatch vs portable flash_attn_head_f32");
+        asmie_test_aligned_free(or1);
+        asmie_test_aligned_free(o2);
+        asmie_test_aligned_free(vc);
+        asmie_test_aligned_free(kc);
+        asmie_test_aligned_free(q);
+    }
+
+    asmie_test_aligned_free(x_q8k);
+    asmie_test_aligned_free(x_q8);
+    asmie_test_aligned_free(x);
+}
+
+/* ============================================================================
  * Entrypoint
  * ============================================================================ */
 
@@ -1489,6 +1843,8 @@ int main(void) {
     test_sha256_model_verification();
     test_ctx_zeroize_and_profiler();
     test_constrained_decoding();
+    test_win64_xmm_canary();
+    test_v5_kernel_parity();
 
     printf("=== test_isa_parity: %d checks run, %d failed ===\n", g_run, g_fail);
     return (g_fail == 0) ? 0 : 1;

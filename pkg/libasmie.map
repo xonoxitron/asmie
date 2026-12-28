@@ -167,3 +167,63 @@ ASMIE_0.4 {
         asmie_vision_patch_embed;
         asmie_linear_project_f32;
 } ASMIE_0.3;
+
+ASMIE_0.5 {
+    global:
+        /* ---- 1. O(1) Hash/Trie 151K-Vocab Tokenizer Index (asmie_accel.h) ---- */
+        asmie_tok_index_estimate_bytes;
+        asmie_tok_index_init_static;
+        asmie_tok_index_create;
+        asmie_tok_index_destroy;
+        asmie_tokenize_indexed;
+        asmie_detokenize_batch;
+        asmie_ctx_set_tok_index;
+
+        /* ---- 2. Precomputed 151K-Vocab Bitset Grammar Engine (asmie_accel.h) ---- */
+        asmie_grammar_cache_estimate_bytes;
+        asmie_grammar_cache_init_static;
+        asmie_grammar_cache_create;
+        asmie_grammar_cache_create_spec;
+        asmie_grammar_cache_destroy;
+        asmie_grammar_cache_save_file;
+        asmie_grammar_cache_load_file;
+        asmie_grammar_filter_logits_fast;
+        asmie_grammar_ff_tokens;
+        asmie_ctx_set_grammar_cache;
+
+        /* ---- 3. Native Token-ID Radix Prefix Cache (asmie_accel.h) ---- */
+        asmie_radix_cfg_default;
+        asmie_radix_cache_create;
+        asmie_radix_cache_destroy;
+        asmie_radix_cache_clear;
+        asmie_radix_cache_insert;
+        asmie_radix_cache_longest_match;
+        asmie_radix_cache_restore;
+        asmie_radix_cache_stats;
+
+        /* ---- 4. Self-Speculative Decoding: SAM & Tree Verify (asmie_accel.h) ---- */
+        asmie_spec_tree_cfg_default;
+        asmie_generate_speculative_tree;
+
+        /* ---- 5. Adaptive Mixed-Bit TurboQuant KV + QJL + H2O (asmie_accel.h) ---- */
+        asmie_adaptive_kv_cfg_default;
+        asmie_ctx_set_adaptive_kv;
+        asmie_turboquant_packed_bytes_nbits;
+        asmie_turboquant_pack_nbits;
+        asmie_turboquant_dot_nbits;
+        asmie_turboquant_unpack_nbits;
+
+        /* ---- 6. Advanced Samplers: DRY, XTC, DynaTemp, Top-NSigma, Mirostat, DoLa ---- */
+        asmie_sampler_ext_default;
+        asmie_sampler_apply_ext;
+        asmie_ctx_set_sampler_ext;
+
+        /* ---- 7. Weight Repacking & Extended v0.5 SIMD Kernels (asmie_accel.h) ---- */
+        asmie_repack_bytes_required;
+        asmie_repack_weights;
+        asmie_gemv_repacked;
+        asmie_gemm_tiled_mxfp4_f32;
+        asmie_gemm_tiled_q4_k_q8_k;
+        asmie_flash_attn_v2_f32;
+        asmie_accel_backend_name;
+} ASMIE_0.4;

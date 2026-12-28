@@ -13,9 +13,9 @@ use core::ffi::{c_char, c_float, c_int, c_void};
 // ============================================================================
 
 pub const ASMIE_VERSION_MAJOR: u32 = 0;
-pub const ASMIE_VERSION_MINOR: u32 = 4;
-pub const ASMIE_VERSION_PATCH: u32 = 1;
-pub const ASMIE_VERSION_STRING: &str = "0.4.1";
+pub const ASMIE_VERSION_MINOR: u32 = 5;
+pub const ASMIE_VERSION_PATCH: u32 = 0;
+pub const ASMIE_VERSION_STRING: &str = "0.5.0";
 
 pub type asmie_status_t = i32;
 pub const ASMIE_OK: asmie_status_t = 0;
@@ -109,6 +109,7 @@ pub const ASMIE_ISA_PORTABLE: u64 = 1u64 << 0;
 pub const ASMIE_ISA_X86_SSE2: u64 = 1u64 << 1;
 pub const ASMIE_ISA_X86_AVX2: u64 = 1u64 << 7;
 pub const ASMIE_ISA_X86_AVX512F: u64 = 1u64 << 8;
+pub const ASMIE_ISA_X86_AVX_VNNI: u64 = 1u64 << 15;
 pub const ASMIE_ISA_ARM64_NEON: u64 = 1u64 << 16;
 pub const ASMIE_ISA_ARM64_DOTPROD: u64 = 1u64 << 18;
 pub const ASMIE_ISA_ARM64_I8MM: u64 = 1u64 << 19;
@@ -132,6 +133,39 @@ pub const ASMIE_FILE_FLAG_HAS_SHA256: u32 = 1u32 << 4;
 pub const ASMIE_CTX_FLAG_ZEROIZE_ON_FREE: u32 = 1u32 << 0;
 pub const ASMIE_CTX_FLAG_PROFILE: u32 = 1u32 << 1;
 pub const ASMIE_CTX_FLAG_TURBOQUANT_KV: u32 = 1u32 << 2;
+pub const ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT: u32 = 1u32 << 3;
+pub const ASMIE_CTX_FLAG_REPACK_WEIGHTS: u32 = 1u32 << 4;
+pub const ASMIE_CTX_FLAG_FAST_TOKENIZER: u32 = 1u32 << 5;
+pub const ASMIE_CTX_FLAG_FLASH_ATTN_V2: u32 = 1u32 << 6;
+
+// v0.5.0 Acceleration ABI constants (`include/asmie/asmie_accel.h`)
+pub type asmie_grammar_v5_kind_t = u32;
+pub const ASMIE_GRAMMAR_V5_JSON: asmie_grammar_v5_kind_t = 1;
+pub const ASMIE_GRAMMAR_V5_ENUM: asmie_grammar_v5_kind_t = 2;
+pub const ASMIE_GRAMMAR_V5_JSON_SCHEMA: asmie_grammar_v5_kind_t = 3;
+pub const ASMIE_GRAMMAR_V5_GBNF: asmie_grammar_v5_kind_t = 4;
+
+pub const ASMIE_SPEC_TREE_FLAG_USE_SAM: u32 = 1u32 << 0;
+pub const ASMIE_SPEC_TREE_FLAG_USE_LAYERSKIP: u32 = 1u32 << 1;
+pub const ASMIE_SPEC_TREE_FLAG_USE_TREE: u32 = 1u32 << 2;
+
+pub const ASMIE_ADAPTIVE_KV_FLAG_QJL_RESIDUAL: u32 = 1u32 << 0;
+pub const ASMIE_ADAPTIVE_KV_FLAG_H2O_EVICT: u32 = 1u32 << 1;
+
+pub const ASMIE_SAMPLER_EXT_FLAG_TOP_NSIGMA: u32 = 1u32 << 0;
+pub const ASMIE_SAMPLER_EXT_FLAG_DRY: u32 = 1u32 << 1;
+pub const ASMIE_SAMPLER_EXT_FLAG_XTC: u32 = 1u32 << 2;
+pub const ASMIE_SAMPLER_EXT_FLAG_DYNATEMP: u32 = 1u32 << 3;
+pub const ASMIE_SAMPLER_EXT_FLAG_MIROSTAT_V2: u32 = 1u32 << 4;
+pub const ASMIE_SAMPLER_EXT_FLAG_DOLA: u32 = 1u32 << 5;
+
+pub type asmie_repack_layout_t = u32;
+pub const ASMIE_REPACK_AUTO: asmie_repack_layout_t = 0;
+pub const ASMIE_REPACK_Q4_0_R4: asmie_repack_layout_t = 1;
+pub const ASMIE_REPACK_Q4_0_R8: asmie_repack_layout_t = 2;
+pub const ASMIE_REPACK_Q4_K_R4: asmie_repack_layout_t = 3;
+pub const ASMIE_REPACK_Q8_0_R8: asmie_repack_layout_t = 4;
+pub const ASMIE_REPACK_Q4_K_R8: asmie_repack_layout_t = 5;
 
 // Sandbox flags & layers
 pub const ASMIE_SANDBOX_ALLOW_STDOUT: u32 = 1u32 << 0;
@@ -729,6 +763,155 @@ pub struct asmie_sandbox_status_t {
     pub reserved: u32,
 }
 
+// ============================================================================
+// 3b. ASMIE v0.5.0 Opaque Handles & Size-Versioned Config Structs (`asmie_accel.h`)
+// ============================================================================
+
+#[repr(C)]
+pub struct asmie_tok_index_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct asmie_grammar_cache_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct asmie_radix_cache_t {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_radix_cfg_t {
+    pub struct_size: u32,
+    pub max_entries: u32,
+    pub max_bytes: usize,
+    pub min_prefix_len: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_radix_stats_t {
+    pub struct_size: u32,
+    pub active_entries: u32,
+    pub used_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub tokens_saved: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_spec_tree_cfg_t {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub max_draft_nodes: u32,
+    pub max_branch_width: u32,
+    pub min_match_len: u32,
+    pub draft_exit_layer: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_adaptive_kv_cfg_t {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub sink_tokens: u32,
+    pub recent_tokens: u32,
+    pub heavy_hitter_k: u32,
+    pub sink_bits: u8,
+    pub mid_bits: u8,
+    pub tail_bits: u8,
+    pub reserved0: u8,
+    pub h2o_decay: c_float,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_sampler_ext_t {
+    pub struct_size: u32,
+    pub flags: u32,
+    pub top_nsigma: c_float,
+    pub dry_multiplier: c_float,
+    pub dry_base: c_float,
+    pub dry_allowed_length: u32,
+    pub dry_penalty_last_n: u32,
+    pub xtc_probability: c_float,
+    pub xtc_threshold: c_float,
+    pub dynatemp_range: c_float,
+    pub dynatemp_exponent: c_float,
+    pub mirostat_tau: c_float,
+    pub mirostat_eta: c_float,
+    pub mirostat_mu: c_float,
+    pub dola_early_layer: u32,
+    pub dola_alpha: c_float,
+    pub dola_beta: c_float,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct asmie_fa2_params_t {
+    pub struct_size: u32,
+    pub n_q_heads: u32,
+    pub q_stride_floats: u32,
+    pub tree_nodes: u32,
+    pub tree_mask: [u32; 16],
+    pub h2o_scores: *mut c_float,
+    pub h2o_decay: c_float,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct asmie_gemm_params_t {
+    pub m: u32,
+    pub n: u32,
+    pub k: u32,
+    pub flags: u32,
+    pub ldc_bytes: u64,
+    pub lda_bytes: u64,
+    pub ldb_bytes: u64,
+    pub dtype_a: u32,
+    pub dtype_b: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct asmie_attn_params_t {
+    pub k_cache: *const c_void,
+    pub v_cache: *const c_void,
+    pub k_scales: *const c_float,
+    pub v_scales: *const c_float,
+    pub scratch: *mut c_float,
+    pub kv_len: u32,
+    pub head_dim: u32,
+    pub v_head_dim: u32,
+    pub kv_stride_bytes: u32,
+    pub kv_dtype: u32,
+    pub sink_len: u32,
+    pub ring_start: u32,
+    pub ring_cap: u32,
+    pub scale: c_float,
+    pub softcap: c_float,
+}
+
+const _: () = assert!(core::mem::size_of::<asmie_spec_tree_cfg_t>() == 24);
+const _: () = assert!(core::mem::size_of::<asmie_adaptive_kv_cfg_t>() == 28);
+const _: () = assert!(core::mem::size_of::<asmie_sampler_ext_t>() == 68);
+const _: () = assert!(core::mem::size_of::<asmie_gemm_params_t>() == 48);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<asmie_radix_cfg_t>() == 24);
+    assert!(core::mem::size_of::<asmie_radix_stats_t>() == 48);
+    assert!(core::mem::size_of::<asmie_fa2_params_t>() == 96);
+    assert!(core::mem::size_of::<asmie_attn_params_t>() == 80);
+};
+
 // Compile-time layout assertions on 64-bit hosted targets matching GCC ABI
 const _: () = assert!(core::mem::size_of::<asmie_barrier_t>() == 128);
 const _: () = assert!(core::mem::size_of::<asmie_block_mxfp4_t>() == 17);
@@ -1101,4 +1284,224 @@ extern "C" {
         in_dim: u32,
         out_dim: u32,
     ) -> asmie_status_t;
+
+    // ASMIE v0.5.0 Acceleration ABI (`asmie_accel.h`, 43 functions)
+    pub fn asmie_tok_index_estimate_bytes(tok: *const asmie_tokenizer_t) -> usize;
+    pub fn asmie_tok_index_init_static(
+        out_idx: *mut *mut asmie_tok_index_t,
+        tok: *const asmie_tokenizer_t,
+        buf: *mut c_void,
+        buf_bytes: usize,
+    ) -> asmie_status_t;
+    pub fn asmie_tok_index_create(
+        out_idx: *mut *mut asmie_tok_index_t,
+        tok: *const asmie_tokenizer_t,
+    ) -> asmie_status_t;
+    pub fn asmie_tok_index_destroy(idx: *mut asmie_tok_index_t);
+    pub fn asmie_tokenize_indexed(
+        idx: *const asmie_tok_index_t,
+        text: *const c_char,
+        text_len: usize,
+        out_ids: *mut i32,
+        max_ids: usize,
+        out_count: *mut usize,
+        add_bos: bool,
+    ) -> asmie_status_t;
+    pub fn asmie_detokenize_batch(
+        idx: *const asmie_tok_index_t,
+        token_ids: *const i32,
+        n_tokens: usize,
+        out_buf: *mut c_char,
+        out_cap: usize,
+        out_len: *mut usize,
+    ) -> asmie_status_t;
+    pub fn asmie_ctx_set_tok_index(
+        ctx: *mut asmie_ctx_t,
+        idx: *const asmie_tok_index_t,
+    ) -> asmie_status_t;
+
+    pub fn asmie_grammar_cache_estimate_bytes(
+        tok: *const asmie_tokenizer_t,
+        mode: asmie_grammar_mode_t,
+    ) -> usize;
+    pub fn asmie_grammar_cache_init_static(
+        out_cache: *mut *mut asmie_grammar_cache_t,
+        tok: *const asmie_tokenizer_t,
+        mode: asmie_grammar_mode_t,
+        enum_choices: *const *const c_char,
+        n_choices: u32,
+        buf: *mut c_void,
+        buf_bytes: usize,
+    ) -> asmie_status_t;
+    pub fn asmie_grammar_cache_create(
+        out_cache: *mut *mut asmie_grammar_cache_t,
+        tok: *const asmie_tokenizer_t,
+        mode: asmie_grammar_mode_t,
+        enum_choices: *const *const c_char,
+        n_choices: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_grammar_cache_create_spec(
+        out_cache: *mut *mut asmie_grammar_cache_t,
+        tok: *const asmie_tokenizer_t,
+        kind: asmie_grammar_v5_kind_t,
+        spec_text: *const c_char,
+        spec_len: usize,
+    ) -> asmie_status_t;
+    pub fn asmie_grammar_cache_destroy(cache: *mut asmie_grammar_cache_t);
+    pub fn asmie_grammar_cache_save_file(
+        cache: *const asmie_grammar_cache_t,
+        path: *const c_char,
+    ) -> asmie_status_t;
+    pub fn asmie_grammar_cache_load_file(
+        out_cache: *mut *mut asmie_grammar_cache_t,
+        tok: *const asmie_tokenizer_t,
+        path: *const c_char,
+    ) -> asmie_status_t;
+    pub fn asmie_grammar_filter_logits_fast(
+        g: *const asmie_grammar_t,
+        cache: *const asmie_grammar_cache_t,
+        logits: *mut c_float,
+        vocab_size: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_grammar_ff_tokens(
+        g: *const asmie_grammar_t,
+        cache: *const asmie_grammar_cache_t,
+        out_tokens: *mut i32,
+        max_tokens: u32,
+        out_count: *mut u32,
+    ) -> asmie_status_t;
+    pub fn asmie_ctx_set_grammar_cache(
+        ctx: *mut asmie_ctx_t,
+        cache: *const asmie_grammar_cache_t,
+    ) -> asmie_status_t;
+
+    pub fn asmie_radix_cfg_default() -> asmie_radix_cfg_t;
+    pub fn asmie_radix_cache_create(
+        out_cache: *mut *mut asmie_radix_cache_t,
+        cfg: *const asmie_radix_cfg_t,
+    ) -> asmie_status_t;
+    pub fn asmie_radix_cache_destroy(cache: *mut asmie_radix_cache_t);
+    pub fn asmie_radix_cache_clear(cache: *mut asmie_radix_cache_t);
+    pub fn asmie_radix_cache_insert(
+        cache: *mut asmie_radix_cache_t,
+        ctx: *const asmie_ctx_t,
+        tokens: *const i32,
+        n_tokens: usize,
+    ) -> asmie_status_t;
+    pub fn asmie_radix_cache_longest_match(
+        cache: *const asmie_radix_cache_t,
+        tokens: *const i32,
+        n_tokens: usize,
+        match_id_out: *mut u64,
+    ) -> usize;
+    pub fn asmie_radix_cache_restore(
+        cache: *mut asmie_radix_cache_t,
+        ctx: *mut asmie_ctx_t,
+        tokens: *const i32,
+        n_tokens: usize,
+        matched_tokens_out: *mut usize,
+    ) -> asmie_status_t;
+    pub fn asmie_radix_cache_stats(
+        cache: *const asmie_radix_cache_t,
+        out_stats: *mut asmie_radix_stats_t,
+    ) -> asmie_status_t;
+
+    pub fn asmie_spec_tree_cfg_default() -> asmie_spec_tree_cfg_t;
+    pub fn asmie_generate_speculative_tree(
+        ctx: *mut asmie_ctx_t,
+        prompt: *const i32,
+        n_prompt: usize,
+        max_new_tokens: u32,
+        tcfg: *const asmie_spec_tree_cfg_t,
+        scfg: *const asmie_sampler_config_t,
+        cb: asmie_token_cb,
+        user_ctx: *mut c_void,
+        stats: *mut asmie_spec_stats_t,
+    ) -> asmie_status_t;
+
+    pub fn asmie_adaptive_kv_cfg_default() -> asmie_adaptive_kv_cfg_t;
+    pub fn asmie_ctx_set_adaptive_kv(
+        ctx: *mut asmie_ctx_t,
+        cfg: *const asmie_adaptive_kv_cfg_t,
+    ) -> asmie_status_t;
+    pub fn asmie_turboquant_packed_bytes_nbits(d: u32, bits: u32, flags: u32) -> u32;
+    pub fn asmie_turboquant_pack_nbits(
+        dst: *mut u8,
+        src_rotated: *const c_float,
+        d: u32,
+        bits: u32,
+        flags: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_turboquant_dot_nbits(
+        out: *mut c_float,
+        q_rotated: *const c_float,
+        k_packed: *const u8,
+        d: u32,
+        bits: u32,
+        flags: u32,
+    ) -> asmie_status_t;
+    pub fn asmie_turboquant_unpack_nbits(
+        dst_rotated: *mut c_float,
+        src_packed: *const u8,
+        d: u32,
+        bits: u32,
+        flags: u32,
+    ) -> asmie_status_t;
+
+    pub fn asmie_sampler_ext_default() -> asmie_sampler_ext_t;
+    pub fn asmie_sampler_apply_ext(
+        logits: *mut c_float,
+        vocab_size: u32,
+        recent_tokens: *const i32,
+        recent_count: u32,
+        ext: *mut asmie_sampler_ext_t,
+        rng_state: *mut u64,
+    ) -> asmie_status_t;
+    pub fn asmie_ctx_set_sampler_ext(
+        ctx: *mut asmie_ctx_t,
+        ext: *const asmie_sampler_ext_t,
+    ) -> asmie_status_t;
+
+    pub fn asmie_repack_bytes_required(
+        src_dtype: asmie_dtype_t,
+        m: usize,
+        k: usize,
+        layout: asmie_repack_layout_t,
+    ) -> usize;
+    pub fn asmie_repack_weights(
+        dst: *mut c_void,
+        dst_bytes: usize,
+        src: *const c_void,
+        src_dtype: asmie_dtype_t,
+        m: usize,
+        k: usize,
+        layout: asmie_repack_layout_t,
+    ) -> asmie_status_t;
+    pub fn asmie_gemv_repacked(
+        y: *mut c_float,
+        w_repacked: *const c_void,
+        x_quant: *const c_void,
+        m: usize,
+        k: usize,
+        layout: asmie_repack_layout_t,
+    ) -> asmie_status_t;
+    pub fn asmie_gemm_tiled_mxfp4_f32(
+        c: *mut c_float,
+        a: *const c_void,
+        b_mxfp4: *const c_void,
+        p: *const asmie_gemm_params_t,
+    ) -> asmie_status_t;
+    pub fn asmie_gemm_tiled_q4_k_q8_k(
+        c: *mut c_float,
+        a_q8k: *const c_void,
+        b_q4k: *const c_void,
+        p: *const asmie_gemm_params_t,
+    ) -> asmie_status_t;
+    pub fn asmie_flash_attn_v2_f32(
+        out: *mut c_float,
+        q: *const c_float,
+        base: *const asmie_attn_params_t,
+        v2: *const asmie_fa2_params_t,
+    ) -> asmie_status_t;
+    pub fn asmie_accel_backend_name() -> *const c_char;
 }

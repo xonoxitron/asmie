@@ -18,6 +18,9 @@
  */
 
 #if !defined(ASMIE_FREESTANDING) || (ASMIE_FREESTANDING == 0)
+#  if defined(__linux__) && !defined(_GNU_SOURCE)
+#    define _GNU_SOURCE
+#  endif
 #  ifndef _DEFAULT_SOURCE
 #    define _DEFAULT_SOURCE
 #  endif
@@ -39,6 +42,7 @@
 #      include <intrin.h>
 #    endif
 #  else
+#    include <stdio.h>
 #    include <stdlib.h>
 #    include <time.h>
 #    include <unistd.h>
@@ -47,6 +51,10 @@
 #      include <sched.h>
 #    endif
 #  endif
+#endif
+
+#if !ASMIE_ARCH_ARM_CORTEX_M && !ASMIE_NO_THREADS
+extern uint32_t asmie_cpu_physical_cores(void);
 #endif
 
 /* ============================================================================
@@ -147,6 +155,11 @@ struct asmie_threadpool_s {
     pthread_mutex_t       park_mtx;
     pthread_cond_t        park_cv;
     pthread_t            *workers;
+#  if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+    cpu_set_t             orig_aff;
+    pthread_t             creator_tid;
+    uint32_t              has_orig_aff;
+#  endif
 #endif
 };
 
@@ -319,6 +332,171 @@ static void asmie_zero_bytes(void *ptr, size_t n) {
     }
 }
 
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+static int asmie_tp_read_sysfs_int(const char *path, int *out_val) {
+    FILE *fp = fopen(path, "r");
+    int v = 0;
+    if (fp == NULL) {
+        return 0;
+    }
+    if (fscanf(fp, "%d", &v) != 1) {
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+    *out_val = v;
+    return 1;
+}
+
+static int asmie_tp_parse_pcore_list(uint8_t *bitmap, size_t max_cpus) {
+    FILE *fp = fopen("/sys/devices/cpu_core/cpus", "r");
+    char buf[512];
+    const char *p;
+    int any = 0;
+
+    if (fp == NULL) {
+        return 0;
+    }
+    if (fgets(buf, (int)sizeof(buf), fp) == NULL) {
+        fclose(fp);
+        return 0;
+    }
+    fclose(fp);
+
+    p = buf;
+    while (*p != '\0') {
+        unsigned long a = 0UL;
+        unsigned long b = 0UL;
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == '\n' || *p == '\r') {
+            p++;
+        }
+        if (*p < '0' || *p > '9') {
+            break;
+        }
+        while (*p >= '0' && *p <= '9') {
+            a = a * 10UL + (unsigned long)(*p - '0');
+            p++;
+        }
+        b = a;
+        if (*p == '-') {
+            p++;
+            b = 0UL;
+            while (*p >= '0' && *p <= '9') {
+                b = b * 10UL + (unsigned long)(*p - '0');
+                p++;
+            }
+        }
+        if (b >= a) {
+            unsigned long c;
+            for (c = a; c <= b && c < (unsigned long)max_cpus; c++) {
+                bitmap[c] = 1U;
+                any = 1;
+            }
+        }
+    }
+    return any;
+}
+
+/* Build ordered list of allowed logical CPUs placing distinct physical P-cores
+ * first, then distinct physical E-cores, then SMT siblings -- strictly within
+ * the process's current sched_getaffinity mask. */
+static uint32_t asmie_tp_build_cpu_order(uint32_t *order_out, uint32_t cap,
+                                         uint32_t *n_phys_out) {
+    cpu_set_t aff;
+    uint8_t is_pcore[1024];
+    int have_pcore = 0;
+    struct {
+        uint32_t cpu;
+        int      pkg;
+        int      core;
+        uint8_t  pcore;
+        uint8_t  used;
+    } avail[256];
+    struct {
+        int pkg;
+        int core;
+    } seen_core[256];
+    uint32_t n_avail = 0U;
+    uint32_t n_seen  = 0U;
+    uint32_t n_out   = 0U;
+    uint32_t limit   = (uint32_t)CPU_SETSIZE;
+    uint32_t c, i, k;
+    int pass;
+
+    *n_phys_out = 0U;
+    if (limit > 1024U) {
+        limit = 1024U;
+    }
+    CPU_ZERO(&aff);
+    if (sched_getaffinity(0, sizeof(aff), &aff) != 0) {
+        return 0U;
+    }
+
+    for (c = 0U; c < 1024U; c++) {
+        is_pcore[c] = 0U;
+    }
+    have_pcore = asmie_tp_parse_pcore_list(is_pcore, 1024U);
+
+    for (c = 0U; c < limit && n_avail < 256U; c++) {
+        char path[96];
+        int pkg = 0;
+        int core = (int)c;
+        if (!CPU_ISSET((int)c, &aff)) {
+            continue;
+        }
+        (void)snprintf(path, sizeof(path),
+                       "/sys/devices/system/cpu/cpu%u/topology/core_id", c);
+        (void)asmie_tp_read_sysfs_int(path, &core);
+        (void)snprintf(path, sizeof(path),
+                       "/sys/devices/system/cpu/cpu%u/topology/physical_package_id", c);
+        (void)asmie_tp_read_sysfs_int(path, &pkg);
+
+        avail[n_avail].cpu   = c;
+        avail[n_avail].pkg   = pkg;
+        avail[n_avail].core  = core;
+        avail[n_avail].pcore = (have_pcore && is_pcore[c]) ? 1U : 0U;
+        avail[n_avail].used  = 0U;
+        n_avail++;
+    }
+
+    /* Pass 0: distinct physical P-cores (if hybrid); Pass 1: all other distinct physical cores */
+    for (pass = (have_pcore ? 0 : 1); pass <= 1; pass++) {
+        for (i = 0U; i < n_avail && n_out < cap; i++) {
+            int dup = 0;
+            if (avail[i].used) {
+                continue;
+            }
+            if (pass == 0 && !avail[i].pcore) {
+                continue;
+            }
+            for (k = 0U; k < n_seen; k++) {
+                if (seen_core[k].pkg == avail[i].pkg && seen_core[k].core == avail[i].core) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup) {
+                seen_core[n_seen].pkg  = avail[i].pkg;
+                seen_core[n_seen].core = avail[i].core;
+                n_seen++;
+                avail[i].used = 1U;
+                order_out[n_out++] = avail[i].cpu;
+            }
+        }
+    }
+    *n_phys_out = n_out;
+
+    /* Pass 2: remaining allowed logical CPUs (SMT siblings) */
+    for (i = 0U; i < n_avail && n_out < cap; i++) {
+        if (!avail[i].used) {
+            avail[i].used = 1U;
+            order_out[n_out++] = avail[i].cpu;
+        }
+    }
+    return n_out;
+}
+#endif /* ASMIE_OS_LINUX && !ASMIE_FREESTANDING */
+
 asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
     uint32_t nt = n_threads;
     void *raw;
@@ -326,11 +504,20 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
     size_t pad;
     asmie_threadpool_t *tp;
     uint32_t i;
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+    uint32_t cpu_order[256];
+    uint32_t n_cpus_avail = 0U;
+    uint32_t n_phys_avail = 0U;
+#endif
 
     if (nt == 0U) {
+#if !ASMIE_ARCH_ARM_CORTEX_M
+        nt = asmie_cpu_physical_cores();
+#else
         asmie_cpu_info_t info;
         asmie_cpu_get_info(&info);
         nt = (info.num_cores >= 1U) ? info.num_cores : 1U;
+#endif
     }
 
     raw = malloc(sizeof(asmie_threadpool_t) + ASMIE_CACHELINE_SIZE);
@@ -397,6 +584,33 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
     }
 #endif
 
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+    n_cpus_avail = asmie_tp_build_cpu_order(cpu_order, 256U, &n_phys_avail);
+    if (n_cpus_avail >= 2U) {
+        int cur_cpu = sched_getcpu();
+        if (cur_cpu >= 0 && n_phys_avail >= 1U) {
+            uint32_t j;
+            for (j = 1U; j < n_phys_avail; j++) {
+                if (cpu_order[j] == (uint32_t)cur_cpu) {
+                    uint32_t tmp = cpu_order[0];
+                    cpu_order[0] = cpu_order[j];
+                    cpu_order[j] = tmp;
+                    break;
+                }
+            }
+        }
+        CPU_ZERO(&tp->orig_aff);
+        if (pthread_getaffinity_np(pthread_self(), sizeof(tp->orig_aff), &tp->orig_aff) == 0) {
+            cpu_set_t set0;
+            tp->creator_tid  = pthread_self();
+            tp->has_orig_aff = 1U;
+            CPU_ZERO(&set0);
+            CPU_SET((int)cpu_order[0], &set0);
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(set0), &set0);
+        }
+    }
+#endif
+
     for (i = 1U; i < nt; ++i) {
         tp->worker_args[i - 1U].tp  = tp;
         tp->worker_args[i - 1U].tid = i;
@@ -433,6 +647,11 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
             for (k = 1U; k < i; ++k) {
                 (void)pthread_join(tp->workers[k - 1U], NULL);
             }
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+            if (tp->has_orig_aff != 0U) {
+                (void)pthread_setaffinity_np(pthread_self(), sizeof(tp->orig_aff), &tp->orig_aff);
+            }
+#endif
             (void)pthread_cond_destroy(&tp->park_cv);
             (void)pthread_mutex_destroy(&tp->park_mtx);
             free(tp->done_raw);
@@ -441,6 +660,14 @@ asmie_threadpool_t *asmie_threadpool_create(uint32_t n_threads) {
             free(raw);
             return NULL;
         }
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+        if (n_cpus_avail >= 2U) {
+            cpu_set_t wset;
+            CPU_ZERO(&wset);
+            CPU_SET((int)cpu_order[i % n_cpus_avail], &wset);
+            (void)pthread_setaffinity_np(tp->workers[i - 1U], sizeof(wset), &wset);
+        }
+#endif
 #endif
     }
 
@@ -476,6 +703,11 @@ void asmie_threadpool_destroy(asmie_threadpool_t *tp) {
         }
         (void)pthread_cond_destroy(&tp->park_cv);
         (void)pthread_mutex_destroy(&tp->park_mtx);
+#if ASMIE_OS_LINUX && !ASMIE_FREESTANDING
+        if (tp->has_orig_aff != 0U && pthread_equal(pthread_self(), tp->creator_tid)) {
+            (void)pthread_setaffinity_np(pthread_self(), sizeof(tp->orig_aff), &tp->orig_aff);
+        }
+#endif
 #endif
     }
     free(tp->done_raw);

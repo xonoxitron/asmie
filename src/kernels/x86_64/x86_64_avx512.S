@@ -244,24 +244,76 @@ ASMIE_FUNC_END asmie_gemv_f32_avx512
 /* ============================================================================
  * 3. void asmie_vec_dot_q8_0_q8_0_avx512_vnni(float *out, const void *w,
  *                                             const void *x, size_t n)
- *    Uses AVX-512 VNNI `vpdpbusd` (replaces vpmaddubsw + vpmaddwd in 1 op!).
+ *    True 512-bit ZMM AVX-512 VNNI `vpdpbusd`:
+ *      - Processes 2 blocks (64 MACs!) per ZMM vpdpbusd instruction!
+ *      - AVX-512BW sign-flip: vpabsb + vpcmpb k1 (w < 0) + vpsubb {k1}!
+ *      - Clean 1-block odd tail via YMM vpdpbusd.
  * ============================================================================ */
 ASMIE_FUNC_HIDDEN asmie_vec_dot_q8_0_q8_0_avx512_vnni
-    ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm6..xmm7 */
+    ASMIE_X64_PROLOGUE 4, 0, 2, 1, 0        /* xmm6..xmm7; zmm16..zmm23 volatile */
 
-    vxorps      ymm0, ymm0, ymm0
+    vpxord      zmm0, zmm0, zmm0
+    vpxord      zmm16, zmm16, zmm16         /* zero vector for vpcmpb/vpsubb */
     shr         rcx, 5                      /* nb = n / 32 */
     test        rcx, rcx
     jz          ASMIE_L(vnni_q8_done)
 
+    cmp         rcx, 2
+    jb          ASMIE_L(vnni_q8_b1)
+
 ASMIE_ALIGN_LOOP
-ASMIE_L(vnni_q8_blk):
+ASMIE_L(vnni_q8_b2):
+    /* Load 2 consecutive Q8_0 blocks (64 weights + 64 activations) into ZMM! */
+    vmovdqu     ymm1, ymmword ptr [rsi + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm1, zmm1, ymmword ptr [rsi + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+    vmovdqu     ymm2, ymmword ptr [rdx + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm2, zmm2, ymmword ptr [rdx + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+
+    vpabsb      zmm3, zmm1                  /* 64 x |w| u8 in [0..128] */
+    vpcmpb      k1, zmm1, zmm16, 1          /* k1 = (w < 0) */
+    vpsubb      zmm2 {k1}, zmm16, zmm2      /* sign(w) * x in [-127..127] */
+    vpxord      zmm4, zmm4, zmm4
+    vpdpbusd    zmm4, zmm3, zmm2            /* 16 x s32 (64 MACs in 1 ZMM op!) */
+    vcvtdq2ps   zmm4, zmm4
+
+    movzx       eax, word ptr [rsi + ASMIE_OFF_Q8_0_D]
+    movzx       r8d, word ptr [rsi + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm5, eax
+    vcvtph2ps   xmm5, xmm5                  /* [dw0, dw1, 0, 0] */
+
+    movzx       eax, word ptr [rdx + ASMIE_OFF_Q8_0_D]
+    movzx       r8d, word ptr [rdx + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm6, eax
+    vcvtph2ps   xmm6, xmm6                  /* [dx0, dx1, 0, 0] */
+    vmulps      xmm5, xmm5, xmm6            /* [s0, s1, 0, 0] */
+
+    vpshufd     xmm6, xmm5, 0x55            /* s1 */
+    vbroadcastss ymm5, xmm5                 /* 8x s0 */
+    vbroadcastss ymm6, xmm6                 /* 8x s1 */
+    vinsertf64x4 zmm5, zmm5, ymm6, 1        /* [8x s0 | 8x s1] */
+    vfmadd231ps zmm0, zmm4, zmm5
+
+    add         rsi, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    add         rdx, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    sub         rcx, 2
+    cmp         rcx, 2
+    jae         ASMIE_L(vnni_q8_b2)
+
+    test        rcx, rcx
+    jz          ASMIE_L(vnni_q8_hsum)
+
+ASMIE_L(vnni_q8_b1):
     vmovdqu     ymm1, ymmword ptr [rsi + ASMIE_OFF_Q8_0_QS]
     vmovdqu     ymm2, ymmword ptr [rdx + ASMIE_OFF_Q8_0_QS]
-    vpsignb     ymm3, ymm1, ymm1            /* |w| as u8 */
-    vpsignb     ymm2, ymm2, ymm1            /* sign(w) * x as s8 */
+    vpabsb      ymm3, ymm1
+    vpcmpb      k1, ymm1, ymm16, 1
+    vpsubb      ymm2 {k1}, ymm16, ymm2
     vpxord      ymm4, ymm4, ymm4
-    vpdpbusd    ymm4, ymm3, ymm2            /* 8 x s32 exact dot in 1 op! */
+    vpdpbusd    ymm4, ymm3, ymm2
     vcvtdq2ps   ymm4, ymm4
 
     movzx       eax, word ptr [rsi + ASMIE_OFF_Q8_0_D]
@@ -272,13 +324,15 @@ ASMIE_L(vnni_q8_blk):
     vcvtph2ps   xmm6, xmm6
     vmulss      xmm5, xmm5, xmm6
     vbroadcastss ymm5, xmm5
+    vextractf64x4 ymm1, zmm0, 1
+    vaddps      ymm0, ymm0, ymm1
     vfmadd231ps ymm0, ymm4, ymm5
+    jmp         ASMIE_L(vnni_q8_hsum_ymm)
 
-    add         rsi, ASMIE_SIZEOF_BLOCK_Q8_0
-    add         rdx, ASMIE_SIZEOF_BLOCK_Q8_0
-    dec         rcx
-    jnz         ASMIE_L(vnni_q8_blk)
-
+ASMIE_L(vnni_q8_hsum):
+    vextractf64x4 ymm1, zmm0, 1
+    vaddps      ymm0, ymm0, ymm1
+ASMIE_L(vnni_q8_hsum_ymm):
     vextractf128 xmm1, ymm0, 1
     vaddps      xmm0, xmm0, xmm1
     vhaddps     xmm0, xmm0, xmm0
@@ -292,32 +346,87 @@ ASMIE_FUNC_END asmie_vec_dot_q8_0_q8_0_avx512_vnni
 /* ============================================================================
  * 4. void asmie_vec_dot_q4_0_q8_0_avx512_vnni(float *out, const void *w,
  *                                             const void *x, size_t n)
- *    Zero-vpsignb AVX-512 VNNI `vpdpbusd`: u8(q4) * s8(x) - 8*sum(x)!
+ *    True 512-bit ZMM Zero-vpsignb AVX-512 VNNI `vpdpbusd`:
+ *      Processes 2 blocks (64 weights!) per ZMM vpdpbusd instruction!
  * ============================================================================ */
 ASMIE_FUNC_HIDDEN asmie_vec_dot_q4_0_q8_0_avx512_vnni
     ASMIE_X64_PROLOGUE 4, 0, 3, 1, 0        /* xmm6..xmm8 */
 
-    vxorps      ymm0, ymm0, ymm0
+    vpxord      zmm0, zmm0, zmm0
     shr         rcx, 5
     test        rcx, rcx
     jz          ASMIE_L(vnni_q4_done)
 
-    vmovdqa     ymm1, ymmword ptr [rip + ASMIE_L(a512_mask_0f)]
-    vmovdqa     ymm2, ymmword ptr [rip + ASMIE_L(a512_eight_u8)]
+    vmovdqa64   zmm1, zmmword ptr [rip + ASMIE_L(a512_mask_0f)]
+    vmovdqa64   zmm2, zmmword ptr [rip + ASMIE_L(a512_eight_u8)]
+
+    cmp         rcx, 2
+    jb          ASMIE_L(vnni_q4_b1)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(vnni_q4_blk):
+ASMIE_L(vnni_q4_b2):
+    vmovdqu     ymm3, ymmword ptr [rdx + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm3, zmm3, ymmword ptr [rdx + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+
+    /* Unpack block 0 -> ymm4, block 1 -> ymm5 -> combine into zmm4 (64 u8 nibbles!) */
+    vmovdqu     xmm4, xmmword ptr [rsi + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm5, xmm4, 4
+    vinserti128 ymm4, ymm4, xmm5, 1
+    vmovdqu     xmm5, xmmword ptr [rsi + ASMIE_SIZEOF_BLOCK_Q4_0 + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm6, xmm5, 4
+    vinserti128 ymm5, ymm5, xmm6, 1
+    vinserti64x4 zmm4, zmm4, ymm5, 1
+    vpandd      zmm4, zmm4, zmm1
+
+    vpxord      zmm5, zmm5, zmm5
+    vpdpbusd    zmm5, zmm4, zmm3            /* 64 MACs in 1 ZMM op! */
+    vpxord      zmm6, zmm6, zmm6
+    vpdpbusd    zmm6, zmm2, zmm3            /* 8*sum(x) in 1 ZMM op! */
+    vpsubd      zmm5, zmm5, zmm6
+    vcvtdq2ps   zmm5, zmm5
+
+    movzx       eax, word ptr [rsi + ASMIE_OFF_Q4_0_D]
+    movzx       r8d, word ptr [rsi + ASMIE_SIZEOF_BLOCK_Q4_0 + ASMIE_OFF_Q4_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm7, eax
+    vcvtph2ps   xmm7, xmm7
+
+    movzx       eax, word ptr [rdx + ASMIE_OFF_Q8_0_D]
+    movzx       r8d, word ptr [rdx + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm8, eax
+    vcvtph2ps   xmm8, xmm8
+    vmulps      xmm7, xmm7, xmm8
+
+    vpshufd     xmm8, xmm7, 0x55
+    vbroadcastss ymm7, xmm7
+    vbroadcastss ymm8, xmm8
+    vinsertf64x4 zmm7, zmm7, ymm8, 1
+    vfmadd231ps zmm0, zmm5, zmm7
+
+    add         rsi, 2 * ASMIE_SIZEOF_BLOCK_Q4_0
+    add         rdx, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    sub         rcx, 2
+    cmp         rcx, 2
+    jae         ASMIE_L(vnni_q4_b2)
+
+    test        rcx, rcx
+    jz          ASMIE_L(vnni_q4_hsum)
+
+ASMIE_L(vnni_q4_b1):
     vmovdqu     ymm3, ymmword ptr [rdx + ASMIE_OFF_Q8_0_QS]
     vmovdqu     xmm4, xmmword ptr [rsi + ASMIE_OFF_Q4_0_QS]
     vpsrlw      xmm5, xmm4, 4
     vinserti128 ymm4, ymm4, xmm5, 1
-    vpand       ymm4, ymm4, ymm1            /* 32 x u8 nibbles in [0..15] */
+    vpand       ymm4, ymm4, ymm1
 
     vpxord      ymm5, ymm5, ymm5
-    vpdpbusd    ymm5, ymm4, ymm3            /* 8 x s32 sum(q*x) in 1 op! */
+    vpdpbusd    ymm5, ymm4, ymm3
     vpxord      ymm6, ymm6, ymm6
-    vpdpbusd    ymm6, ymm2, ymm3            /* 8 x s32 8*sum(x) in 1 op! */
-    vpsubd      ymm5, ymm5, ymm6            /* exact sum((q-8)*x) */
+    vpdpbusd    ymm6, ymm2, ymm3
+    vpsubd      ymm5, ymm5, ymm6
     vcvtdq2ps   ymm5, ymm5
 
     movzx       eax, word ptr [rsi + ASMIE_OFF_Q4_0_D]
@@ -328,13 +437,15 @@ ASMIE_L(vnni_q4_blk):
     vcvtph2ps   xmm8, xmm8
     vmulss      xmm7, xmm7, xmm8
     vbroadcastss ymm7, xmm7
+    vextractf64x4 ymm4, zmm0, 1
+    vaddps      ymm0, ymm0, ymm4
     vfmadd231ps ymm0, ymm5, ymm7
+    jmp         ASMIE_L(vnni_q4_hsum_ymm)
 
-    add         rsi, ASMIE_SIZEOF_BLOCK_Q4_0
-    add         rdx, ASMIE_SIZEOF_BLOCK_Q8_0
-    dec         rcx
-    jnz         ASMIE_L(vnni_q4_blk)
-
+ASMIE_L(vnni_q4_hsum):
+    vextractf64x4 ymm4, zmm0, 1
+    vaddps      ymm0, ymm0, ymm4
+ASMIE_L(vnni_q4_hsum_ymm):
     vextractf128 xmm1, ymm0, 1
     vaddps      xmm0, xmm0, xmm1
     vhaddps     xmm0, xmm0, xmm0
@@ -530,31 +641,56 @@ ASMIE_FUNC_END asmie_vec_add_f32_avx512
 /* ============================================================================
  * 7. void asmie_gemv_q8_0_q8_0_avx512_vnni(float *y, const void *w,
  *                                          const void *x, size_t m, size_t k)
- *    4-row unrolled AVX-512 VNNI `vpdpbusd` Q8_0 x Q8_0 GEMV:
- *      - |w| u8 (exact even on w == -128!) x sign(w)*x s8 via 1-op vpdpbusd
- *      - Single x load + batched 4-row FP16 scale decode per block!
- *    ARG1=rdi(y), ARG2=rsi(w), ARG3=rdx(x), ARG4=rcx(m), ARG5=r8(k)
+ *    4-row True 512-bit ZMM AVX-512 VNNI `vpdpbusd` Q8_0 x Q8_0 GEMV:
+ *      - Processes 2 blocks (64 weights x 4 rows = 256 MACs!) per iter in ZMM!
+ *      - Computes |x| once in ZMM; uses AVX-512BW vpcmpb + vpsubb {k1}!
+ *      - Clean 1-block odd tail via YMM.
  * ============================================================================ */
+.macro _ASMIE_A512_GVQ8_ZMM_ROW row_reg, acc_zmm
+    vmovdqu8    ymm17, ymmword ptr [\row_reg + rbp + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm17, zmm17, ymmword ptr [\row_reg + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+    vpsubb      zmm17 {k1}, zmm16, zmm17    /* sign(x) * w */
+    vpxord      zmm18, zmm18, zmm18
+    vpdpbusd    zmm18, zmm19, zmm17         /* zmm19 = |x| u8 -> 64 MACs in 1 ZMM op! */
+    vcvtdq2ps   zmm18, zmm18
+
+    movzx       eax, word ptr [\row_reg + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       r8d, word ptr [\row_reg + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm20, eax
+    vcvtph2ps   xmm20, xmm20
+    vmulps      xmm20, xmm20, xmm21         /* xmm21 = [dx0, dx1, 0, 0] */
+    vpshufd     xmm22, xmm20, 0x55
+    vbroadcastss ymm20, xmm20
+    vbroadcastss ymm22, xmm22
+    vinsertf64x4 zmm20, zmm20, ymm22, 1
+    vfmadd231ps \acc_zmm, zmm18, zmm20
+.endm
+
 .macro _ASMIE_A512_GVQ8_ROW row_reg, sc_off, acc_ymm
     vmovdqu     ymm8,  ymmword ptr [\row_reg + rbp + ASMIE_OFF_Q8_0_QS]
-    vpsignb     ymm9,  ymm8,  ymm8          /* |w| as u8 in [0..128] (exact on -128!) */
-    vpsignb     ymm10, ymm5,  ymm8          /* sign(w) * x as s8 in [-127..127] */
+    vpabsb      ymm9,  ymm8
+    vpcmpb      k2, ymm8, ymm16, 1
+    vmovdqa     ymm10, ymm5
+    vpsubb      ymm10 {k2}, ymm16, ymm10
     vpxord      ymm11, ymm11, ymm11
-    vpdpbusd    ymm11, ymm9,  ymm10         /* 8 x s32 exact dot in 1 op! */
+    vpdpbusd    ymm11, ymm9,  ymm10
     vcvtdq2ps   ymm11, ymm11
     vbroadcastss ymm12, dword ptr [rsp + (\sc_off)]
     vfmadd231ps \acc_ymm, ymm11, ymm12
 .endm
 
 ASMIE_FUNC_HIDDEN asmie_gemv_q8_0_q8_0_avx512_vnni
-    ASMIE_X64_PROLOGUE 5, 6, 7, 1, 16       /* rbx,rbp,r12..r15; xmm6..xmm12; 16B scales */
+    ASMIE_X64_PROLOGUE 5, 6, 7, 1, 16       /* rbx,rbp,r12..r15; xmm6..xmm12; zmm16..22 volatile */
 
     test        rcx, rcx
     jz          ASMIE_L(a512_gvq8_done)
 
+    vpxord      zmm16, zmm16, zmm16         /* zero vector */
     mov         r12, r8
     shr         r12, 5                      /* nb = k / 32 */
-    imul        r9,  r12, ASMIE_SIZEOF_BLOCK_Q8_0 /* row_bytes = nb * 34 */
+    imul        r9,  r12, ASMIE_SIZEOF_BLOCK_Q8_0
 
     cmp         rcx, 4
     jb          ASMIE_L(a512_gvq8_r1_chk)
@@ -566,24 +702,60 @@ ASMIE_L(a512_gvq8_r4):
     lea         rbx, [r11 + r9]
     lea         r14, [rbx + r9]
 
-    vxorps      ymm0, ymm0, ymm0
-    vxorps      ymm1, ymm1, ymm1
-    vxorps      ymm2, ymm2, ymm2
-    vxorps      ymm3, ymm3, ymm3
+    vpxord      zmm0, zmm0, zmm0
+    vpxord      zmm1, zmm1, zmm1
+    vpxord      zmm2, zmm2, zmm2
+    vpxord      zmm3, zmm3, zmm3
 
     xor         rbp, rbp
     mov         r13, r12
-    test        r13, r13
-    jz          ASMIE_L(a512_gvq8_r4_hsum)
+    cmp         r13, 2
+    jb          ASMIE_L(a512_gvq8_r4_b1_chk)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(a512_gvq8_r4_blk):
+ASMIE_L(a512_gvq8_r4_b2):
     prefetcht0  [r10 + rbp + 544]
     prefetcht0  [r11 + rbp + 544]
     prefetcht0  [rbx + rbp + 544]
     prefetcht0  [r14 + rbp + 544]
 
-    /* Load x block ONCE and batch all 4 rows' FP16 scales in ONE vcvtph2ps */
+    /* Load 2 x blocks (64 bytes) ONCE -> |x| in zmm19, sign(x) in k1, [dx0,dx1] in xmm21! */
+    vmovdqu     ymm5, ymmword ptr [rdx + rbp + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm5, zmm5, ymmword ptr [rdx + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+    vpabsb      zmm19, zmm5
+    vpcmpb      k1, zmm5, zmm16, 1
+
+    movzx       eax, word ptr [rdx + rbp + ASMIE_OFF_Q8_0_D]
+    movzx       r8d, word ptr [rdx + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm21, eax
+    vcvtph2ps   xmm21, xmm21
+
+    _ASMIE_A512_GVQ8_ZMM_ROW r10, zmm0
+    _ASMIE_A512_GVQ8_ZMM_ROW r11, zmm1
+    _ASMIE_A512_GVQ8_ZMM_ROW rbx, zmm2
+    _ASMIE_A512_GVQ8_ZMM_ROW r14, zmm3
+
+    add         rbp, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    sub         r13, 2
+    cmp         r13, 2
+    jae         ASMIE_L(a512_gvq8_r4_b2)
+
+ASMIE_L(a512_gvq8_r4_b1_chk):
+    vextractf64x4 ymm4, zmm0, 1
+    vaddps      ymm0, ymm0, ymm4
+    vextractf64x4 ymm4, zmm1, 1
+    vaddps      ymm1, ymm1, ymm4
+    vextractf64x4 ymm4, zmm2, 1
+    vaddps      ymm2, ymm2, ymm4
+    vextractf64x4 ymm4, zmm3, 1
+    vaddps      ymm3, ymm3, ymm4
+
+    test        r13, r13
+    jz          ASMIE_L(a512_gvq8_r4_hsum)
+
+    /* Odd trailing block */
     vmovdqu     ymm5, ymmword ptr [rdx + rbp + ASMIE_OFF_Q8_0_QS]
     movzx       eax,  word ptr [rdx + rbp + ASMIE_OFF_Q8_0_D]
     vmovd       xmm6, eax
@@ -609,10 +781,6 @@ ASMIE_L(a512_gvq8_r4_blk):
     _ASMIE_A512_GVQ8_ROW r11,  4, ymm1
     _ASMIE_A512_GVQ8_ROW rbx,  8, ymm2
     _ASMIE_A512_GVQ8_ROW r14, 12, ymm3
-
-    add         rbp, ASMIE_SIZEOF_BLOCK_Q8_0
-    dec         r13
-    jnz         ASMIE_L(a512_gvq8_r4_blk)
 
 ASMIE_L(a512_gvq8_r4_hsum):
     vhaddps     ymm0, ymm0, ymm1
@@ -644,10 +812,11 @@ ASMIE_ALIGN_LOOP
 ASMIE_L(a512_gvq8_r1_blk):
     vmovdqu     ymm8,  ymmword ptr [rsi + rbp + ASMIE_OFF_Q8_0_QS]
     vmovdqu     ymm5,  ymmword ptr [rdx + rbp + ASMIE_OFF_Q8_0_QS]
-    vpsignb     ymm9,  ymm8,  ymm8
-    vpsignb     ymm10, ymm5,  ymm8
+    vpabsb      ymm9,  ymm8
+    vpcmpb      k2, ymm8, ymm16, 1
+    vpsubb      ymm5 {k2}, ymm16, ymm5
     vpxord      ymm11, ymm11, ymm11
-    vpdpbusd    ymm11, ymm9,  ymm10
+    vpdpbusd    ymm11, ymm9,  ymm5
     vcvtdq2ps   ymm11, ymm11
 
     movzx       eax,  word ptr [rsi + rbp + ASMIE_OFF_Q8_0_D]
@@ -683,36 +852,64 @@ ASMIE_FUNC_END asmie_gemv_q8_0_q8_0_avx512_vnni
 /* ============================================================================
  * 8. void asmie_gemv_q4_0_q8_0_avx512_vnni(float *y, const void *w,
  *                                          const void *x, size_t m, size_t k)
- *    4-row unrolled Zero-vpsignb AVX-512 VNNI `vpdpbusd` Q4_0 x Q8_0 GEMV:
- *      - Computes xbias = vpdpbusd(0, 8_u8, x) ONCE per block across all 4 rows!
- *      - Direct u8(q4) * s8(x) via vpdpbusd minus xbias, batched 4-row FP16 scales!
- *    ARG1=rdi(y), ARG2=rsi(w), ARG3=rdx(x), ARG4=rcx(m), ARG5=r8(k)
+ *    4-row True 512-bit ZMM Zero-vpsignb AVX-512 VNNI `vpdpbusd` Q4_0 GEMV:
+ *      - Processes 2 blocks (64 weights x 4 rows = 256 MACs!) per iter in ZMM!
+ *      - Clean 1-block odd tail via YMM.
  * ============================================================================ */
+.macro _ASMIE_A512_GVQ4_ZMM_ROW row_reg, acc_zmm
+    vmovdqu8    xmm17, xmmword ptr [\row_reg + rbp + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm18, xmm17, 4
+    vinserti32x4 ymm17, ymm17, xmm18, 1
+    vmovdqu8    xmm18, xmmword ptr [\row_reg + rbp + ASMIE_SIZEOF_BLOCK_Q4_0 + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm20, xmm18, 4
+    vinserti32x4 ymm18, ymm18, xmm20, 1
+    vinserti64x4 zmm17, zmm17, ymm18, 1
+    vpandd      zmm17, zmm17, zmm13         /* 64 u8 nibbles in [0..15] */
+
+    vpxord      zmm18, zmm18, zmm18
+    vpdpbusd    zmm18, zmm17, zmm5          /* 64 MACs in 1 ZMM op! */
+    vpsubd      zmm18, zmm18, zmm6          /* subtract 8*sum(x) */
+    vcvtdq2ps   zmm18, zmm18
+
+    movzx       eax, word ptr [\row_reg + rbp + ASMIE_OFF_Q4_0_D]
+    movzx       r8d, word ptr [\row_reg + rbp + ASMIE_SIZEOF_BLOCK_Q4_0 + ASMIE_OFF_Q4_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm20, eax
+    vcvtph2ps   xmm20, xmm20
+    vmulps      xmm20, xmm20, xmm21         /* xmm21 = [dx0, dx1, 0, 0] */
+    vpshufd     xmm22, xmm20, 0x55
+    vbroadcastss ymm20, xmm20
+    vbroadcastss ymm22, xmm22
+    vinsertf64x4 zmm20, zmm20, ymm22, 1
+    vfmadd231ps \acc_zmm, zmm18, zmm20
+.endm
+
 .macro _ASMIE_A512_GVQ4_ROW row_reg, sc_off, acc_ymm
     vmovdqu     xmm8,  xmmword ptr [\row_reg + rbp + ASMIE_OFF_Q4_0_QS]
     vpsrlw      xmm9,  xmm8,  4
     vinserti128 ymm8,  ymm8,  xmm9, 1
-    vpand       ymm8,  ymm8,  ymm13         /* 32 x u8 nibbles in [0..15] */
+    vpand       ymm8,  ymm8,  ymm13
     vpxord      ymm10, ymm10, ymm10
-    vpdpbusd    ymm10, ymm8,  ymm5          /* 8 x s32 sum(q*x) in 1 op! */
-    vpsubd      ymm10, ymm10, ymm6          /* exact sum((q - 8)*x) */
+    vpdpbusd    ymm10, ymm8,  ymm5
+    vpsubd      ymm10, ymm10, ymm6
     vcvtdq2ps   ymm10, ymm10
     vbroadcastss ymm11, dword ptr [rsp + (\sc_off)]
     vfmadd231ps \acc_ymm, ymm10, ymm11
 .endm
 
 ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_q8_0_avx512_vnni
-    ASMIE_X64_PROLOGUE 5, 6, 9, 1, 16       /* rbx,rbp,r12..r15; xmm6..xmm14; 16B scales */
+    ASMIE_X64_PROLOGUE 5, 6, 9, 1, 16       /* rbx,rbp,r12..r15; xmm6..xmm14 */
 
     test        rcx, rcx
     jz          ASMIE_L(a512_gvq4_done)
 
     mov         r12, r8
-    shr         r12, 5                      /* nb = k / 32 */
-    imul        r9,  r12, ASMIE_SIZEOF_BLOCK_Q4_0 /* row_bytes = nb * 18 */
+    shr         r12, 5
+    imul        r9,  r12, ASMIE_SIZEOF_BLOCK_Q4_0
 
-    vmovdqa     ymm13, ymmword ptr [rip + ASMIE_L(a512_mask_0f)]
-    vmovdqa     ymm14, ymmword ptr [rip + ASMIE_L(a512_eight_u8)]
+    vmovdqa64   zmm13, zmmword ptr [rip + ASMIE_L(a512_mask_0f)]
+    vmovdqa64   zmm14, zmmword ptr [rip + ASMIE_L(a512_eight_u8)]
 
     cmp         rcx, 4
     jb          ASMIE_L(a512_gvq4_r1_chk)
@@ -724,28 +921,64 @@ ASMIE_L(a512_gvq4_r4):
     lea         rbx, [r11 + r9]
     lea         r14, [rbx + r9]
 
-    vxorps      ymm0, ymm0, ymm0
-    vxorps      ymm1, ymm1, ymm1
-    vxorps      ymm2, ymm2, ymm2
-    vxorps      ymm3, ymm3, ymm3
+    vpxord      zmm0, zmm0, zmm0
+    vpxord      zmm1, zmm1, zmm1
+    vpxord      zmm2, zmm2, zmm2
+    vpxord      zmm3, zmm3, zmm3
 
-    xor         rbp, rbp                    /* w byte offset (step 18) */
-    xor         r15, r15                    /* x byte offset (step 34) */
+    xor         rbp, rbp
+    xor         r15, r15
     mov         r13, r12
-    test        r13, r13
-    jz          ASMIE_L(a512_gvq4_r4_hsum)
+    cmp         r13, 2
+    jb          ASMIE_L(a512_gvq4_r4_b1_chk)
 
 ASMIE_ALIGN_LOOP
-ASMIE_L(a512_gvq4_r4_blk):
+ASMIE_L(a512_gvq4_r4_b2):
     prefetcht0  [r10 + rbp + 576]
     prefetcht0  [r11 + rbp + 576]
     prefetcht0  [rbx + rbp + 576]
     prefetcht0  [r14 + rbp + 576]
 
-    /* Load x ONCE, precompute xbias = 8*sum(x) ONCE, batch 4 FP16 scales! */
+    /* Load 2 x blocks (64B) ONCE, precompute 64B xbias ONCE in ZMM! */
+    vmovdqu     ymm5, ymmword ptr [rdx + r15 + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm5, zmm5, ymmword ptr [rdx + r15 + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+    vpxord      zmm6, zmm6, zmm6
+    vpdpbusd    zmm6, zmm14, zmm5
+
+    movzx       eax, word ptr [rdx + r15 + ASMIE_OFF_Q8_0_D]
+    movzx       r8d, word ptr [rdx + r15 + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         r8d, 16
+    or          eax, r8d
+    vmovd       xmm21, eax
+    vcvtph2ps   xmm21, xmm21
+
+    _ASMIE_A512_GVQ4_ZMM_ROW r10, zmm0
+    _ASMIE_A512_GVQ4_ZMM_ROW r11, zmm1
+    _ASMIE_A512_GVQ4_ZMM_ROW rbx, zmm2
+    _ASMIE_A512_GVQ4_ZMM_ROW r14, zmm3
+
+    add         rbp, 2 * ASMIE_SIZEOF_BLOCK_Q4_0
+    add         r15, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    sub         r13, 2
+    cmp         r13, 2
+    jae         ASMIE_L(a512_gvq4_r4_b2)
+
+ASMIE_L(a512_gvq4_r4_b1_chk):
+    vextractf64x4 ymm4, zmm0, 1
+    vaddps      ymm0, ymm0, ymm4
+    vextractf64x4 ymm4, zmm1, 1
+    vaddps      ymm1, ymm1, ymm4
+    vextractf64x4 ymm4, zmm2, 1
+    vaddps      ymm2, ymm2, ymm4
+    vextractf64x4 ymm4, zmm3, 1
+    vaddps      ymm3, ymm3, ymm4
+
+    test        r13, r13
+    jz          ASMIE_L(a512_gvq4_r4_hsum)
+
     vmovdqu     ymm5, ymmword ptr [rdx + r15 + ASMIE_OFF_Q8_0_QS]
     vpxord      ymm6, ymm6, ymm6
-    vpdpbusd    ymm6, ymm14, ymm5           /* 8 x s32 (8*sum(x)) shared by 4 rows! */
+    vpdpbusd    ymm6, ymm14, ymm5
 
     movzx       eax,  word ptr [rdx + r15 + ASMIE_OFF_Q8_0_D]
     vmovd       xmm7, eax
@@ -771,11 +1004,6 @@ ASMIE_L(a512_gvq4_r4_blk):
     _ASMIE_A512_GVQ4_ROW r11,  4, ymm1
     _ASMIE_A512_GVQ4_ROW rbx,  8, ymm2
     _ASMIE_A512_GVQ4_ROW r14, 12, ymm3
-
-    add         rbp, ASMIE_SIZEOF_BLOCK_Q4_0
-    add         r15, ASMIE_SIZEOF_BLOCK_Q8_0
-    dec         r13
-    jnz         ASMIE_L(a512_gvq4_r4_blk)
 
 ASMIE_L(a512_gvq4_r4_hsum):
     vhaddps     ymm0, ymm0, ymm1
@@ -1216,6 +1444,1031 @@ ASMIE_L(a512_fgus_tq_tail):
 ASMIE_L(a512_fgus_tq_done):
     ASMIE_X64_EPILOGUE 2, 10, 1, 0
 ASMIE_FUNC_END asmie_fused_gate_up_swiglu_tq1_58_avx512
+
+/* ============================================================================
+ * 11. void asmie_gemm_tiled_f32_avx512(float *c, const void *a, const void *b,
+ *                                      const asmie_gemm_params_t *p)
+ *     Flagship 14x32 AVX-512F Register-Blocked GEMM:
+ *       - Uses zmm0..zmm27 (28 ZMM = 448 FP32 accumulators in registers!)
+ *       - L1d B_pack[KC=24][32] = 3072B (< 4KB Win64 guard page safe!)
+ *       - Masked k1/k2 epilogue handles ANY N cleanly with zero scalar tail!
+ *       - Supports mr=14, 7, 4, 1 (zero M<14 cliff!) and ASMIE_GEMM_FLAG_ACCUM.
+ *
+ *     Stack layout (3328 bytes, 16B aligned):
+ *       [rsp +    0..3071]: float b_pack[24][32] (128B per k-step)
+ *       [rsp + 3072..3183]: a_ptrs[14] (112B)
+ *       [rsp + 3184..3295]: c_ptrs[14] (112B)
+ *       [rsp + 3296]: uint32_t m_rem | [3300]: n_total | [3304]: k_total | [3308]: flags
+ *       [rsp + 3312]: uint64_t lda | [3320]: ldb (ldc in r15, b_base in r14)
+ * ============================================================================ */
+.macro A512_GF32_ZERO_PAIR r_idx, mr, za, zb
+    .if \r_idx < \mr
+        vpxord  \za, \za, \za
+        vpxord  \zb, \zb, \zb
+    .endif
+.endm
+
+.macro A512_GF32_FMA_PAIR r_idx, mr, za, zb
+    .if \r_idx < \mr
+        mov          r10, qword ptr [rsp + 3072 + (\r_idx)*8]
+        vbroadcastss zmm30, dword ptr [r10 + r9*4]
+        vfmadd231ps  \za, zmm30, zmm28
+        vfmadd231ps  \zb, zmm30, zmm29
+    .endif
+.endm
+
+.macro A512_GF32_STORE_PAIR r_idx, mr, za, zb
+    .if \r_idx < \mr
+        mov     r10, qword ptr [rsp + 3184 + (\r_idx)*8]
+        vmovups zmmword ptr [r10 + r12*4 +  0] {k1}, \za
+        vmovups zmmword ptr [r10 + r12*4 + 64] {k2}, \zb
+    .endif
+.endm
+
+.macro A512_GF32_ACC_PAIR r_idx, mr, za, zb
+    .if \r_idx < \mr
+        mov     r10, qword ptr [rsp + 3184 + (\r_idx)*8]
+        vaddps  \za {k1}, \za, zmmword ptr [r10 + r12*4 +  0]
+        vaddps  \zb {k2}, \zb, zmmword ptr [r10 + r12*4 + 64]
+        vmovups zmmword ptr [r10 + r12*4 +  0] {k1}, \za
+        vmovups zmmword ptr [r10 + r12*4 + 64] {k2}, \zb
+    .endif
+.endm
+
+.macro A512_GF32_PANEL mr, lbl
+    /* Fill a_ptrs[0..mr-1] and c_ptrs[0..mr-1]; advance rsi (a_cur) and rdi (c_cur) */
+    mov         r10, qword ptr [rsp + 3312] /* lda */
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13
+      .if \idx < \mr
+        mov     qword ptr [rsp + 3072 + (\idx)*8], rsi
+        mov     qword ptr [rsp + 3184 + (\idx)*8], rdi
+        add     rsi, r10
+        add     rdi, r15                    /* ldc */
+      .endif
+    .endr
+
+    xor         r12, r12                    /* n0 = 0, 32, 64, ... */
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_nloop):
+    mov         r13d, dword ptr [rsp + 3300]
+    sub         r13, r12                    /* nr = min(32, n - n0) */
+    cmp         r13, 32
+    jbe         ASMIE_L(\lbl\()_nr_ok)
+    mov         r13d, 32
+ASMIE_L(\lbl\()_nr_ok):
+    /* Build opmasks k1 (cols 0..15) and k2 (cols 16..31) */
+    mov         eax, 0xFFFF
+    cmp         r13, 16
+    jae         ASMIE_L(\lbl\()_k1_full)
+    mov         ecx, r13d
+    mov         eax, 1
+    shl         eax, cl
+    dec         eax
+ASMIE_L(\lbl\()_k1_full):
+    kmovw       k1, eax
+    xor         eax, eax
+    cmp         r13, 16
+    jbe         ASMIE_L(\lbl\()_k2_set)
+    lea         ecx, [r13d - 16]
+    cmp         ecx, 16
+    jb          ASMIE_L(\lbl\()_k2_part)
+    mov         eax, 0xFFFF
+    jmp         ASMIE_L(\lbl\()_k2_set)
+ASMIE_L(\lbl\()_k2_part):
+    mov         eax, 1
+    shl         eax, cl
+    dec         eax
+ASMIE_L(\lbl\()_k2_set):
+    kmovw       k2, eax
+
+    /* Zero 2*mr ZMM accumulators (zmm0 .. zmm(2*mr-1)) */
+    A512_GF32_ZERO_PAIR  0, \mr, zmm0,  zmm1
+    A512_GF32_ZERO_PAIR  1, \mr, zmm2,  zmm3
+    A512_GF32_ZERO_PAIR  2, \mr, zmm4,  zmm5
+    A512_GF32_ZERO_PAIR  3, \mr, zmm6,  zmm7
+    A512_GF32_ZERO_PAIR  4, \mr, zmm8,  zmm9
+    A512_GF32_ZERO_PAIR  5, \mr, zmm10, zmm11
+    A512_GF32_ZERO_PAIR  6, \mr, zmm12, zmm13
+    A512_GF32_ZERO_PAIR  7, \mr, zmm14, zmm15
+    A512_GF32_ZERO_PAIR  8, \mr, zmm16, zmm17
+    A512_GF32_ZERO_PAIR  9, \mr, zmm18, zmm19
+    A512_GF32_ZERO_PAIR 10, \mr, zmm20, zmm21
+    A512_GF32_ZERO_PAIR 11, \mr, zmm22, zmm23
+    A512_GF32_ZERO_PAIR 12, \mr, zmm24, zmm25
+    A512_GF32_ZERO_PAIR 13, \mr, zmm26, zmm27
+
+    xor         rbp, rbp                    /* k0 = 0, 24, 48, ... */
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_kblk):
+    mov         ebx, dword ptr [rsp + 3304]
+    sub         rbx, rbp                    /* kc = min(24, k - k0) */
+    cmp         rbx, 24
+    jbe         ASMIE_L(\lbl\()_kc_ok)
+    mov         ebx, 24
+ASMIE_L(\lbl\()_kc_ok):
+
+    /* Transpose B[n0..n0+nr-1][k0..k0+kc-1] -> b_pack[0..kc-1][0..31] on stack */
+    mov         r10, r12
+    imul        r10, qword ptr [rsp + 3320] /* n0 * ldb */
+    add         r10, r14                    /* b_base + n0*ldb */
+    lea         r10, [r10 + rbp*4]          /* &B[n0][k0] */
+    xor         r8, r8                      /* j = 0..nr-1 */
+ASMIE_L(\lbl\()_pack_j):
+    xor         r9, r9                      /* kk = 0..kc-1 */
+    lea         r11, [rsp + r8*4]
+ASMIE_L(\lbl\()_pack_k):
+    mov         eax, dword ptr [r10 + r9*4]
+    mov         dword ptr [r11], eax
+    add         r11, 128
+    inc         r9
+    cmp         r9, rbx
+    jb          ASMIE_L(\lbl\()_pack_k)
+    add         r10, qword ptr [rsp + 3320]
+    inc         r8
+    cmp         r8, r13
+    jb          ASMIE_L(\lbl\()_pack_j)
+
+    /* Core 14x32 (or mr x 32) FMA micro-kernel over kc steps! */
+    lea         r8, [rsp + 0]               /* b_pack ptr */
+    mov         r9, rbp                     /* k_idx = k0 */
+    lea         r11, [rbp + rbx]            /* k_end = k0 + kc */
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_fma):
+    vmovups     zmm28, zmmword ptr [r8 +  0]
+    vmovups     zmm29, zmmword ptr [r8 + 64]
+    A512_GF32_FMA_PAIR  0, \mr, zmm0,  zmm1
+    A512_GF32_FMA_PAIR  1, \mr, zmm2,  zmm3
+    A512_GF32_FMA_PAIR  2, \mr, zmm4,  zmm5
+    A512_GF32_FMA_PAIR  3, \mr, zmm6,  zmm7
+    A512_GF32_FMA_PAIR  4, \mr, zmm8,  zmm9
+    A512_GF32_FMA_PAIR  5, \mr, zmm10, zmm11
+    A512_GF32_FMA_PAIR  6, \mr, zmm12, zmm13
+    A512_GF32_FMA_PAIR  7, \mr, zmm14, zmm15
+    A512_GF32_FMA_PAIR  8, \mr, zmm16, zmm17
+    A512_GF32_FMA_PAIR  9, \mr, zmm18, zmm19
+    A512_GF32_FMA_PAIR 10, \mr, zmm20, zmm21
+    A512_GF32_FMA_PAIR 11, \mr, zmm22, zmm23
+    A512_GF32_FMA_PAIR 12, \mr, zmm24, zmm25
+    A512_GF32_FMA_PAIR 13, \mr, zmm26, zmm27
+    add         r8, 128
+    inc         r9
+    cmp         r9, r11
+    jb          ASMIE_L(\lbl\()_fma)
+
+    add         rbp, 24
+    mov         eax, dword ptr [rsp + 3304]
+    cmp         rbp, rax
+    jb          ASMIE_L(\lbl\()_kblk)
+
+    /* Store or accumulate mr x nr tile via masked k1/k2 ZMM stores! */
+    test        dword ptr [rsp + 3308], 1
+    jnz         ASMIE_L(\lbl\()_acc)
+    A512_GF32_STORE_PAIR  0, \mr, zmm0,  zmm1
+    A512_GF32_STORE_PAIR  1, \mr, zmm2,  zmm3
+    A512_GF32_STORE_PAIR  2, \mr, zmm4,  zmm5
+    A512_GF32_STORE_PAIR  3, \mr, zmm6,  zmm7
+    A512_GF32_STORE_PAIR  4, \mr, zmm8,  zmm9
+    A512_GF32_STORE_PAIR  5, \mr, zmm10, zmm11
+    A512_GF32_STORE_PAIR  6, \mr, zmm12, zmm13
+    A512_GF32_STORE_PAIR  7, \mr, zmm14, zmm15
+    A512_GF32_STORE_PAIR  8, \mr, zmm16, zmm17
+    A512_GF32_STORE_PAIR  9, \mr, zmm18, zmm19
+    A512_GF32_STORE_PAIR 10, \mr, zmm20, zmm21
+    A512_GF32_STORE_PAIR 11, \mr, zmm22, zmm23
+    A512_GF32_STORE_PAIR 12, \mr, zmm24, zmm25
+    A512_GF32_STORE_PAIR 13, \mr, zmm26, zmm27
+    jmp         ASMIE_L(\lbl\()_nnext)
+ASMIE_L(\lbl\()_acc):
+    A512_GF32_ACC_PAIR  0, \mr, zmm0,  zmm1
+    A512_GF32_ACC_PAIR  1, \mr, zmm2,  zmm3
+    A512_GF32_ACC_PAIR  2, \mr, zmm4,  zmm5
+    A512_GF32_ACC_PAIR  3, \mr, zmm6,  zmm7
+    A512_GF32_ACC_PAIR  4, \mr, zmm8,  zmm9
+    A512_GF32_ACC_PAIR  5, \mr, zmm10, zmm11
+    A512_GF32_ACC_PAIR  6, \mr, zmm12, zmm13
+    A512_GF32_ACC_PAIR  7, \mr, zmm14, zmm15
+    A512_GF32_ACC_PAIR  8, \mr, zmm16, zmm17
+    A512_GF32_ACC_PAIR  9, \mr, zmm18, zmm19
+    A512_GF32_ACC_PAIR 10, \mr, zmm20, zmm21
+    A512_GF32_ACC_PAIR 11, \mr, zmm22, zmm23
+    A512_GF32_ACC_PAIR 12, \mr, zmm24, zmm25
+    A512_GF32_ACC_PAIR 13, \mr, zmm26, zmm27
+ASMIE_L(\lbl\()_nnext):
+    add         r12, 32
+    mov         eax, dword ptr [rsp + 3300]
+    cmp         r12, rax
+    jb          ASMIE_L(\lbl\()_nloop)
+.endm
+
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_f32_avx512
+    ASMIE_X64_PROLOGUE 4, 6, 10, 1, 3328    /* rbx, rbp, r12..r15; xmm6..xmm15; 3328B < 4KB! */
+
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_M]
+    test        eax, eax
+    jz          ASMIE_L(a512_gf32_done)
+    mov         dword ptr [rsp + 3296], eax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_N]
+    test        eax, eax
+    jz          ASMIE_L(a512_gf32_done)
+    mov         dword ptr [rsp + 3300], eax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_K]
+    test        eax, eax
+    jz          ASMIE_L(a512_gf32_done)
+    mov         dword ptr [rsp + 3304], eax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS]
+    mov         dword ptr [rsp + 3308], eax
+
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDA]
+    mov         qword ptr [rsp + 3312], rax
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDB]
+    mov         qword ptr [rsp + 3320], rax
+    mov         r15, qword ptr [rcx + ASMIE_OFF_GEMM_LDC]
+    mov         r14, rdx                    /* b_base */
+
+ASMIE_L(a512_gf32_m14):
+    cmp         dword ptr [rsp + 3296], 14
+    jb          ASMIE_L(a512_gf32_m7)
+    A512_GF32_PANEL 14, a512_f32_p14
+    sub         dword ptr [rsp + 3296], 14
+    jmp         ASMIE_L(a512_gf32_m14)
+
+ASMIE_L(a512_gf32_m7):
+    cmp         dword ptr [rsp + 3296], 7
+    jb          ASMIE_L(a512_gf32_m4)
+    A512_GF32_PANEL 7, a512_f32_p7
+    sub         dword ptr [rsp + 3296], 7
+
+ASMIE_L(a512_gf32_m4):
+    cmp         dword ptr [rsp + 3296], 4
+    jb          ASMIE_L(a512_gf32_m1)
+    A512_GF32_PANEL 4, a512_f32_p4
+    sub         dword ptr [rsp + 3296], 4
+
+ASMIE_L(a512_gf32_m1):
+    cmp         dword ptr [rsp + 3296], 1
+    jb          ASMIE_L(a512_gf32_done)
+    A512_GF32_PANEL 1, a512_f32_p1
+    dec         dword ptr [rsp + 3296]
+    jmp         ASMIE_L(a512_gf32_m1)
+
+ASMIE_L(a512_gf32_done):
+    ASMIE_X64_EPILOGUE 6, 10, 1, 3328
+ASMIE_FUNC_END asmie_gemm_tiled_f32_avx512
+
+/* ============================================================================
+ * 12. void asmie_gemm_tiled_q8_0_q8_0_avx512_vnni(float *c, const void *a_q8,
+ *                                                 const void *b_q8,
+ *                                                 const asmie_gemm_params_t *p)
+ *     True 512-bit ZMM VNNI Q8_0 x Q8_0 Prefill GEMM (mr=8, 4, 2, 1):
+ *       - Unpacks 2 B blocks (64 weights) ONCE across mr tokens in ZMM!
+ *       - 64 MACs per ZMM vpdpbusd instruction + clean 1-block odd tail!
+ * ============================================================================ */
+.macro A512_GQ8_STORE mr, ni_reg, lbl
+    /* Collapse zmm0..zmm(mr-1) -> scalar floats via ymm8/xmm8 & store/accum C[t][ni] */
+    test        dword ptr [rsp + 208], 1
+    jnz         ASMIE_L(\lbl\()_acc)
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        vextractf64x4 ymm8, zmm\idx, 1
+        vaddps        ymm8, ymm\idx, ymm8
+        vextractf128  xmm9, ymm8, 1
+        vaddps        xmm8, xmm8, xmm9
+        vhaddps       xmm8, xmm8, xmm8
+        vhaddps       xmm8, xmm8, xmm8
+        mov           rax, qword ptr [rsp + 64 + (\idx)*8]
+        vmovss        dword ptr [rax + \ni_reg*4], xmm8
+      .endif
+    .endr
+    jmp         ASMIE_L(\lbl\()_sdone)
+ASMIE_L(\lbl\()_acc):
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        vextractf64x4 ymm8, zmm\idx, 1
+        vaddps        ymm8, ymm\idx, ymm8
+        vextractf128  xmm9, ymm8, 1
+        vaddps        xmm8, xmm8, xmm9
+        vhaddps       xmm8, xmm8, xmm8
+        vhaddps       xmm8, xmm8, xmm8
+        mov           rax, qword ptr [rsp + 64 + (\idx)*8]
+        vaddss        xmm8, xmm8, dword ptr [rax + \ni_reg*4]
+        vmovss        dword ptr [rax + \ni_reg*4], xmm8
+      .endif
+    .endr
+ASMIE_L(\lbl\()_sdone):
+.endm
+
+.macro A512_GQ8_PANEL mr, lbl
+    mov         rax, qword ptr [rsp + 224]
+    mov         rbx, qword ptr [rsp + 232]
+    mov         r10, qword ptr [rsp + 184]
+    mov         r11, qword ptr [rsp + 200]
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        mov     qword ptr [rsp + (\idx)*8],      rax
+        mov     qword ptr [rsp + 64 + (\idx)*8], rbx
+        add     rax, r10
+        add     rbx, r11
+      .endif
+    .endr
+    mov         qword ptr [rsp + 224], rax
+    mov         qword ptr [rsp + 232], rbx
+
+    xor         r14, r14
+    mov         r15, qword ptr [rsp + 168]
+    mov         r12, qword ptr [rsp + 216]
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_ncol):
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        vpxord  zmm\idx, zmm\idx, zmm\idx
+      .endif
+    .endr
+    mov         r11, r12
+    xor         rbp, rbp
+    mov         r13, qword ptr [rsp + 176]
+    cmp         r13, 2
+    jb          ASMIE_L(\lbl\()_b1_chk)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_b2):
+    /* Load 2 B blocks (64B) ONCE -> |B| in zmm19, sign(B) in k1, [db0,db1] in xmm21 */
+    vmovdqu8    ymm17, ymmword ptr [r11 + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm17, zmm17, ymmword ptr [r11 + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+    vpabsb      zmm19, zmm17
+    vpcmpb      k1, zmm17, zmm16, 1
+
+    movzx       eax, word ptr [r11 + ASMIE_OFF_Q8_0_D]
+    movzx       edx, word ptr [r11 + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+    shl         edx, 16
+    or          eax, edx
+    vmovd       xmm21, eax
+    vcvtph2ps   xmm21, xmm21
+
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        mov         r10, qword ptr [rsp + (\idx)*8]
+        vmovdqu8    ymm18, ymmword ptr [r10 + rbp + ASMIE_OFF_Q8_0_QS]
+        vinserti64x4 zmm18, zmm18, ymmword ptr [r10 + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+        vpsubb      zmm18 {k1}, zmm16, zmm18
+        vpxord      zmm20, zmm20, zmm20
+        vpdpbusd    zmm20, zmm19, zmm18
+        vcvtdq2ps   zmm20, zmm20
+
+        movzx       eax, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
+        movzx       edx, word ptr [r10 + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+        shl         edx, 16
+        or          eax, edx
+        vmovd       xmm22, eax
+        vcvtph2ps   xmm22, xmm22
+        vmulps      xmm22, xmm22, xmm21
+        vpshufd     xmm23, xmm22, 0x55
+        vbroadcastss ymm22, xmm22
+        vbroadcastss ymm23, xmm23
+        vinsertf64x4 zmm22, zmm22, ymm23, 1
+        vfmadd231ps zmm\idx, zmm20, zmm22
+      .endif
+    .endr
+
+    add         r11, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    add         rbp, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    sub         r13, 2
+    cmp         r13, 2
+    jae         ASMIE_L(\lbl\()_b2)
+
+ASMIE_L(\lbl\()_b1_chk):
+    test        r13, r13
+    jz          ASMIE_L(\lbl\()_store)
+
+    vmovdqu8    ymm17, ymmword ptr [r11 + ASMIE_OFF_Q8_0_QS]
+    vpabsb      ymm19, ymm17
+    vpcmpb      k1, ymm17, ymm16, 1
+    movzx       eax, word ptr [r11 + ASMIE_OFF_Q8_0_D]
+    vmovd       xmm21, eax
+    vcvtph2ps   xmm21, xmm21
+
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        mov         r10, qword ptr [rsp + (\idx)*8]
+        vmovdqu8    ymm18, ymmword ptr [r10 + rbp + ASMIE_OFF_Q8_0_QS]
+        vpsubb      ymm18 {k1}, ymm16, ymm18
+        vpxord      ymm20, ymm20, ymm20
+        vpdpbusd    ymm20, ymm19, ymm18
+        vcvtdq2ps   ymm20, ymm20
+        movzx       eax, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
+        vmovd       xmm22, eax
+        vcvtph2ps   xmm22, xmm22
+        vmulss      xmm22, xmm22, xmm21
+        vbroadcastss ymm22, xmm22
+        vextractf64x4 ymm23, zmm\idx, 1
+        vaddps      ymm\idx, ymm\idx, ymm23
+        vfmadd231ps ymm\idx, ymm20, ymm22
+      .endif
+    .endr
+
+ASMIE_L(\lbl\()_store):
+    A512_GQ8_STORE \mr, r14, \lbl\()_st
+    add         r12, qword ptr [rsp + 192]
+    inc         r14
+    cmp         r14, r15
+    jb          ASMIE_L(\lbl\()_ncol)
+.endm
+
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_avx512_vnni
+    ASMIE_X64_PROLOGUE 4, 6, 10, 1, 256     /* rbx, rbp, r12..r15; xmm6..xmm15 */
+
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_M]
+    test        eax, eax
+    jz          ASMIE_L(a512_gq8_done)
+    mov         qword ptr [rsp + 160], rax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_N]
+    test        eax, eax
+    jz          ASMIE_L(a512_gq8_done)
+    mov         qword ptr [rsp + 168], rax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_K]
+    shr         eax, 5
+    test        eax, eax
+    jz          ASMIE_L(a512_gq8_done)
+    mov         qword ptr [rsp + 176], rax
+
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDA]
+    mov         qword ptr [rsp + 184], rax
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDB]
+    mov         qword ptr [rsp + 192], rax
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDC]
+    mov         qword ptr [rsp + 200], rax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS]
+    mov         dword ptr [rsp + 208], eax
+    mov         qword ptr [rsp + 216], rdx
+    mov         qword ptr [rsp + 224], rsi
+    mov         qword ptr [rsp + 232], rdi
+    vpxord      zmm16, zmm16, zmm16
+
+ASMIE_L(a512_gq8_m8):
+    cmp         qword ptr [rsp + 160], 8
+    jb          ASMIE_L(a512_gq8_m4)
+    A512_GQ8_PANEL 8, a512_q8_p8
+    sub         qword ptr [rsp + 160], 8
+    jmp         ASMIE_L(a512_gq8_m8)
+
+ASMIE_L(a512_gq8_m4):
+    cmp         qword ptr [rsp + 160], 4
+    jb          ASMIE_L(a512_gq8_m2)
+    A512_GQ8_PANEL 4, a512_q8_p4
+    sub         qword ptr [rsp + 160], 4
+
+ASMIE_L(a512_gq8_m2):
+    cmp         qword ptr [rsp + 160], 2
+    jb          ASMIE_L(a512_gq8_m1)
+    A512_GQ8_PANEL 2, a512_q8_p2
+    sub         qword ptr [rsp + 160], 2
+
+ASMIE_L(a512_gq8_m1):
+    cmp         qword ptr [rsp + 160], 1
+    jb          ASMIE_L(a512_gq8_done)
+    A512_GQ8_PANEL 1, a512_q8_p1
+
+ASMIE_L(a512_gq8_done):
+    ASMIE_X64_EPILOGUE 6, 10, 1, 256
+ASMIE_FUNC_END asmie_gemm_tiled_q8_0_q8_0_avx512_vnni
+
+/* ============================================================================
+ * 13. void asmie_gemm_tiled_q4_0_q8_0_avx512_vnni(float *c, const void *a_q8,
+ *                                                 const void *b_q4,
+ *                                                 const asmie_gemm_params_t *p)
+ *     True 512-bit ZMM Zero-vpsignb VNNI Q4_0 x Q8_0 Prefill GEMM (mr=8,4,2,1)!
+ * ============================================================================ */
+.macro A512_GQ4_PANEL mr, lbl
+    mov         rax, qword ptr [rsp + 224]
+    mov         rbx, qword ptr [rsp + 232]
+    mov         r10, qword ptr [rsp + 184]
+    mov         r11, qword ptr [rsp + 200]
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        mov     qword ptr [rsp + (\idx)*8],      rax
+        mov     qword ptr [rsp + 64 + (\idx)*8], rbx
+        add     rax, r10
+        add     rbx, r11
+      .endif
+    .endr
+    mov         qword ptr [rsp + 224], rax
+    mov         qword ptr [rsp + 232], rbx
+
+    xor         r14, r14
+    mov         r15, qword ptr [rsp + 168]
+    mov         r12, qword ptr [rsp + 216]
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_ncol):
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        vpxord  zmm\idx, zmm\idx, zmm\idx
+      .endif
+    .endr
+    mov         r11, r12
+    xor         rbp, rbp
+    mov         r13, qword ptr [rsp + 176]
+    cmp         r13, 2
+    jb          ASMIE_L(\lbl\()_b1_chk)
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(\lbl\()_b2):
+    /* Unpack 2 B Q4_0 blocks (64 nibbles) ONCE into zmm19! */
+    vmovdqu8    xmm17, xmmword ptr [r11 + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm18, xmm17, 4
+    vinserti32x4 ymm17, ymm17, xmm18, 1
+    vmovdqu8    xmm18, xmmword ptr [r11 + ASMIE_SIZEOF_BLOCK_Q4_0 + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm20, xmm18, 4
+    vinserti32x4 ymm18, ymm18, xmm20, 1
+    vinserti64x4 zmm19, zmm17, ymm18, 1
+    vpandd      zmm19, zmm19, zmm14         /* zmm14 = mask_0f */
+
+    movzx       eax, word ptr [r11 + ASMIE_OFF_Q4_0_D]
+    movzx       edx, word ptr [r11 + ASMIE_SIZEOF_BLOCK_Q4_0 + ASMIE_OFF_Q4_0_D]
+    shl         edx, 16
+    or          eax, edx
+    vmovd       xmm21, eax
+    vcvtph2ps   xmm21, xmm21
+
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        mov         r10, qword ptr [rsp + (\idx)*8]
+        vmovdqu8    ymm18, ymmword ptr [r10 + rbp + ASMIE_OFF_Q8_0_QS]
+        vinserti64x4 zmm18, zmm18, ymmword ptr [r10 + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_QS], 1
+        vpxord      zmm20, zmm20, zmm20
+        vpdpbusd    zmm20, zmm19, zmm18
+        vpxord      zmm24, zmm24, zmm24
+        vpdpbusd    zmm24, zmm15, zmm18     /* zmm15 = eight_u8 */
+        vpsubd      zmm20, zmm20, zmm24
+        vcvtdq2ps   zmm20, zmm20
+
+        movzx       eax, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
+        movzx       edx, word ptr [r10 + rbp + ASMIE_SIZEOF_BLOCK_Q8_0 + ASMIE_OFF_Q8_0_D]
+        shl         edx, 16
+        or          eax, edx
+        vmovd       xmm22, eax
+        vcvtph2ps   xmm22, xmm22
+        vmulps      xmm22, xmm22, xmm21
+        vpshufd     xmm23, xmm22, 0x55
+        vbroadcastss ymm22, xmm22
+        vbroadcastss ymm23, xmm23
+        vinsertf64x4 zmm22, zmm22, ymm23, 1
+        vfmadd231ps zmm\idx, zmm20, zmm22
+      .endif
+    .endr
+
+    add         r11, 2 * ASMIE_SIZEOF_BLOCK_Q4_0
+    add         rbp, 2 * ASMIE_SIZEOF_BLOCK_Q8_0
+    sub         r13, 2
+    cmp         r13, 2
+    jae         ASMIE_L(\lbl\()_b2)
+
+ASMIE_L(\lbl\()_b1_chk):
+    test        r13, r13
+    jz          ASMIE_L(\lbl\()_store)
+
+    vmovdqu8    xmm17, xmmword ptr [r11 + ASMIE_OFF_Q4_0_QS]
+    vpsrlw      xmm18, xmm17, 4
+    vinserti32x4 ymm19, ymm17, xmm18, 1
+    vpandd      ymm19, ymm19, ymm14
+    movzx       eax, word ptr [r11 + ASMIE_OFF_Q4_0_D]
+    vmovd       xmm21, eax
+    vcvtph2ps   xmm21, xmm21
+
+    .irp idx, 0, 1, 2, 3, 4, 5, 6, 7
+      .if \idx < \mr
+        mov         r10, qword ptr [rsp + (\idx)*8]
+        vmovdqu8    ymm18, ymmword ptr [r10 + rbp + ASMIE_OFF_Q8_0_QS]
+        vpxord      ymm20, ymm20, ymm20
+        vpdpbusd    ymm20, ymm19, ymm18
+        vpxord      ymm24, ymm24, ymm24
+        vpdpbusd    ymm24, ymm15, ymm18
+        vpsubd      ymm20, ymm20, ymm24
+        vcvtdq2ps   ymm20, ymm20
+        movzx       eax, word ptr [r10 + rbp + ASMIE_OFF_Q8_0_D]
+        vmovd       xmm22, eax
+        vcvtph2ps   xmm22, xmm22
+        vmulss      xmm22, xmm22, xmm21
+        vbroadcastss ymm22, xmm22
+        vextractf64x4 ymm23, zmm\idx, 1
+        vaddps      ymm\idx, ymm\idx, ymm23
+        vfmadd231ps ymm\idx, ymm20, ymm22
+      .endif
+    .endr
+
+ASMIE_L(\lbl\()_store):
+    A512_GQ8_STORE \mr, r14, \lbl\()_st
+    add         r12, qword ptr [rsp + 192]
+    inc         r14
+    cmp         r14, r15
+    jb          ASMIE_L(\lbl\()_ncol)
+.endm
+
+ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_avx512_vnni
+    ASMIE_X64_PROLOGUE 4, 6, 10, 1, 256     /* rbx, rbp, r12..r15; xmm6..xmm15 */
+
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_M]
+    test        eax, eax
+    jz          ASMIE_L(a512_gq4_done)
+    mov         qword ptr [rsp + 160], rax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_N]
+    test        eax, eax
+    jz          ASMIE_L(a512_gq4_done)
+    mov         qword ptr [rsp + 168], rax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_K]
+    shr         eax, 5
+    test        eax, eax
+    jz          ASMIE_L(a512_gq4_done)
+    mov         qword ptr [rsp + 176], rax
+
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDA]
+    mov         qword ptr [rsp + 184], rax
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDB]
+    mov         qword ptr [rsp + 192], rax
+    mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDC]
+    mov         qword ptr [rsp + 200], rax
+    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS]
+    mov         dword ptr [rsp + 208], eax
+    mov         qword ptr [rsp + 216], rdx
+    mov         qword ptr [rsp + 224], rsi
+    mov         qword ptr [rsp + 232], rdi
+
+    vmovdqa64   zmm14, zmmword ptr [rip + ASMIE_L(a512_mask_0f)]
+    vmovdqa64   zmm15, zmmword ptr [rip + ASMIE_L(a512_eight_u8)]
+
+ASMIE_L(a512_gq4_m8):
+    cmp         qword ptr [rsp + 160], 8
+    jb          ASMIE_L(a512_gq4_m4)
+    A512_GQ4_PANEL 8, a512_q4_p8
+    sub         qword ptr [rsp + 160], 8
+    jmp         ASMIE_L(a512_gq4_m8)
+
+ASMIE_L(a512_gq4_m4):
+    cmp         qword ptr [rsp + 160], 4
+    jb          ASMIE_L(a512_gq4_m2)
+    A512_GQ4_PANEL 4, a512_q4_p4
+    sub         qword ptr [rsp + 160], 4
+
+ASMIE_L(a512_gq4_m2):
+    cmp         qword ptr [rsp + 160], 2
+    jb          ASMIE_L(a512_gq4_m1)
+    A512_GQ4_PANEL 2, a512_q4_p2
+    sub         qword ptr [rsp + 160], 2
+
+ASMIE_L(a512_gq4_m1):
+    cmp         qword ptr [rsp + 160], 1
+    jb          ASMIE_L(a512_gq4_done)
+    A512_GQ4_PANEL 1, a512_q4_p1
+
+ASMIE_L(a512_gq4_done):
+    ASMIE_X64_EPILOGUE 6, 10, 1, 256
+ASMIE_FUNC_END asmie_gemm_tiled_q4_0_q8_0_avx512_vnni
+
+/* ============================================================================
+ * 14. void asmie_gemv_q4_0_r8_q8_0_avx512_vnni(float *y, const void *w_r8,
+ *                                              const void *x_q8, size_t m, size_t k)
+ *     Canonical 144B/8x32 repacked Q4_0_R8 GEMV using ZMM VNNI vpdpbusd:
+ *       Processes 2 rows per ZMM vpdpbusd (64 MACs/op, only 4 vpdpbusd for 8 rows!)
+ * ============================================================================ */
+.macro A512_Q4R8_PAIR off_b, dst_zmm
+    vmovdqu     xmm4, xmmword ptr [rsi + (\off_b) +  0]
+    vpsrlw      xmm5, xmm4, 4
+    vinserti128 ymm4, ymm4, xmm5, 1
+    vmovdqu     xmm5, xmmword ptr [rsi + (\off_b) + 16]
+    vpsrlw      xmm6, xmm5, 4
+    vinserti128 ymm5, ymm5, xmm6, 1
+    vinserti64x4 zmm4, zmm4, ymm5, 1
+    vpandd      zmm4, zmm4, zmm12
+    vpxord      \dst_zmm, \dst_zmm, \dst_zmm
+    vpdpbusd    \dst_zmm, zmm4, zmm1
+    vpsubd      \dst_zmm, \dst_zmm, zmm2
+.endm
+
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_0_r8_q8_0_avx512_vnni
+    ASMIE_X64_PROLOGUE 5, 1, 10, 1, 0       /* rbx; xmm6..xmm15 */
+
+    test        rcx, rcx
+    jz          ASMIE_L(a512_q4r8_done)
+    mov         r9, r8
+    shr         r9, 5
+    test        r9, r9
+    jz          ASMIE_L(a512_q4r8_done)
+
+    vmovdqa64   zmm12, zmmword ptr [rip + ASMIE_L(a512_mask_0f)]
+    vmovdqa64   zmm13, zmmword ptr [rip + ASMIE_L(a512_eight_u8)]
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(a512_q4r8_grp):
+    vxorps      ymm0, ymm0, ymm0
+    mov         r10, rdx
+    mov         rax, r9
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(a512_q4r8_blk):
+    prefetcht0  [rsi + 288]
+    /* Broadcast 32B x_q8 into both 256b halves of zmm1 -> 2 rows per ZMM vpdpbusd! */
+    vmovdqu     ymm1, ymmword ptr [r10 + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm1, zmm1, ymm1, 1
+    vpxord      zmm2, zmm2, zmm2
+    vpdpbusd    zmm2, zmm13, zmm1           /* [8*sx | 8*sx] */
+
+    A512_Q4R8_PAIR  16, zmm16
+    A512_Q4R8_PAIR  48, zmm17
+    A512_Q4R8_PAIR  80, zmm18
+    A512_Q4R8_PAIR 112, zmm19
+
+    /* Collapse 4 pairs (8 rows) -> ymm10 (8x i32) */
+    vextracti64x4 ymm4, zmm16, 0
+    vextracti64x4 ymm5, zmm16, 1
+    vextracti64x4 ymm6, zmm17, 0
+    vextracti64x4 ymm7, zmm17, 1
+    vphaddd     ymm4, ymm4, ymm5
+    vphaddd     ymm6, ymm6, ymm7
+    vphaddd     ymm4, ymm4, ymm6
+    vextracti128 xmm5, ymm4, 1
+    vpaddd      xmm10, xmm4, xmm5           /* rows 0..3 */
+
+    vextracti64x4 ymm4, zmm18, 0
+    vextracti64x4 ymm5, zmm18, 1
+    vextracti64x4 ymm6, zmm19, 0
+    vextracti64x4 ymm7, zmm19, 1
+    vphaddd     ymm4, ymm4, ymm5
+    vphaddd     ymm6, ymm6, ymm7
+    vphaddd     ymm4, ymm4, ymm6
+    vextracti128 xmm5, ymm4, 1
+    vpaddd      xmm11, xmm4, xmm5           /* rows 4..7 */
+
+    vinserti128 ymm10, ymm10, xmm11, 1
+    vcvtdq2ps   ymm10, ymm10
+
+    vcvtph2ps   ymm8, xmmword ptr [rsi + 0]
+    movzx       ebx, word ptr [r10 + ASMIE_OFF_Q8_0_D]
+    vmovd       xmm9, ebx
+    vcvtph2ps   xmm9, xmm9
+    vbroadcastss ymm9, xmm9
+    vmulps      ymm8, ymm8, ymm9
+    vfmadd231ps ymm0, ymm10, ymm8
+
+    add         rsi, 144
+    add         r10, ASMIE_SIZEOF_BLOCK_Q8_0
+    dec         rax
+    jnz         ASMIE_L(a512_q4r8_blk)
+
+    cmp         rcx, 8
+    jb          ASMIE_L(a512_q4r8_tail)
+    vmovups     ymmword ptr [rdi], ymm0
+    add         rdi, 32
+    sub         rcx, 8
+    jnz         ASMIE_L(a512_q4r8_grp)
+    jmp         ASMIE_L(a512_q4r8_done)
+
+ASMIE_L(a512_q4r8_tail):
+    mov         eax, 1
+    shl         eax, cl
+    dec         eax
+    kmovw       k1, eax
+    vmovups     ymmword ptr [rdi] {k1}, ymm0
+
+ASMIE_L(a512_q4r8_done):
+    ASMIE_X64_EPILOGUE 1, 10, 1, 0
+ASMIE_FUNC_END asmie_gemv_q4_0_r8_q8_0_avx512_vnni
+
+/* ============================================================================
+ * 15. void asmie_gemv_q8_0_r8_q8_0_avx512_vnni(float *y, const void *w_r8,
+ *                                              const void *x_q8, size_t m, size_t k)
+ *     Canonical 272B/8x32 repacked Q8_0_R8 GEMV using ZMM VNNI vpdpbusd:
+ *       Loads 2 consecutive rows (64B) per ZMM load -> 4 ZMM vpdpbusd for 8 rows!
+ * ============================================================================ */
+ASMIE_FUNC_HIDDEN asmie_gemv_q8_0_r8_q8_0_avx512_vnni
+    ASMIE_X64_PROLOGUE 5, 1, 10, 1, 0       /* rbx; xmm6..xmm15 */
+
+    test        rcx, rcx
+    jz          ASMIE_L(a512_q8r8_done)
+    mov         r9, r8
+    shr         r9, 5
+    test        r9, r9
+    jz          ASMIE_L(a512_q8r8_done)
+
+    vpxord      zmm15, zmm15, zmm15         /* zero vector */
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(a512_q8r8_grp):
+    vxorps      ymm0, ymm0, ymm0
+    mov         r10, rdx
+    mov         rax, r9
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(a512_q8r8_blk):
+    prefetcht0  [rsi + 544]
+    vmovdqu     ymm1, ymmword ptr [r10 + ASMIE_OFF_Q8_0_QS]
+    vinserti64x4 zmm1, zmm1, ymm1, 1
+    vpabsb      zmm2, zmm1                  /* |x| duplicated in both 256b lanes */
+    vpcmpb      k1, zmm1, zmm15, 1          /* sign(x) mask */
+
+    vmovdqu64   zmm4, zmmword ptr [rsi +  16]
+    vpsubb      zmm4 {k1}, zmm15, zmm4
+    vpxord      zmm16, zmm16, zmm16
+    vpdpbusd    zmm16, zmm2, zmm4
+
+    vmovdqu64   zmm5, zmmword ptr [rsi +  80]
+    vpsubb      zmm5 {k1}, zmm15, zmm5
+    vpxord      zmm17, zmm17, zmm17
+    vpdpbusd    zmm17, zmm2, zmm5
+
+    vmovdqu64   zmm6, zmmword ptr [rsi + 144]
+    vpsubb      zmm6 {k1}, zmm15, zmm6
+    vpxord      zmm18, zmm18, zmm18
+    vpdpbusd    zmm18, zmm2, zmm6
+
+    vmovdqu64   zmm7, zmmword ptr [rsi + 208]
+    vpsubb      zmm7 {k1}, zmm15, zmm7
+    vpxord      zmm19, zmm19, zmm19
+    vpdpbusd    zmm19, zmm2, zmm7
+
+    vextracti64x4 ymm4, zmm16, 0
+    vextracti64x4 ymm5, zmm16, 1
+    vextracti64x4 ymm6, zmm17, 0
+    vextracti64x4 ymm7, zmm17, 1
+    vphaddd     ymm4, ymm4, ymm5
+    vphaddd     ymm6, ymm6, ymm7
+    vphaddd     ymm4, ymm4, ymm6
+    vextracti128 xmm5, ymm4, 1
+    vpaddd      xmm10, xmm4, xmm5
+
+    vextracti64x4 ymm4, zmm18, 0
+    vextracti64x4 ymm5, zmm18, 1
+    vextracti64x4 ymm6, zmm19, 0
+    vextracti64x4 ymm7, zmm19, 1
+    vphaddd     ymm4, ymm4, ymm5
+    vphaddd     ymm6, ymm6, ymm7
+    vphaddd     ymm4, ymm4, ymm6
+    vextracti128 xmm5, ymm4, 1
+    vpaddd      xmm11, xmm4, xmm5
+
+    vinserti128 ymm10, ymm10, xmm11, 1
+    vcvtdq2ps   ymm10, ymm10
+
+    vcvtph2ps   ymm8, xmmword ptr [rsi + 0]
+    movzx       ebx, word ptr [r10 + ASMIE_OFF_Q8_0_D]
+    vmovd       xmm9, ebx
+    vcvtph2ps   xmm9, xmm9
+    vbroadcastss ymm9, xmm9
+    vmulps      ymm8, ymm8, ymm9
+    vfmadd231ps ymm0, ymm10, ymm8
+
+    add         rsi, 272
+    add         r10, ASMIE_SIZEOF_BLOCK_Q8_0
+    dec         rax
+    jnz         ASMIE_L(a512_q8r8_blk)
+
+    cmp         rcx, 8
+    jb          ASMIE_L(a512_q8r8_tail)
+    vmovups     ymmword ptr [rdi], ymm0
+    add         rdi, 32
+    sub         rcx, 8
+    jnz         ASMIE_L(a512_q8r8_grp)
+    jmp         ASMIE_L(a512_q8r8_done)
+
+ASMIE_L(a512_q8r8_tail):
+    mov         eax, 1
+    shl         eax, cl
+    dec         eax
+    kmovw       k1, eax
+    vmovups     ymmword ptr [rdi] {k1}, ymm0
+
+ASMIE_L(a512_q8r8_done):
+    ASMIE_X64_EPILOGUE 1, 10, 1, 0
+ASMIE_FUNC_END asmie_gemv_q8_0_r8_q8_0_avx512_vnni
+
+/* ============================================================================
+ * 16. void asmie_gemv_q4_k_r8_q8_k_avx512_vnni(float *y, const void *w_r8,
+ *                                              const void *x_q8k, size_t m, size_t k)
+ *     Canonical 1216B/8x256 pre-unpacked Q4_K_R8 GEMV using ZMM vpdpbusd:
+ *       Processes 64 weights (lo+hi sub-blocks) in ONE 512-bit ZMM vpdpbusd!
+ * ============================================================================ */
+.macro A512_Q4KR8_CH qs_off, sc_off, x_zmm
+    vmovdqu      ymm4, ymmword ptr [rsi + (\qs_off)]
+    vpsrlw       ymm5, ymm4, 4
+    vinserti64x4 zmm4, zmm4, ymm5, 1
+    vpandd       zmm4, zmm4, zmm12
+    vpxord       zmm6, zmm6, zmm6
+    vpdpbusd     zmm6, zmm4, \x_zmm
+    movzx        eax, byte ptr [rsi + (\sc_off) + 0]
+    vpbroadcastd ymm7, eax
+    movzx        ebx, byte ptr [rsi + (\sc_off) + 1]
+    vpbroadcastd ymm8, ebx
+    vinserti64x4 zmm7, zmm7, ymm8, 1
+    vpmulld      zmm6, zmm6, zmm7
+    vpaddd       zmm16, zmm16, zmm6
+.endm
+
+ASMIE_FUNC_HIDDEN asmie_gemv_q4_k_r8_q8_k_avx512_vnni
+    ASMIE_X64_PROLOGUE 5, 2, 10, 1, 0       /* rbx, rbp; xmm6..xmm15 */
+
+    test        rcx, rcx
+    jz          ASMIE_L(a512_q4kr8_done)
+    mov         r9, r8
+    shr         r9, 8
+    test        r9, r9
+    jz          ASMIE_L(a512_q4kr8_done)
+
+    vmovdqa64   zmm12, zmmword ptr [rip + ASMIE_L(a512_mask_0f)]
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(a512_q4kr8_grp):
+    vxorps      ymm0, ymm0, ymm0
+    mov         r10, rdx
+    mov         rbp, r9
+
+ASMIE_ALIGN_LOOP
+ASMIE_L(a512_q4kr8_blk):
+    prefetcht0  [rsi + 1216]
+    prefetcht0  [rsi + 1472]
+
+    /* Load all 4 x_q8k 64B chunks into zmm20..zmm23 ONCE across all 8 rows! */
+    vmovdqu64   zmm20, zmmword ptr [r10 + ASMIE_OFF_Q8_K_QS +   0]
+    vmovdqu64   zmm21, zmmword ptr [r10 + ASMIE_OFF_Q8_K_QS +  64]
+    vmovdqu64   zmm22, zmmword ptr [r10 + ASMIE_OFF_Q8_K_QS + 128]
+    vmovdqu64   zmm23, zmmword ptr [r10 + ASMIE_OFF_Q8_K_QS + 192]
+    vmovdqu8    ymm24, ymmword ptr [r10 + ASMIE_OFF_Q8_K_BSUMS]
+
+    /* Evaluate 8 rows (each row: 4 ZMM vpdpbusd = 256 weights!) */
+    .irp row, 0, 1, 2, 3, 4, 5, 6, 7
+        vpxord  zmm16, zmm16, zmm16
+        A512_Q4KR8_CH 160 + (\row)*128 +  0, 32 + (\row)*8 + 0, zmm20
+        A512_Q4KR8_CH 160 + (\row)*128 + 32, 32 + (\row)*8 + 2, zmm21
+        A512_Q4KR8_CH 160 + (\row)*128 + 64, 32 + (\row)*8 + 4, zmm22
+        A512_Q4KR8_CH 160 + (\row)*128 + 96, 32 + (\row)*8 + 6, zmm23
+        /* Horizontal sum of zmm16 -> eax = sumi[row] */
+        vextracti64x4 ymm4, zmm16, 1
+        vpaddd       ymm4, ymm4, ymm16
+        vextracti128 xmm5, ymm4, 1
+        vpaddd       xmm4, xmm4, xmm5
+        vphaddd      xmm4, xmm4, xmm4
+        vphaddd      xmm4, xmm4, xmm4
+        vmovd        eax, xmm4
+
+        /* sum_min[row] via vpmaddwd(m_dup16, bsums) */
+        vmovq        xmm4, qword ptr [rsi + 96 + (\row)*8]
+        vpmovzxbw    xmm4, xmm4
+        vpunpcklwd   xmm5, xmm4, xmm4
+        vpunpckhwd   xmm4, xmm4, xmm4
+        vinserti128  ymm4, ymm5, xmm4, 1
+        vpmaddwd     ymm4, ymm4, ymm24
+        vextracti128 xmm5, ymm4, 1
+        vpaddd       xmm4, xmm4, xmm5
+        vphaddd      xmm4, xmm4, xmm4
+        vphaddd      xmm4, xmm4, xmm4
+        vmovd        ebx, xmm4
+
+        .if \row == 0
+            vmovd   xmm14, eax
+            vmovd   xmm15, ebx
+        .elseif \row < 4
+            vpinsrd xmm14, xmm14, eax, \row
+            vpinsrd xmm15, xmm15, ebx, \row
+        .elseif \row == 4
+            vmovd   xmm10, eax
+            vmovd   xmm11, ebx
+        .else
+            vpinsrd xmm10, xmm10, eax, (\row - 4)
+            vpinsrd xmm11, xmm11, ebx, (\row - 4)
+        .endif
+    .endr
+
+    vinserti128 ymm14, ymm14, xmm10, 1
+    vinserti128 ymm15, ymm15, xmm11, 1
+    vcvtdq2ps   ymm14, ymm14
+    vcvtdq2ps   ymm15, ymm15
+
+    vcvtph2ps   ymm4, xmmword ptr [rsi +  0]
+    vcvtph2ps   ymm5, xmmword ptr [rsi + 16]
+    vbroadcastss ymm6, dword ptr [r10 + ASMIE_OFF_Q8_K_D]
+    vmulps      ymm4, ymm4, ymm14
+    vfnmadd231ps ymm4, ymm5, ymm15
+    vfmadd231ps ymm0, ymm4, ymm6
+
+    add         rsi, 1216
+    add         r10, ASMIE_SIZEOF_BLOCK_Q8_K
+    dec         rbp
+    jnz         ASMIE_L(a512_q4kr8_blk)
+
+    cmp         rcx, 8
+    jb          ASMIE_L(a512_q4kr8_tail)
+    vmovups     ymmword ptr [rdi], ymm0
+    add         rdi, 32
+    sub         rcx, 8
+    jnz         ASMIE_L(a512_q4kr8_grp)
+    jmp         ASMIE_L(a512_q4kr8_done)
+
+ASMIE_L(a512_q4kr8_tail):
+    mov         eax, 1
+    shl         eax, cl
+    dec         eax
+    kmovw       k1, eax
+    vmovups     ymmword ptr [rdi] {k1}, ymm0
+
+ASMIE_L(a512_q4kr8_done):
+    ASMIE_X64_EPILOGUE 2, 10, 1, 0
+ASMIE_FUNC_END asmie_gemv_q4_k_r8_q8_k_avx512_vnni
 
 /* ----------------------------------------------------------------------------
  * Read-only 64-byte aligned constants

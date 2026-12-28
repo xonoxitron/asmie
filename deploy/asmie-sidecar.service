@@ -1,4 +1,4 @@
-# ASMIE - Assembly Inference Engine v0.4.1
+# ASMIE - Assembly Inference Engine v0.5.0
 # Hardened systemd Service Unit for the OpenAI + Ollama + Prometheus Sidecar
 #
 # Installation:
@@ -9,7 +9,7 @@
 #   sudo systemctl enable --now asmie-sidecar.service
 
 [Unit]
-Description=ASMIE v0.4.1 Zero-Dependency OpenAI and Ollama Inference Sidecar
+Description=ASMIE v0.5.0 Zero-Dependency OpenAI and Ollama Inference Sidecar
 Documentation=https://github.com/xonoxitron/asmie
 After=network-online.target
 Wants=network-online.target

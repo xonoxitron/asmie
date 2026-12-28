@@ -1,4 +1,4 @@
-//! ASMIE - Assembly Inference Engine (v0.4.1)
+//! ASMIE - Assembly Inference Engine (v0.5.0)
 //!
 //! Zero-crate-dependency safe RAII Rust bindings linking directly against `libasmie`:
 //! - `#![no_std]`-compatible `ffi`, `nano` (`NanoModel`, `NanoContext`), and `frontier`
@@ -9,9 +9,23 @@
 
 #![cfg_attr(not(feature = "std"), no_std)]
 
+pub mod accel;
 pub mod ffi;
 pub mod frontier;
 pub mod nano;
+
+pub use accel::{
+    accel_backend_name, adaptive_kv_cfg_default, radix_cfg_default, repack_bytes_required,
+    repack_weights_into, sampler_apply_ext, sampler_ext_default, spec_tree_cfg_default,
+    turboquant_dot_nbits, turboquant_pack_nbits_into, turboquant_packed_bytes_nbits,
+    turboquant_unpack_nbits_into, AdaptiveKvConfig, RadixConfig, RadixStats, SamplerExt,
+    SpecTreeConfig,
+};
+#[cfg(feature = "std")]
+pub use accel::hosted::{
+    repack_weights, turboquant_pack_nbits, turboquant_unpack_nbits, GrammarCache, RadixCache,
+    TokIndex,
+};
 
 pub use frontier::{
     audio_mel_frames, audio_mel_spectrogram_into, audio_mel_spectrogram_pcm16_into,
@@ -553,6 +567,42 @@ mod hosted {
                 self.raw.flags |= ffi::ASMIE_CTX_FLAG_TURBOQUANT_KV;
             } else {
                 self.raw.flags &= !ffi::ASMIE_CTX_FLAG_TURBOQUANT_KV;
+            }
+            self
+        }
+
+        pub fn adaptive_turboquant(mut self, enabled: bool) -> Self {
+            if enabled {
+                self.raw.flags |= ffi::ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT;
+            } else {
+                self.raw.flags &= !ffi::ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT;
+            }
+            self
+        }
+
+        pub fn repack_weights(mut self, enabled: bool) -> Self {
+            if enabled {
+                self.raw.flags |= ffi::ASMIE_CTX_FLAG_REPACK_WEIGHTS;
+            } else {
+                self.raw.flags &= !ffi::ASMIE_CTX_FLAG_REPACK_WEIGHTS;
+            }
+            self
+        }
+
+        pub fn fast_tokenizer(mut self, enabled: bool) -> Self {
+            if enabled {
+                self.raw.flags |= ffi::ASMIE_CTX_FLAG_FAST_TOKENIZER;
+            } else {
+                self.raw.flags &= !ffi::ASMIE_CTX_FLAG_FAST_TOKENIZER;
+            }
+            self
+        }
+
+        pub fn flash_attn_v2(mut self, enabled: bool) -> Self {
+            if enabled {
+                self.raw.flags |= ffi::ASMIE_CTX_FLAG_FLASH_ATTN_V2;
+            } else {
+                self.raw.flags &= !ffi::ASMIE_CTX_FLAG_FLASH_ATTN_V2;
             }
             self
         }
@@ -1263,6 +1313,92 @@ mod hosted {
                 "asmie_eval_embedding",
             )?;
             Ok(logits)
+        }
+
+        pub fn set_tok_index(&mut self, idx: Option<&crate::TokIndex<'_>>) -> Result<(), Error> {
+            let p = idx.map_or(ptr::null(), crate::TokIndex::as_raw);
+            check_status(
+                unsafe { ffi::asmie_ctx_set_tok_index(self.raw.as_ptr(), p) },
+                "asmie_ctx_set_tok_index",
+            )
+        }
+
+        pub fn set_grammar_cache(
+            &mut self,
+            cache: Option<&crate::GrammarCache<'_>>,
+        ) -> Result<(), Error> {
+            let p = cache.map_or(ptr::null(), crate::GrammarCache::as_raw);
+            check_status(
+                unsafe { ffi::asmie_ctx_set_grammar_cache(self.raw.as_ptr(), p) },
+                "asmie_ctx_set_grammar_cache",
+            )
+        }
+
+        pub fn set_adaptive_kv(&mut self, cfg: Option<&crate::AdaptiveKvConfig>) -> Result<(), Error> {
+            let p = cfg.map_or(ptr::null(), |c| c as *const crate::AdaptiveKvConfig);
+            check_status(
+                unsafe { ffi::asmie_ctx_set_adaptive_kv(self.raw.as_ptr(), p) },
+                "asmie_ctx_set_adaptive_kv",
+            )
+        }
+
+        pub fn set_sampler_ext(&mut self, ext: Option<&crate::SamplerExt>) -> Result<(), Error> {
+            let p = ext.map_or(ptr::null(), |e| e as *const crate::SamplerExt);
+            check_status(
+                unsafe { ffi::asmie_ctx_set_sampler_ext(self.raw.as_ptr(), p) },
+                "asmie_ctx_set_sampler_ext",
+            )
+        }
+
+        pub fn generate_speculative_tree<F: FnMut(i32, &str) -> bool>(
+            &mut self,
+            prompt_tokens: &[i32],
+            max_new_tokens: u32,
+            tcfg: Option<&crate::SpecTreeConfig>,
+            params: &GenParams,
+            mut on_token: F,
+        ) -> Result<(String, crate::SpecStats), Error> {
+            let gp = params.raw_copy();
+            let mut collected = String::new();
+            let mut bridge = CallbackBridge {
+                cb: Some(&mut on_token),
+                collector: Some(&mut collected),
+                panic_payload: None,
+            };
+            let dummy: i32 = 0;
+            let p_ptr = if prompt_tokens.is_empty() {
+                &dummy as *const i32
+            } else {
+                prompt_tokens.as_ptr()
+            };
+            let tc_ptr = tcfg.map_or(ptr::null(), |c| c as *const crate::SpecTreeConfig);
+            let mut stats = crate::SpecStats::default();
+            let st = unsafe {
+                ffi::asmie_generate_speculative_tree(
+                    self.raw.as_ptr(),
+                    p_ptr,
+                    prompt_tokens.len(),
+                    max_new_tokens,
+                    tc_ptr,
+                    &gp.sampler,
+                    Some(token_trampoline::<F>),
+                    (&mut bridge as *mut CallbackBridge<'_, F>) as *mut c_void,
+                    &mut stats,
+                )
+            };
+            if let Some(payload) = bridge.panic_payload.take() {
+                panic::resume_unwind(payload);
+            }
+            check_status(st, "asmie_generate_speculative_tree")?;
+            Ok((collected, stats))
+        }
+
+        pub(crate) fn as_raw(&self) -> *const ffi::asmie_ctx_t {
+            self.raw.as_ptr() as *const ffi::asmie_ctx_t
+        }
+
+        pub(crate) fn as_raw_mut(&mut self) -> *mut ffi::asmie_ctx_t {
+            self.raw.as_ptr()
         }
     }
 

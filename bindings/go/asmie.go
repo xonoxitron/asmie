@@ -179,6 +179,7 @@ const (
 	ISAX86SSE2        uint64 = C.ASMIE_ISA_X86_SSE2
 	ISAX86AVX2        uint64 = C.ASMIE_ISA_X86_AVX2
 	ISAX86AVX512F     uint64 = C.ASMIE_ISA_X86_AVX512F
+	ISAX86AVXVNNI     uint64 = C.ASMIE_ISA_X86_AVX_VNNI
 	ISAARM64NEON      uint64 = C.ASMIE_ISA_ARM64_NEON
 	ISAARM64DotProd   uint64 = C.ASMIE_ISA_ARM64_DOTPROD
 	ISAARM64I8MM      uint64 = C.ASMIE_ISA_ARM64_I8MM
@@ -198,9 +199,13 @@ const (
 
 // Context behavior flags matching ASMIE_CTX_FLAG_*.
 const (
-	CtxFlagZeroizeOnFree uint32 = C.ASMIE_CTX_FLAG_ZEROIZE_ON_FREE
-	CtxFlagProfile       uint32 = C.ASMIE_CTX_FLAG_PROFILE
-	CtxFlagTurboQuantKV  uint32 = C.ASMIE_CTX_FLAG_TURBOQUANT_KV
+	CtxFlagZeroizeOnFree      uint32 = C.ASMIE_CTX_FLAG_ZEROIZE_ON_FREE
+	CtxFlagProfile            uint32 = C.ASMIE_CTX_FLAG_PROFILE
+	CtxFlagTurboQuantKV       uint32 = C.ASMIE_CTX_FLAG_TURBOQUANT_KV
+	CtxFlagAdaptiveTurboQuant uint32 = C.ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT
+	CtxFlagRepackWeights      uint32 = C.ASMIE_CTX_FLAG_REPACK_WEIGHTS
+	CtxFlagFastTokenizer      uint32 = C.ASMIE_CTX_FLAG_FAST_TOKENIZER
+	CtxFlagFlashAttnV2        uint32 = C.ASMIE_CTX_FLAG_FLASH_ATTN_V2
 )
 
 // Architecture, layer, and KV quantization constants (v0.4.0 frontier additions).
@@ -877,9 +882,13 @@ type ContextParams struct {
 	SpecDraftK     uint32
 	SpecDraftLayer uint32
 	SpecDraftModel *Model
-	ZeroizeOnFree  bool
-	Profile        bool
-	TurboQuantKV   bool
+	ZeroizeOnFree      bool
+	Profile            bool
+	TurboQuantKV       bool
+	AdaptiveTurboQuant bool
+	RepackWeights      bool
+	FastTokenizer      bool
+	FlashAttnV2        bool
 }
 
 func (p ContextParams) toC() C.asmie_ctx_params_t {
@@ -926,6 +935,18 @@ func (p ContextParams) toC() C.asmie_ctx_params_t {
 	}
 	if p.TurboQuantKV {
 		raw.flags |= C.ASMIE_CTX_FLAG_TURBOQUANT_KV
+	}
+	if p.AdaptiveTurboQuant {
+		raw.flags |= C.ASMIE_CTX_FLAG_ADAPTIVE_TURBOQUANT
+	}
+	if p.RepackWeights {
+		raw.flags |= C.ASMIE_CTX_FLAG_REPACK_WEIGHTS
+	}
+	if p.FastTokenizer {
+		raw.flags |= C.ASMIE_CTX_FLAG_FAST_TOKENIZER
+	}
+	if p.FlashAttnV2 {
+		raw.flags |= C.ASMIE_CTX_FLAG_FLASH_ATTN_V2
 	}
 	return raw
 }

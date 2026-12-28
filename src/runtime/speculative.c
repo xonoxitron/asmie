@@ -9,8 +9,57 @@
  */
 
 #include "../core/core_internal.h"
+#include "../accel/accel_internal.h"
 
 #define ASMIE_SPEC_MAX_DRAFT 16U
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+extern asmie_status_t asmie_v5_eval_batch_layers(asmie_ctx_t *ctx,
+                                                 const int32_t *tokens,
+                                                 const uint32_t *depths,
+                                                 const uint32_t *tree_mask,
+                                                 uint32_t n_tokens,
+                                                 uint32_t pos0);
+extern asmie_status_t asmie_v5_eval_lm_head_from_batch(asmie_ctx_t *ctx,
+                                                       uint32_t batch_idx,
+                                                       float **logits_out);
+
+static void spec_v5_pre_sample_hooks(const asmie_ctx_t *ctx,
+                                     asmie_sampler_state_t *sampler,
+                                     float *logits,
+                                     uint32_t vocab_size,
+                                     asmie_grammar_t **saved_grammar_out) {
+    asmie_v5_ctx_ext_t *v5 = asmie_ctx_get_v5_ext(ctx);
+    *saved_grammar_out = NULL;
+    if (!v5 || !sampler) {
+        return;
+    }
+    if (v5->has_sampler_ext != 0U) {
+        int32_t  lin_rec[256];
+        uint32_t rc = sampler->recent_count;
+        if (rc > 256U) rc = 256U;
+        if (rc > 0U && sampler->recent_tokens && sampler->cfg.repeat_last_n > 0U) {
+            uint32_t cap   = sampler->cfg.repeat_last_n;
+            uint32_t start = (sampler->recent_head + cap - rc) % cap;
+            uint32_t k;
+            for (k = 0U; k < rc; k++) {
+                lin_rec[k] = sampler->recent_tokens[(start + k) % cap];
+            }
+        }
+        (void)asmie_sampler_apply_ext(logits, vocab_size,
+                                      (rc > 0U) ? lin_rec : NULL, rc,
+                                      &v5->sampler_ext, &sampler->rng_state);
+    }
+    if (v5->grammar_cache != NULL && sampler->cfg.grammar != NULL &&
+        sampler->cfg.grammar->mode != ASMIE_GRAMMAR_NONE) {
+        if (asmie_grammar_filter_logits_fast(sampler->cfg.grammar, v5->grammar_cache,
+                                             logits, vocab_size) == ASMIE_OK) {
+            *saved_grammar_out   = sampler->cfg.grammar;
+            sampler->cfg.grammar = NULL;
+        }
+    }
+}
+#endif
 
 void asmie_spec_record_token(asmie_spec_state_t *spec, int32_t token_id) {
     if (!spec || !spec->history_tokens || spec->history_cap == 0U) {
@@ -406,14 +455,195 @@ asmie_status_t asmie_eval_speculative(asmie_ctx_t *ctx,
         return ASMIE_OK;
     }
 
-    /* Target verification loop:
-     * Feed [last_token @ pos, drafts[0] @ pos+1, ..., drafts[n_draft-1] @ pos+n_draft],
-     * verifying each draft token against exact target logits with instant stop + KV invariant! */
+    /* Target verification:
+     * Hosted builds verify [last_token, drafts[0..n_draft-1]] in ONE batched tiled-GEMM
+     * pass (reading weights ONCE!) with exact Leviathan rejection + O(1) KV rollback.
+     * Cortex-M / ring-wrap / SSM / DeltaNet fall back cleanly to the serial loop! */
     uint32_t n_out          = 0U;
     uint32_t n_accepted_drf = 0U;
     int32_t  cur_input      = last_token;
     uint32_t cur_pos        = pos;
     uint32_t i;
+
+#if !ASMIE_ARCH_ARM_CORTEX_M
+    {
+        int      want_bonus = ((n_draft + 1U) <= max_out) &&
+                              (ctx->kv.sink_len > 0U || (pos + n_draft) < ctx->kv.max_seq_len);
+        uint32_t n_eval     = want_bonus ? (n_draft + 1U) : n_draft;
+        int      can_batch  = (n_eval >= 2U) &&
+                              (ctx->kv.ssm_h_state == NULL) &&
+                              (ctx->deltanet_state == NULL) &&
+                              !(ctx->kv.sink_len > 0U &&
+                                ctx->kv.seq_len + n_eval > ctx->kv.max_seq_len) &&
+                              (ctx->kv.sink_len > 0U ||
+                               (pos + n_eval) <= ctx->kv.max_seq_len);
+
+        if (can_batch) {
+            int32_t eval_toks[ASMIE_SPEC_MAX_DRAFT + 1U];
+            eval_toks[0] = last_token;
+            for (i = 0U; i < n_draft; i++) {
+                eval_toks[i + 1U] = drafts[i];
+            }
+
+            float              stack_logits[8192];
+            float             *logits_mat   = NULL;
+            asmie_arena_mark_t arena_mark   = asmie_arena_mark(&ctx->workspace);
+            int                used_arena   = 0;
+            int                used_layers  = 0;
+            size_t             mat_elems    = (size_t)n_eval * (size_t)vocab_size;
+            asmie_status_t     bst          = ASMIE_ERR_UNSUPPORTED;
+
+            if (vocab_size > 0U && (size_t)n_eval <= ((~(size_t)0U) / sizeof(float)) / (size_t)vocab_size) {
+                if (mat_elems <= 8192U) {
+                    logits_mat = stack_logits;
+                    bst = asmie_eval_batch_all_logits(ctx, eval_toks, n_eval, pos, logits_mat);
+                } else if (asmie_arena_remaining(&ctx->workspace) >=
+                           mat_elems * sizeof(float) + 128U) {
+                    logits_mat = (float *)asmie_arena_alloc(&ctx->workspace,
+                                                            mat_elems * sizeof(float), 64U);
+                    if (logits_mat) {
+                        used_arena = 1;
+                        bst = asmie_eval_batch_all_logits(ctx, eval_toks, n_eval, pos, logits_mat);
+                    }
+                } else {
+                    bst = asmie_v5_eval_batch_layers(ctx, eval_toks, NULL, NULL, n_eval, pos);
+                    if (bst == ASMIE_OK) {
+                        used_layers = 1;
+                    }
+                }
+            }
+
+            if (bst == ASMIE_OK) {
+                uint32_t kv_keep = pos + 1U;
+                uint32_t last_row_used = 0U;
+                int      prof_on = ((ctx->params.flags & ASMIE_CTX_FLAG_PROFILE) != 0U) ? 1 : 0;
+
+                for (i = 0U; i < n_draft; i++) {
+                    float *t_logits = NULL;
+                    if (used_layers) {
+                        asmie_status_t lst = asmie_v5_eval_lm_head_from_batch(ctx, i, &t_logits);
+                        if (lst != ASMIE_OK) {
+                            if (used_arena) asmie_arena_rewind(&ctx->workspace, arena_mark);
+                            return lst;
+                        }
+                    } else {
+                        t_logits = logits_mat + (size_t)i * (size_t)vocab_size;
+                    }
+                    last_row_used = i;
+                    kv_keep = pos + i + 1U;
+
+                    int32_t emitted = 0;
+                    uint64_t s_ns0  = prof_on ? asmie_time_ns()     : 0U;
+                    uint64_t s_cyc0 = prof_on ? asmie_cycle_count() : 0U;
+                    asmie_grammar_t *saved_g = NULL;
+                    spec_v5_pre_sample_hooks(ctx, sampler, t_logits, vocab_size, &saved_g);
+                    int accepted = spec_verify_single(sampler, t_logits, vocab_size,
+                                                      &ctx->workspace, drafts[i], &emitted);
+                    if (saved_g && sampler) {
+                        sampler->cfg.grammar = saved_g;
+                    }
+                    if (prof_on) {
+                        uint64_t s_ns1  = asmie_time_ns();
+                        uint64_t s_cyc1 = asmie_cycle_count();
+                        ctx->op_profile.sample.calls++;
+                        if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+                        if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+                    }
+
+                    out_tokens[n_out++] = emitted;
+                    if (sampler) {
+                        asmie_sampler_record_token(sampler, emitted);
+                        if (sampler->cfg.grammar && sampler->cfg.grammar_tok &&
+                            sampler->cfg.grammar->mode != ASMIE_GRAMMAR_NONE) {
+                            (void)asmie_grammar_accept_token(sampler->cfg.grammar,
+                                                             sampler->cfg.grammar_tok,
+                                                             emitted);
+                        }
+                    }
+                    asmie_spec_record_token(&ctx->spec, emitted);
+
+                    if (!accepted) {
+                        break;
+                    }
+                    n_accepted_drf++;
+                }
+
+                if (n_accepted_drf == n_draft && want_bonus && n_out < max_out) {
+                    float *bonus_logits = NULL;
+                    if (used_layers) {
+                        asmie_status_t lst = asmie_v5_eval_lm_head_from_batch(ctx, n_draft, &bonus_logits);
+                        if (lst != ASMIE_OK) {
+                            if (used_arena) asmie_arena_rewind(&ctx->workspace, arena_mark);
+                            return lst;
+                        }
+                    } else {
+                        bonus_logits = logits_mat + (size_t)n_draft * (size_t)vocab_size;
+                    }
+                    last_row_used = n_draft;
+                    kv_keep = pos + n_draft + 1U;
+
+                    uint64_t s_ns0  = prof_on ? asmie_time_ns()     : 0U;
+                    uint64_t s_cyc0 = prof_on ? asmie_cycle_count() : 0U;
+                    asmie_grammar_t *saved_g = NULL;
+                    spec_v5_pre_sample_hooks(ctx, sampler, bonus_logits, vocab_size, &saved_g);
+                    int32_t bonus = sampler
+                                        ? asmie_sampler_sample(sampler, bonus_logits, vocab_size, &ctx->workspace)
+                                        : asmie_sampler_greedy(bonus_logits, vocab_size);
+                    if (saved_g && sampler) {
+                        sampler->cfg.grammar = saved_g;
+                        if (sampler->cfg.grammar_tok &&
+                            sampler->cfg.grammar->mode != ASMIE_GRAMMAR_NONE) {
+                            (void)asmie_grammar_accept_token(sampler->cfg.grammar,
+                                                             sampler->cfg.grammar_tok,
+                                                             bonus);
+                        }
+                    }
+                    if (prof_on) {
+                        uint64_t s_ns1  = asmie_time_ns();
+                        uint64_t s_cyc1 = asmie_cycle_count();
+                        ctx->op_profile.sample.calls++;
+                        if (s_ns1  >= s_ns0)  ctx->op_profile.sample.ns     += (s_ns1  - s_ns0);
+                        if (s_cyc1 >= s_cyc0) ctx->op_profile.sample.cycles += (s_cyc1 - s_cyc0);
+                    }
+                    out_tokens[n_out++] = bonus;
+                    asmie_spec_record_token(&ctx->spec, bonus);
+                }
+
+                /* O(1) KV rollback discarding all rejected/unused speculative slots! */
+                if (kv_keep < ctx->kv.seq_len) {
+                    (void)asmie_kv_rollback(&ctx->kv, kv_keep);
+                }
+                if (!used_layers && logits_mat && ctx->logits) {
+                    asmie_fs_memcpy(ctx->logits,
+                                    logits_mat + (size_t)last_row_used * (size_t)vocab_size,
+                                    (size_t)vocab_size * sizeof(float));
+                }
+                if ((ctx->params.flags & ASMIE_CTX_FLAG_ZEROIZE_ON_FREE) != 0U) {
+                    if (logits_mat == stack_logits) {
+                        asmie_secure_zero(stack_logits, mat_elems * sizeof(float));
+                    } else if (used_arena && logits_mat) {
+                        asmie_secure_zero(logits_mat, mat_elems * sizeof(float));
+                    }
+                }
+                if (used_arena) {
+                    asmie_arena_rewind(&ctx->workspace, arena_mark);
+                }
+
+                ctx->spec.total_drafted  += (uint64_t)n_draft;
+                ctx->spec.total_accepted += (uint64_t)n_accepted_drf;
+                ctx->spec.total_steps++;
+                ctx->perf.spec_drafted    = ctx->spec.total_drafted;
+                ctx->perf.spec_accepted   = ctx->spec.total_accepted;
+
+                *n_accepted_out = n_out;
+                return ASMIE_OK;
+            }
+            if (used_arena) {
+                asmie_arena_rewind(&ctx->workspace, arena_mark);
+            }
+        }
+    }
+#endif
 
     for (i = 0U; i < n_draft; i++) {
         float *t_logits = NULL;

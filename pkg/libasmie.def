@@ -1,0 +1,184 @@
+LIBRARY asmie
+EXPORTS
+    ; ---- ASMIE_0.1 (asmie_platform.h) ----
+    asmie_cpu_detect_isa
+    asmie_cpu_get_info
+    asmie_isa_name
+    asmie_status_str
+    asmie_io_from_memory
+    asmie_io_open_file
+    asmie_io_open_mmap
+    asmie_io_close
+    asmie_threadpool_create
+    asmie_threadpool_destroy
+    asmie_threadpool_num_threads
+    asmie_parallel_for
+    asmie_time_ns
+    asmie_cycle_count
+
+    ; ---- ASMIE_0.1 (asmie_arena.h) ----
+    asmie_arena_init
+    asmie_arena_alloc
+    asmie_arena_calloc
+    asmie_arena_mark
+    asmie_arena_rewind
+    asmie_arena_reset
+    asmie_liveness_plan
+    asmie_liveness_verify
+
+    ; ---- ASMIE_0.1 (asmie_types.h) ----
+    asmie_dtype_info
+    asmie_dtype_name
+    asmie_dtype_row_bytes
+
+    ; ---- ASMIE_0.1 (asmie_kernels.h) ----
+    asmie_kernels_init
+    asmie_kernels_init_portable
+    asmie_kernels_register_x86_64
+    asmie_kernels_register_aarch64
+    asmie_kernels_register_arm_mcu
+    asmie_kernels_register_riscv
+    asmie_kernels_register_wasm
+
+    ; ---- ASMIE_0.1 (asmie_model.h) ----
+    asmie_tokenize
+    asmie_detokenize
+    asmie_model_free
+    asmie_sampler_default_config
+    asmie_sampler_init
+    asmie_sampler_greedy
+    asmie_sampler_sample
+    asmie_ctx_default_params
+    asmie_ctx_estimate_memory
+    asmie_ctx_init_static
+    asmie_ctx_create
+    asmie_ctx_destroy
+    asmie_ctx_deinit
+    asmie_ctx_reset_kv
+    asmie_eval_token
+    asmie_eval_batch
+    asmie_eval_speculative
+
+    ; ---- ASMIE_0.1 (asmie_formats.h) ----
+    asmie_load_default_options
+    asmie_format_probe
+    asmie_format_name
+    asmie_model_load_io
+    asmie_model_load_file
+    asmie_native_export_file
+    asmie_load_native
+    asmie_load_gguf
+    asmie_load_safetensors
+    asmie_load_onnx
+    asmie_load_llama2c
+
+    ; ---- ASMIE_0.1 (asmie.h) ----
+    asmie_gen_default_params
+    asmie_generate_tokens
+    asmie_generate_text
+
+    ; ---- ASMIE_0.2 ----
+    asmie_cpu_check_isa
+    asmie_secure_zero
+    asmie_ct_memeq
+    asmie_sha256
+    asmie_hmac_sha256
+    asmie_io_sha256
+    asmie_sha256_hex
+    asmie_sandbox_lock
+    asmie_kernels_init_checked
+    asmie_grammar_init_json
+    asmie_grammar_init_enum
+    asmie_grammar_reset
+    asmie_grammar_filter_logits
+    asmie_grammar_accept_token
+    asmie_ctx_zeroize
+    asmie_ctx_get_profile
+    asmie_ctx_reset_profile
+
+    ; ---- ASMIE_0.3 ----
+    asmie_ctx_get_embedding
+    asmie_nano_sram_required
+    asmie_nano_model_init
+    asmie_nano_ctx_init
+    asmie_nano_ctx_reset
+    asmie_nano_ctx_zeroize
+    asmie_nano_forward
+    asmie_nano_argmax
+    asmie_nano_sample
+    asmie_nano_build_demo_blob
+    asmie_nano_backend_name
+
+    ; ---- ASMIE_0.4 ----
+    asmie_fwht_f32
+    asmie_turboquant_packed_bytes
+    asmie_turboquant_pack_3bit
+    asmie_turboquant_dot_3bit
+    asmie_turboquant_unpack_3bit
+    asmie_quantize_row_mxfp4
+    asmie_dequantize_row_mxfp4
+    asmie_vec_dot_mxfp4_f32
+    asmie_gemv_mxfp4_f32
+    asmie_deltanet_step_f32
+    asmie_lora_init
+    asmie_lora_export_file
+    asmie_lora_load_file
+    asmie_lora_free
+    asmie_ctx_attach_lora
+    asmie_ctx_detach_lora
+    asmie_ctx_prefix_size
+    asmie_ctx_prefix_save
+    asmie_ctx_prefix_restore
+    asmie_generate_speculative_ngram
+    asmie_eval_embedding
+    asmie_frontier_backend_name
+    asmie_audio_mel_frames
+    asmie_audio_mel_spectrogram
+    asmie_audio_mel_spectrogram_pcm16
+    asmie_vision_patch_embed
+    asmie_linear_project_f32
+
+    ; ---- ASMIE_0.5 (asmie_accel.h) ----
+    asmie_tok_index_estimate_bytes
+    asmie_tok_index_init_static
+    asmie_tok_index_create
+    asmie_tok_index_destroy
+    asmie_tokenize_indexed
+    asmie_detokenize_batch
+    asmie_ctx_set_tok_index
+    asmie_grammar_cache_estimate_bytes
+    asmie_grammar_cache_init_static
+    asmie_grammar_cache_create
+    asmie_grammar_cache_create_spec
+    asmie_grammar_cache_destroy
+    asmie_grammar_cache_save_file
+    asmie_grammar_cache_load_file
+    asmie_grammar_filter_logits_fast
+    asmie_grammar_ff_tokens
+    asmie_ctx_set_grammar_cache
+    asmie_radix_cfg_default
+    asmie_radix_cache_create
+    asmie_radix_cache_destroy
+    asmie_radix_cache_clear
+    asmie_radix_cache_insert
+    asmie_radix_cache_longest_match
+    asmie_radix_cache_restore
+    asmie_radix_cache_stats
+    asmie_spec_tree_cfg_default
+    asmie_generate_speculative_tree
+    asmie_adaptive_kv_cfg_default
+    asmie_ctx_set_adaptive_kv
+    asmie_turboquant_packed_bytes_nbits
+    asmie_turboquant_pack_nbits
+    asmie_turboquant_dot_nbits
+    asmie_turboquant_unpack_nbits
+    asmie_sampler_ext_default
+    asmie_sampler_apply_ext
+    asmie_ctx_set_sampler_ext
+    asmie_repack_bytes_required
+    asmie_repack_weights
+    asmie_gemv_repacked
+    asmie_gemm_tiled_mxfp4_f32
+    asmie_gemm_tiled_q4_k_q8_k
+    asmie_flash_attn_v2_f32
+    asmie_accel_backend_name

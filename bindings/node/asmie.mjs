@@ -1,7 +1,7 @@
 /**
- * ASMIE - Assembly Inference Engine (v0.4.1)
+ * ASMIE - Assembly Inference Engine (v0.5.0)
  * bindings/node/asmie.mjs - Zero-Dependency Node.js / Bun / Deno ESM SDK,
- * Frontier Primitives & WASM SIMD128 Bridge
+ * v0.5.0 Acceleration / Benchmark Bridge & WASM SIMD128 Kernels
  *
  * Strictly zero external npm dependencies (100% standard Node/Web built-ins):
  *   1. Typed async CLI bridge over `asmie-cli --json` (hostFeatures, info, verifyModel,
@@ -25,7 +25,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-export const VERSION = "0.4.1";
+export const VERSION = "0.5.0";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -195,6 +195,12 @@ function buildCommonCliArgs(options, args) {
   if (options.noFused) {
     args.push("--no-fused");
   }
+  if (options.repack) {
+    args.push("--repack");
+  }
+  if (options.adaptiveKv) {
+    args.push("--adaptive-kv");
+  }
 }
 
 function buildGenerateCliArgs(options, jsonModeFlag) {
@@ -236,6 +242,18 @@ function buildGenerateCliArgs(options, jsonModeFlag) {
   }
   if (options.specNgram) {
     args.push("--spec-ngram");
+  }
+  if (options.specTree) {
+    args.push("--spec-tree");
+  }
+  if (options.dryMult !== undefined && options.dryMult !== null) {
+    args.push("--dry-mult", String(options.dryMult));
+  }
+  if (options.xtcProb !== undefined && options.xtcProb !== null) {
+    args.push("--xtc-prob", String(options.xtcProb));
+  }
+  if (options.topNsigma !== undefined && options.topNsigma !== null) {
+    args.push("--top-nsigma", String(options.topNsigma));
   }
   if (options.draftModel) {
     args.push("--draft-model", String(options.draftModel));
@@ -630,6 +648,29 @@ export class AsmieClient {
   async evalEmbedding(options) {
     return this.embed(options);
   }
+
+  async bench(options = {}) {
+    const args = ["bench", "--json"];
+    if (options.suite) {
+      args.push("--suite", String(options.suite));
+    }
+    if (options.quick) {
+      args.push("--quick");
+    }
+    if (options.runs !== undefined && options.runs !== null) {
+      args.push("--runs", String(options.runs));
+    }
+    if (options.threads !== undefined && options.threads !== null) {
+      args.push("--threads", String(options.threads));
+    }
+    if (options.isa) {
+      args.push("--isa", String(options.isa));
+    }
+    if (options.model) {
+      args.push("--model", String(options.model));
+    }
+    return this._execJson(args, options);
+  }
 }
 
 const defaultClient = new AsmieClient();
@@ -684,6 +725,24 @@ export function specNgram(options) {
 
 export function lora(options) {
   return defaultClient.lora(options);
+}
+
+export function bench(options) {
+  return defaultClient.bench(options);
+}
+
+/** v0.5.0 Adaptive TurboQuant packed byte count for bits in {2,3,4} + optional 1-bit QJL residual. */
+export function turboquantPackedBytesNBits(d, bits = 3, flags = 0) {
+  const dim = Number(d);
+  const b = Number(bits);
+  if (!Number.isInteger(dim) || dim <= 0 || (b !== 2 && b !== 3 && b !== 4)) {
+    return 0;
+  }
+  let total = 2 + Math.floor((dim * b + 7) / 8);
+  if ((Number(flags) & 1) !== 0) {
+    total += 2 + Math.floor((dim + 7) / 8);
+  }
+  return total;
 }
 
 /* ============================================================================

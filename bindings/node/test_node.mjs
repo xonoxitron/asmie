@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ASMIE - Assembly Inference Engine (v0.4.1)
+ * ASMIE - Assembly Inference Engine (v0.5.0)
  * bindings/node/test_node.mjs - Zero-Dependency Live Verification Suite (Node.js + Bun)
  *
  * Run on Node.js: node bindings/node/test_node.mjs
@@ -41,6 +41,7 @@ import {
   turboquantDot3Bit,
   turboquantPack3Bit,
   turboquantPackedBytes,
+  turboquantPackedBytesNBits,
   turboquantUnpack3Bit,
   vecDotMxfp4F32,
   visionPatchEmbed,
@@ -698,6 +699,15 @@ async function runTests() {
       });
       assert.equal(loraRes.lora_attached, true);
       assert.equal(loraRes.tokens_generated, 8);
+    });
+
+    await check("v0.5.0 accel helpers (Adaptive TQ nbits sizing & bench() bridge)", async () => {
+      assert.equal(turboquantPackedBytesNBits(128, 2, 0), 34);
+      assert.equal(turboquantPackedBytesNBits(128, 3, 0), 50);
+      assert.equal(turboquantPackedBytesNBits(128, 4, 0), 66);
+      assert.equal(turboquantPackedBytesNBits(128, 3, 1), 68);
+      assert.equal(turboquantPackedBytesNBits(128, 5, 0), 0);
+      assert.equal(typeof client.bench, "function");
     });
 
     console.log(`\n[DONE] ASMIE Node/Bun SDK (${runtimeLabel}): ${passed} test suites PASSED!`);

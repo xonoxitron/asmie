@@ -19,6 +19,7 @@
 #include "asmie_formats.h"
 #include "asmie_nano.h"
 #include "asmie_frontier.h"
+#include "asmie_accel.h"
 #include "asmie_multimodal.h"
 
 ASMIE_EXTERN_C_BEGIN
