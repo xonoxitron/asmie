@@ -1558,6 +1558,8 @@ ASMIE_L(\lbl\()_k2_set):
     A512_GF32_ZERO_PAIR 13, \mr, zmm26, zmm27
 
     xor         rbp, rbp                    /* k0 = 0, 24, 48, ... */
+    cmp         dword ptr [rsp + 3304], 0
+    je          ASMIE_L(\lbl\()_kdone)
 ASMIE_ALIGN_LOOP
 ASMIE_L(\lbl\()_kblk):
     mov         ebx, dword ptr [rsp + 3304]
@@ -1594,8 +1596,8 @@ ASMIE_L(\lbl\()_pack_k):
     lea         r11, [rbp + rbx]            /* k_end = k0 + kc */
 ASMIE_ALIGN_LOOP
 ASMIE_L(\lbl\()_fma):
-    vmovups     zmm28, zmmword ptr [r8 +  0]
-    vmovups     zmm29, zmmword ptr [r8 + 64]
+    vmovups     zmm28 {k1}{z}, zmmword ptr [r8 +  0]
+    vmovups     zmm29 {k2}{z}, zmmword ptr [r8 + 64]
     A512_GF32_FMA_PAIR  0, \mr, zmm0,  zmm1
     A512_GF32_FMA_PAIR  1, \mr, zmm2,  zmm3
     A512_GF32_FMA_PAIR  2, \mr, zmm4,  zmm5
@@ -1620,6 +1622,7 @@ ASMIE_L(\lbl\()_fma):
     cmp         rbp, rax
     jb          ASMIE_L(\lbl\()_kblk)
 
+ASMIE_L(\lbl\()_kdone):
     /* Store or accumulate mr x nr tile via masked k1/k2 ZMM stores! */
     test        dword ptr [rsp + 3308], 1
     jnz         ASMIE_L(\lbl\()_acc)
@@ -1672,11 +1675,14 @@ ASMIE_FUNC_HIDDEN asmie_gemm_tiled_f32_avx512
     jz          ASMIE_L(a512_gf32_done)
     mov         dword ptr [rsp + 3300], eax
     mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_K]
-    test        eax, eax
-    jz          ASMIE_L(a512_gf32_done)
     mov         dword ptr [rsp + 3304], eax
-    mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS]
-    mov         dword ptr [rsp + 3308], eax
+    mov         r8d, dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS]
+    mov         dword ptr [rsp + 3308], r8d
+    test        eax, eax
+    jnz         ASMIE_L(a512_gf32_k_ok)
+    test        r8d, 1
+    jnz         ASMIE_L(a512_gf32_done)     /* k == 0 && ACCUM -> no-op */
+ASMIE_L(a512_gf32_k_ok):
 
     mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDA]
     mov         qword ptr [rsp + 3312], rax
@@ -1886,9 +1892,12 @@ ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q8_0_q8_0_avx512_vnni
     mov         qword ptr [rsp + 168], rax
     mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_K]
     shr         eax, 5
-    test        eax, eax
-    jz          ASMIE_L(a512_gq8_done)
     mov         qword ptr [rsp + 176], rax
+    test        eax, eax
+    jnz         ASMIE_L(a512_gq8_k_ok)
+    test        dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS], 1
+    jnz         ASMIE_L(a512_gq8_done)      /* k == 0 && ACCUM -> no-op */
+ASMIE_L(a512_gq8_k_ok):
 
     mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDA]
     mov         qword ptr [rsp + 184], rax
@@ -2075,9 +2084,12 @@ ASMIE_FUNC_HIDDEN asmie_gemm_tiled_q4_0_q8_0_avx512_vnni
     mov         qword ptr [rsp + 168], rax
     mov         eax, dword ptr [rcx + ASMIE_OFF_GEMM_K]
     shr         eax, 5
-    test        eax, eax
-    jz          ASMIE_L(a512_gq4_done)
     mov         qword ptr [rsp + 176], rax
+    test        eax, eax
+    jnz         ASMIE_L(a512_gq4_k_ok)
+    test        dword ptr [rcx + ASMIE_OFF_GEMM_FLAGS], 1
+    jnz         ASMIE_L(a512_gq4_done)      /* k == 0 && ACCUM -> no-op */
+ASMIE_L(a512_gq4_k_ok):
 
     mov         rax, qword ptr [rcx + ASMIE_OFF_GEMM_LDA]
     mov         qword ptr [rsp + 184], rax

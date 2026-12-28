@@ -2661,6 +2661,9 @@ class AsmieContext:
         turboquant_kv: bool = False,
         adaptive_turboquant: bool = False,
         repack_weights: bool = False,
+        fast_tokenizer: bool = False,
+        flash_attn_v2: bool = False,
+        flags: int = 0,
         speculative: Union[int, str] = SPEC_NONE,
         spec_draft_k: int = 4,
         spec_exit_layer: int = 0,
@@ -2682,7 +2685,7 @@ class AsmieContext:
         params.isa_force_mask = int(isa_force_mask)
         params.enable_fused_ops = 1 if enable_fused_ops else 0
         params.stream_buf_bytes = int(stream_buf_bytes)
-        ctx_flags = 0
+        ctx_flags = int(flags)
         if zeroize_on_free:
             ctx_flags |= CTX_FLAG_ZEROIZE_ON_FREE
         if profile:
@@ -2693,6 +2696,10 @@ class AsmieContext:
             ctx_flags |= CTX_FLAG_ADAPTIVE_TURBOQUANT | CTX_FLAG_TURBOQUANT_KV
         if repack_weights:
             ctx_flags |= CTX_FLAG_REPACK_WEIGHTS
+        if fast_tokenizer:
+            ctx_flags |= CTX_FLAG_FAST_TOKENIZER
+        if flash_attn_v2:
+            ctx_flags |= CTX_FLAG_FLASH_ATTN_V2
         params.flags = ctx_flags
         params.spec.mode = _resolve_spec(speculative)
         params.spec.draft_k = int(spec_draft_k)
@@ -3154,7 +3161,16 @@ class AsmieContext:
         max_tokens: int = 64,
         cfg: Optional["SpecTreeConfig"] = None,
         temperature: float = 0.0,
+        top_k: int = 40,
+        top_p: float = 0.95,
+        min_p: float = 0.0,
+        repeat_penalty: float = 1.0,
+        freq_penalty: float = 0.0,
+        presence_penalty: float = 0.0,
+        repeat_last_n: int = 64,
         seed: int = 42,
+        grammar: Optional[AsmieGrammar] = None,
+        json_mode: bool = False,
         on_token: Optional[Callable[[int, str], Optional[bool]]] = None,
     ) -> Tuple[List[int], SpecStats]:
         self._ensure_open()
@@ -3184,10 +3200,24 @@ class AsmieContext:
                 cb_error.append(exc)
                 return 1
 
+        active_grammar = grammar
+        if active_grammar is None and json_mode:
+            active_grammar = AsmieGrammar.json(lib=self._lib)
+
         tcfg = cfg.to_c() if cfg is not None else self._lib.asmie_spec_tree_cfg_default()
         gp = self._lib.asmie_gen_default_params()
         gp.sampler.temperature = float(temperature)
+        gp.sampler.top_k = int(top_k)
+        gp.sampler.top_p = float(top_p)
+        gp.sampler.min_p = float(min_p)
+        gp.sampler.repeat_penalty = float(repeat_penalty)
+        gp.sampler.freq_penalty = float(freq_penalty)
+        gp.sampler.presence_penalty = float(presence_penalty)
+        gp.sampler.repeat_last_n = int(repeat_last_n)
         gp.sampler.seed = int(seed)
+        if active_grammar is not None:
+            gp.sampler.grammar = ctypes.pointer(active_grammar._grammar)
+            gp.sampler.grammar_tok = ctypes.pointer(self._model._model.tokenizer)
         c_stats = _CAsmieSpecStats()
         st = self._lib.asmie_generate_speculative_tree(
             self._ctx_ptr,

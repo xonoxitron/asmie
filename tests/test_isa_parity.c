@@ -1498,7 +1498,7 @@ static int win64_run_xmm_canary_probe(win64_kernel_probe_fn fn, void *ctx) {
      * XMM6..XMM15 into `observed`, then restore original caller XMM6..XMM15.
      */
     uint64_t saved[20];
-    __extension__ __asm__ __volatile__(
+    __asm__ __volatile__(
         "movups %%xmm6,    0(%[sv])\n\t"
         "movups %%xmm7,   16(%[sv])\n\t"
         "movups %%xmm8,   32(%[sv])\n\t"
@@ -1519,10 +1519,10 @@ static int win64_run_xmm_canary_probe(win64_kernel_probe_fn fn, void *ctx) {
         "movups 112(%[ex]), %%xmm13\n\t"
         "movups 128(%[ex]), %%xmm14\n\t"
         "movups 144(%[ex]), %%xmm15\n\t"
-        "subq $40, %%rsp\n\t"
+        "subq $32, %%rsp\n\t"
         "movq %[arg], %%rcx\n\t"
         "call *%[fn]\n\t"
-        "addq $40, %%rsp\n\t"
+        "addq $32, %%rsp\n\t"
         "movups %%xmm6,    0(%[ob])\n\t"
         "movups %%xmm7,   16(%[ob])\n\t"
         "movups %%xmm8,   32(%[ob])\n\t"

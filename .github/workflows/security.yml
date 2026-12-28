@@ -134,6 +134,7 @@ jobs:
       - name: Enforce explicit 0-malloc decode hot-path gate (-Wl,--wrap=malloc/calloc/realloc/free)
         run: |
           set -euo pipefail
+          mkdir -p build/native/tests
           gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -DASMIE_WRAP_MALLOC \
             -Iinclude -Itests tests/test_zero_malloc_hotpath.c build/native/libasmie.a \
             -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free \
