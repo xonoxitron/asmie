@@ -74,7 +74,7 @@ ASMIE uses the **Swiss Architectural Silicon** brand system: disciplined neutral
 ### GitHub "About" Description (232 characters, strictly <= 350 chars)
 
 ```text
-💠 Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.39x OpenBLAS).
+⚡ Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.39x OpenBLAS).
 ```
 
 ### Exact 20 High-Intent GitHub Topics
@@ -106,7 +106,7 @@ Apply these exact 20 topics in **Repository Settings -> Topics** (GitHub's maxim
 
 ```bash
 gh repo edit xonoxitron/asmie \
-  --description "💠 Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.39x OpenBLAS)." \
+  --description "⚡ Pure hand-tuned Assembly LLM inference engine with zero dependencies. Runs GGUF, ONNX, SafeTensors, MXFP4, Gated DeltaNet, TurboQuant KV & BitNet 1.58-bit from 2.9 KB Flash / 1.5 KB SRAM MCUs to 671B+ MoE servers (2.39x OpenBLAS)." \
   --add-topic llm --add-topic inference-engine --add-topic assembly \
   --add-topic gguf --add-topic onnx --add-topic safetensors \
   --add-topic bitnet --add-topic quantization --add-topic simd \
