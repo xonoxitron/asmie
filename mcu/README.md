@@ -1,8 +1,8 @@
 # ASMIE Bare-Metal Microcontroller (MCU) & ASMIE-NANO Firmware
 
-> **Zero OS. Zero libc. Zero `malloc`. Real multi-layer Transformer LLM inference straight out of Flash XIP across two bare-metal tiers (`ASMIE v0.4.0`, verified `0 B` `.text` and SRAM regression across all 6 ELFs):**
-> - **ASMIE-NANO (Zero-Float Integer Engine, `v0.4.0`)**: **`2,896-2,956 B` (`< 3 KB`) Flash `.text`**, **`1,528 B` (`< 2 KB`) total SRAM**, **`0 B` `libgcc`**, **`0` floats**, **`2,416 B` XIP `ASMN` model**, live-verified bit-exact (`hash=0x3031887E`) across QEMU **Cortex-M0+ (`microbit`)**, **8 KB SRAM Cortex-M3 (`lm3s811evb`)**, **Cortex-M4 DSP (`mps2-an386`)**, and x86-64 host simulation!
-> - **ASMIE Full-Float MCU Engine (`v0.4.0`)**: **`19,304 B` (`18.85 KB`) Cortex-M4F** / **`24,388 B` (`23.82 KB`) Cortex-M0+** Flash `.text`, **`14,576 B` (`< 16 KB`) total SRAM**, **`42,480 B` XIP `.asmie` v1 model** with StreamingLLM sink-ring INT8 KV cache, live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4, Cortex-M4F, and 16 KB SRAM BBC `microbit`!
+> **Zero OS. Zero libc. Zero `malloc`. Real multi-layer Transformer LLM inference straight out of Flash XIP across two bare-metal tiers (`ASMIE v0.5.0`, verified `0 B` `.text` and SRAM regression across all 6 ELFs):**
+> - **ASMIE-NANO (Zero-Float Integer Engine, `v0.5.0`)**: **`2,896-2,956 B` (`< 3 KB`) Flash `.text`**, **`1,528 B` (`< 2 KB`) total SRAM**, **`0 B` `libgcc`**, **`0` floats**, **`2,416 B` XIP `ASMN` model**, live-verified bit-exact (`hash=0x3031887E`) across QEMU **Cortex-M0+ (`microbit`)**, **8 KB SRAM Cortex-M3 (`lm3s811evb`)**, **Cortex-M4 DSP (`mps2-an386`)**, and x86-64 host simulation!
+> - **ASMIE Full-Float MCU Engine (`v0.5.0`)**: **`19,304 B` (`18.85 KB`) Cortex-M4F** / **`24,388 B` (`23.82 KB`) Cortex-M0+** Flash `.text`, **`14,576 B` (`< 16 KB`) total SRAM**, **`42,480 B` XIP `.asmie` v1 model** with StreamingLLM sink-ring INT8 KV cache, live-verified bit-exact (`hash=0x055A04D5`) on QEMU Cortex-M4, Cortex-M4F, and 16 KB SRAM BBC `microbit`!
 
 ---
 

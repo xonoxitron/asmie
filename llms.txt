@@ -50,13 +50,13 @@
 Part of Matteo Pisani's (`@xonoxitron`) Unified 8-Pillar Cybersecurity Suite (`⚡ ASMIE` is Pillar 0A). Every repository runs 100% standalone on Day 1; `ASMIE`, `BORESIGHT`, and `METAMORPH` operate strictly outside the deterministic zero-LLM Rust security TCB (`IRONFORGE`, `CAISSON`, `CAPLOCK`, `BULKHEAD`, `SHEARWALL`):
 
 - Pillar 0A: ⚡ [xonoxitron/asmie](https://github.com/xonoxitron/asmie) (`v0.5.0`, MIT) *(this repository)*: Bare-metal Assembly/C99 LLM inference engine (`2.9 KB` Nano-MCU to `671B+` MoE, `ASMIE_0.5` SOTA CPU acceleration, explicit `0`-malloc hot-path gate, `2.69x` OpenBLAS, OpenAI/Ollama sidecar, MCP `2025-06-18`, SHA-256/HMAC receipts, Linux sandbox, 6 zero-dep SDKs).
-- Pillar 0B: 🎯 [xonoxitron/boresight](https://github.com/xonoxitron/boresight) (`v0.6.0`, MIT): Offline threat intelligence, int8 vector search & SARIF/SBOM/OCSF enricher powered natively by `ASMIE`.
-- Pillar 0C: 💀 [xonoxitron/metamorph](https://github.com/xonoxitron/metamorph) (`v3.2.0`, Apache-2.0): Autonomous zero-day research & PoV factory consuming air-gapped local models via `ASMIE` (`:11434`) & prior-art exports from `BORESIGHT`.
-- Pillar 1: 🔥 [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge) (`v0.4.0`, Apache-2.0): Pre-deploy build, TR39/MCP `context.lock`, Datalog `SBM/v1` & ProofLock foundry (`BuildTrustBundle/v1`).
-- Pillar 2: 🏗️ [xonoxitron/caisson](https://github.com/xonoxitron/caisson) (`v0.1.1`, Apache-2.0): Watertight LangSec parser & Wasm sandbox foundry (`.bee` shields & C7 zero-import WASI declassifiers).
-- Pillar 3: 🔐 [xonoxitron/caplock](https://github.com/xonoxitron/caplock) (`v0.4.0`, Apache-2.0): Cross-OS L7 Biscuit capability proxy, `FIDES` `(C,I)` taint & keyless LLM/MCP broker wrapping `ASMIE`/`BORESIGHT`.
-- Pillar 4: ⚓ [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead) (`v0.4.0`, Apache-2.0): Linux eBPF CO-RE flight recorder, Dinic min-cut containment, RAM-KEV & EU CRA forensics.
-- Pillar 5: 🧱 [xonoxitron/shearwall](https://github.com/xonoxitron/shearwall) (`v0.1.0`, Apache-2.0): Silicon-to-Supercluster dynamic hardening engine, live probe & 55-regulation compliance oracle.
+- Pillar 0B: 🎯 [xonoxitron/boresight](https://github.com/xonoxitron/boresight) (`v0.7.0`, MIT): Offline threat intelligence, int8 vector search & SARIF/SBOM/OCSF enricher powered natively by `ASMIE`.
+- Pillar 0C: 💀 [xonoxitron/metamorph](https://github.com/xonoxitron/metamorph) (`v3.4.0`, Apache-2.0): Autonomous zero-day research & PoV factory consuming air-gapped local models via `ASMIE` (`:11434`) & prior-art exports from `BORESIGHT`.
+- Pillar 1: 🔥 [xonoxitron/ironforge](https://github.com/xonoxitron/ironforge) (`v0.5.0`, Apache-2.0): Pre-deploy build, TR39/MCP `context.lock`, Datalog `SBM/v1` & ProofLock foundry (`BuildTrustBundle/v1`).
+- Pillar 2: 🏗️ [xonoxitron/caisson](https://github.com/xonoxitron/caisson) (`v0.2.0`, Apache-2.0): Watertight LangSec parser & Wasm sandbox foundry (`.bee` shields & C7 zero-import WASI declassifiers).
+- Pillar 3: 🔐 [xonoxitron/caplock](https://github.com/xonoxitron/caplock) (`v0.5.0`, Apache-2.0): Cross-OS L7 Biscuit capability proxy, `FIDES` `(C,I)` taint & keyless LLM/MCP broker wrapping `ASMIE`/`BORESIGHT`.
+- Pillar 4: ⚓ [xonoxitron/bulkhead](https://github.com/xonoxitron/bulkhead) (`v0.5.0`, Apache-2.0): Linux eBPF CO-RE flight recorder, Dinic min-cut containment, RAM-KEV & EU CRA forensics.
+- Pillar 5: 🧱 [xonoxitron/shearwall](https://github.com/xonoxitron/shearwall) (`v0.2.0`, Apache-2.0): Silicon-to-Supercluster dynamic hardening engine, live probe & 55-regulation compliance oracle.
 - Playbooks: [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) - 6 copy-paste-ready architectures combining all 8 pillars or subsets.
 
 ## CLI Machine Contract (`asmie-cli`)

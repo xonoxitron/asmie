@@ -716,13 +716,13 @@ asmie/
 | Pillar | Repository | Emoji | Tag / Release | Role |
 | :---: | :--- | :---: | :---: | :--- |
 | `0A` | [**`ASMIE`**](https://github.com/xonoxitron/asmie) *(this repository)* | `⚡` | `v0.5.0` | Bare-metal Assembly/C99 LLM inference engine (2.9 KB MCU to 671B MoE, `2.69x` OpenBLAS, `ASMIE_0.5` accel, explicit `0`-malloc gate) |
-| `0B` | [`BORESIGHT`](https://github.com/xonoxitron/boresight) | `🎯` | `v0.6.0` | Offline threat intelligence, int8 vector search & SARIF/SBOM/OCSF enricher powered natively by `ASMIE` |
-| `0C` | [`METAMORPH`](https://github.com/xonoxitron/metamorph) | `💀` | `v3.2.0` | Autonomous zero-day research & PoV factory consuming air-gapped local `ASMIE` (`:11434`) & `BORESIGHT` prior-art |
-| `1` | [`IRONFORGE`](https://github.com/xonoxitron/ironforge) | `🔥` | `v0.4.0` | Pre-deploy build, TR39/MCP `context.lock`, Datalog `SBM/v1` & ProofLock foundry (`BuildTrustBundle/v1`) |
-| `2` | [`CAISSON`](https://github.com/xonoxitron/caisson) | `🏗️` | `v0.1.1` | Watertight LangSec parser & Wasm sandbox foundry (`.bee` shields & C7 zero-import WASI declassifiers) |
-| `3` | [`CAPLOCK`](https://github.com/xonoxitron/caplock) | `🔐` | `v0.4.0` | Cross-OS L7 Biscuit capability proxy, `FIDES` `(C,I)` taint & keyless LLM/MCP broker wrapping `ASMIE`/`BORESIGHT` |
-| `4` | [`BULKHEAD`](https://github.com/xonoxitron/bulkhead) | `⚓` | `v0.4.0` | Linux eBPF CO-RE flight recorder, Dinic min-cut containment, RAM-KEV & EU CRA forensics |
-| `5` | [`SHEARWALL`](https://github.com/xonoxitron/shearwall) | `🧱` | `v0.1.0` | Silicon-to-Supercluster dynamic hardening engine, live probe & 55-regulation compliance oracle |
+| `0B` | [`BORESIGHT`](https://github.com/xonoxitron/boresight) | `🎯` | `v0.7.0` | Offline threat intelligence, int8 vector search & SARIF/SBOM/OCSF enricher powered natively by `ASMIE` |
+| `0C` | [`METAMORPH`](https://github.com/xonoxitron/metamorph) | `💀` | `v3.4.0` | Autonomous zero-day research & PoV factory consuming air-gapped local `ASMIE` (`:11434`) & `BORESIGHT` prior-art |
+| `1` | [`IRONFORGE`](https://github.com/xonoxitron/ironforge) | `🔥` | `v0.5.0` | Pre-deploy build, TR39/MCP `context.lock`, Datalog `SBM/v1` & ProofLock foundry (`BuildTrustBundle/v1`) |
+| `2` | [`CAISSON`](https://github.com/xonoxitron/caisson) | `🏗️` | `v0.2.0` | Watertight LangSec parser & Wasm sandbox foundry (`.bee` shields & C7 zero-import WASI declassifiers) |
+| `3` | [`CAPLOCK`](https://github.com/xonoxitron/caplock) | `🔐` | `v0.5.0` | Cross-OS L7 Biscuit capability proxy, `FIDES` `(C,I)` taint & keyless LLM/MCP broker wrapping `ASMIE`/`BORESIGHT` |
+| `4` | [`BULKHEAD`](https://github.com/xonoxitron/bulkhead) | `⚓` | `v0.5.0` | Linux eBPF CO-RE flight recorder, Dinic min-cut containment, RAM-KEV & EU CRA forensics |
+| `5` | [`SHEARWALL`](https://github.com/xonoxitron/shearwall) | `🧱` | `v0.2.0` | Silicon-to-Supercluster dynamic hardening engine, live probe & 55-regulation compliance oracle |
 
 > **Ready-to-Run Cross-Repo Configurations:** See the [8-Pillar Dream Team Synergy Playbooks](https://github.com/xonoxitron/shearwall/blob/main/docs/DREAM_TEAM_PLAYBOOKS.md) for 6 copy-paste-ready recipes combining all 8 pillars or high-ROI subsets (AI/MCP workstations, Tier 0 MCU shipping, Red-Team pipelines, K8s/Frontier GPU farms, and continuous compliance loops).
 
@@ -731,15 +731,15 @@ Related standalone companion projects by [`@xonoxitron`](https://github.com/xono
 ```mermaid
 flowchart TB
     AS["⚡ ASMIE (v0.5.0, MIT) - Bare-Metal Local AI Substrate (2.9KB MCU to 671B MoE, ASMIE_0.5 Accel, 0-Malloc Gate, OpenAI/Ollama Sidecar, MCP 2025-06-18, SHA-256 Receipts, Sandbox)"]
-    BS["🎯 BORESIGHT (v0.6.0, MIT) - Offline Threat Intel & Enricher (15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM/OCSF)"]
-    MM["💀 METAMORPH (v3.2.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory (9-Stage Differential Loop, CVE 5.1, Agent-Trap Bypass)"]
+    BS["🎯 BORESIGHT (v0.7.0, MIT) - Offline Threat Intel & Enricher (15.3K H1, 6.3K CVEs/KEV, 11 Feeds, SARIF/SBOM/OCSF)"]
+    MM["💀 METAMORPH (v3.4.0, Apache-2.0) - Autonomous Zero-Day Research & PoV Factory (9-Stage Differential Loop, CVE 5.1, Agent-Trap Bypass)"]
 
     subgraph DEF["Deterministic Zero-LLM Security Planes (0 Runtime LLMs in Any Blocking Path)"]
-        IF["🔥 IRONFORGE (v0.4.0, Apache-2.0) - Pre-Deploy Build & Merge Control Plane (context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1)"]
-        CS["🏗️ CAISSON (v0.1.1, Apache-2.0) - Watertight LangSec Foundry (.bee Shields & C7 Zero-Import WASI Declassifiers)"]
-        CL["🔐 CAPLOCK (v0.4.0, Apache-2.0) - L7 Capability, FIDES (C,I) Taint & Keyless LLM/MCP Broker (<50ms Epoch Kill)"]
-        BH["⚓ BULKHEAD (v0.4.0, Apache-2.0) - Linux eBPF CO-RE, Airlock Min-Cut, RAM-KEV & EU CRA Forensics"]
-        SW["🧱 SHEARWALL (v0.1.0, Apache-2.0) - Silicon-to-Supercluster Dynamic Hardening, Live Probe & 55-Reg Compliance"]
+        IF["🔥 IRONFORGE (v0.5.0, Apache-2.0) - Pre-Deploy Build & Merge Control Plane (context.lock, N-PR Datalog Ledger, ProofLock, BuildTrustBundle/v1)"]
+        CS["🏗️ CAISSON (v0.2.0, Apache-2.0) - Watertight LangSec Foundry (.bee Shields & C7 Zero-Import WASI Declassifiers)"]
+        CL["🔐 CAPLOCK (v0.5.0, Apache-2.0) - L7 Capability, FIDES (C,I) Taint & Keyless LLM/MCP Broker (<50ms Epoch Kill)"]
+        BH["⚓ BULKHEAD (v0.5.0, Apache-2.0) - Linux eBPF CO-RE, Airlock Min-Cut, RAM-KEV & EU CRA Forensics"]
+        SW["🧱 SHEARWALL (v0.2.0, Apache-2.0) - Silicon-to-Supercluster Dynamic Hardening, Live Probe & 55-Reg Compliance"]
     end
 
     AS -->|"Embedded libasmie Submodule (ASPX Prefix, LoRA, Sandbox)"| BS

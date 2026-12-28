@@ -6,9 +6,9 @@
 
 | Version | Supported | Notes |
 | :--- | :---: | :--- |
-| `0.4.x` / `main` | Yes | Active flagship release (`v0.4.1`); full CI + Security & Hardening Gate (`ASMIE_0.1..0.4`, 114 symbols) |
-| `0.3.x` | Security fixes | Superseded by `0.4.1` (100% ABI-compatible via chained `ASMIE_0.1..0.4`) |
-| `0.1.x` - `0.2.x` | End of life | Upgrade to `0.4.1` (frozen `ASMIE_0.1` / `ASMIE_0.2` ABI preserved) |
+| `0.5.x` / `main` | Yes | Active flagship release (`v0.5.0`); full CI + Security & Hardening Gate (`ASMIE_0.1..0.5`, 161 declared / 157 live symbols, explicit `0`-malloc gate) |
+| `0.4.x` | Security fixes | Previous release (`v0.4.1`; 100% ABI-compatible via chained `ASMIE_0.1..0.5`) |
+| `0.1.x` - `0.3.x` | End of life | Upgrade to `0.5.0` (frozen `ASMIE_0.1..0.3` ABI preserved) |
 
 ---
 
@@ -34,7 +34,7 @@ Hosted Linux/macOS/Windows builds enforce defense-in-depth binary hardening whil
 - **Non-Executable Stack (`GNU_STACK RW`)**: Every assembly unit emits `.section .note.GNU-stack,"",%progbits` via `ASMIE_FILE_FOOTER`, paired with `-Wl,-z,noexecstack`.
 - **Full RELRO + Immediate Binding + PIE**: Hosted Linux `libasmie.so.0` (`SONAME = libasmie.so.0`), `asmie-cli`, and C/C++ examples link with `-Wl,-z,relro,-z,now,-z,noexecstack`, `-fPIE -pie`, and **zero `TEXTREL`**.
 - **Stack Canaries & Fortification**: Hosted builds enable `-fstack-protector-strong` and `-D_FORTIFY_SOURCE=2` (at `-O2`/`-O3`).
-- **Chained Versioned Dynamic Export Surface**: Hosted builds compile with `-fvisibility=hidden` and internal assembly microkernels use `ASMIE_FUNC_HIDDEN` (`.hidden` on ELF, `.private_extern` on Mach-O), paired with chained ELF version tags `ASMIE_0.1` -> `ASMIE_0.2` -> `ASMIE_0.3` -> `ASMIE_0.4` in `pkg/libasmie.map` exporting strictly **114** public `ASMIE_API` `asmie_*` symbols (`0` leaks).
+- **Chained Versioned Dynamic Export Surface**: Hosted builds compile with `-fvisibility=hidden` and internal assembly microkernels use `ASMIE_FUNC_HIDDEN` (`.hidden` on ELF, `.private_extern` on Mach-O), paired with chained ELF version tags `ASMIE_0.1` -> `ASMIE_0.2` -> `ASMIE_0.3` -> `ASMIE_0.4` -> `ASMIE_0.5` in `pkg/libasmie.map` exporting strictly **161** declared (`157` live hosted) public `ASMIE_API` `asmie_*` symbols (`0` leaks).
 
 ### 4. CLI, OpenAI/Ollama Sidecar, HTTP/SSE Server, Downloader & Stdio MCP Server Countermeasures (`src/cli/`, `examples/`, `tools/`)
 - **CLI Caps & Machine Exit Codes**: `asmie-cli` enforces strict exit codes (`0` ok, `1` runtime/verify error, `2` usage error), caps `--max-tokens`, `--threads`, `--ring-cap`, and prompt length, and supports clean `SIGINT` cancellation during streaming.
@@ -51,9 +51,9 @@ Hosted Linux/macOS/Windows builds enforce defense-in-depth binary hardening whil
 Every push, PR, and weekly scheduled run executes:
 - **Pinned Node-24 Supply Chain**: All GitHub Actions across `ci.yml`, `security.yml`, and `release.yml` are pinned to immutable 40-char commit SHAs (enforced by `scripts/check_version_parity.py`), with SLSA build provenance attestations (`actions/attest-build-provenance`) and `SHA256SUMS.txt` on tagged releases.
 - **Static Analysis**: GCC `-fanalyzer` ultra-strict warning wall, `cppcheck`, `shellcheck`, and `ruff`.
-- **Sanitizers, Differential Lockstep & Fuzzers**: Full ASan + UBSan + LSan suite across all 8 C test suites (`tests/test_fuzz_security.c`, `tests/test_diff_fuzz.c`, `tests/test_isa_parity.c`, `tests/test_nano.c`, `tests/test_frontier.c`) and ThreadSanitizer (TSan) concurrency race suite.
-- **Valgrind Memcheck**: Full instruction-level memory checking across x86-64 assembly microkernels, runtime, format loaders, Nano, frontier, fuzzers, parity tests, CLI, and security-critical examples (`http_server`, `mcp_server`, `structured_json`, frontier & multimodal examples).
-- **ELF CFI & Hardening Gate**: Automated `readelf -n/-lW/-dW/-h` and `nm -D` verification asserting `IBT`/`SHSTK`, `GNU_RELRO`, `BIND_NOW`, `GNU_STACK RW`, `0 TEXTREL`, `PIE`, and chained `ASMIE_0.1..0.4` zero-leak symbol exports (`114` symbols).
+- **Sanitizers, Differential Lockstep & Fuzzers**: Full ASan + UBSan + LSan suite across all 10 C test suites (`tests/test_accel.c`, `tests/test_zero_malloc.c`, `tests/test_fuzz_security.c`, `tests/test_diff_fuzz.c`, `tests/test_isa_parity.c`, `tests/test_nano.c`, `tests/test_frontier.c`) and ThreadSanitizer (TSan) concurrency race suite.
+- **Valgrind Memcheck**: Full instruction-level memory checking across x86-64 assembly microkernels, runtime, format loaders, Nano, frontier, accel, fuzzers, parity tests, CLI, and security-critical examples (`http_server`, `mcp_server`, `structured_json`, frontier & multimodal examples).
+- **ELF CFI & Hardening Gate**: Automated `readelf -n/-lW/-dW/-h` and `nm -D` verification asserting `IBT`/`SHSTK`, `GNU_RELRO`, `BIND_NOW`, `GNU_STACK RW`, `0 TEXTREL`, `PIE`, and chained `ASMIE_0.1..0.5` zero-leak symbol exports (`161` declared / `157` live symbols).
 
 ---
 

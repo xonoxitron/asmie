@@ -14,7 +14,7 @@ A clear and concise description of the bug.
 
 Please paste the output of `asmie-cli --info` (if available) or fill in manually:
 
-- **ASMIE Version / Commit**: (e.g., `v0.4.1` / `git rev-parse --short HEAD`)
+- **ASMIE Version / Commit**: (e.g., `v0.5.0` / `git rev-parse --short HEAD`)
 - **OS & Kernel**: (e.g., Ubuntu 24.04 x86_64, macOS 15 arm64, Windows 11 x64, STM32F4 bare-metal)
 - **CPU / MCU & Active ISA**: (e.g., Intel AVX2+FMA, Apple M3 NEON+DotProd, Cortex-M4F, RV64GC+RVV)
 - **Compiler & Version**: (e.g., `gcc 13.3.0`, `clang 18`, `arm-none-eabi-gcc 13.2.1`, `MSVC 19.40`)

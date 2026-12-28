@@ -171,19 +171,19 @@ Verified via `make -C mcu clean all size verify-isa verify-qemu run-sim && make 
 
 ## 7. Hardware-Normalized Roofline & Ecosystem Comparison
 
-Rather than extrapolating unverified throughput claims across mismatched hardware, the table below compares ASMIE `v0.4.0`'s **measured physical roofline efficiency and footprint** against architectural characteristics of widely deployed CPU/edge inference engines:
+Rather than extrapolating unverified throughput claims across mismatched hardware, the table below compares ASMIE `v0.5.0`'s **measured physical roofline efficiency and footprint** against architectural characteristics of widely deployed CPU/edge inference engines:
 
-| Dimension | **ASMIE `v0.4.0` (Verified)** | `llama.cpp` | `bitnet.cpp` | `ONNX Runtime` | `ExecuTorch` | `TFLM` (Micro) | `llama2.c` |
+| Dimension | **ASMIE `v0.5.0` (Verified)** | `llama.cpp` | `bitnet.cpp` | `ONNX Runtime` | `ExecuTorch` | `TFLM` (Micro) | `llama2.c` |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Core Language / Kernels** | ISO C99 + Hand-Written `.S` ASM (6 ISAs) | C/C++17 + intrinsics | C++17 + LUT intrinsics | C++17 + MLAS | C++17 + portable/XNNPACK | C++17 + CMSIS-NN | Single-file C |
 | **External Dependencies** | **0** (core, CLI, 28 examples, 6 SDKs) | C++ stdlib (+ optional BLAS) | C++ stdlib + Python build | Protobuf, Eigen, Abseil, etc. | FlatBuffers, PyTorch export | FlatBuffers + CMSIS-NN | `libc`/`libm` |
 | **Measured DRAM Roofline Saturation** | **93-143% STREAM** (`F32/Q8/Q4/K-quants/TQ1_58`) | High (DRAM-bound on CPU) | High (LUT-bound on ternary) | Moderate-High (FP32/INT8) | Moderate (mobile focus) | MCU SRAM-bound | Low (scalar FP32) |
-| **Measured Peak FMA Compute Saturation** | **84.0% 1T** (`64.19 GF` vs `76.4 GF` peak; **1.61x-2.39x** vs OpenBLAS) | High (via GGML/BLAS) | Specialized (ternary only) | High (via MLAS/OpenBLAS) | Moderate-High | Low (int8 conv focus) | Low (~1-2% scalar) |
-| **Host Shared Library / CLI Size** | **`533 KB` `.so` / `550 KB` CLI** | ~4-15 MB+ | ~5-12 MB+ | ~30-150 MB+ | ~1-10 MB+ | N/A (embedded lib) | ~50 KB (toy F32 only) |
-| **Cold-Start Process Latency** | **`1.68 ms`** (`min 1.54 ms`) | ~15-50 ms | ~20-80 ms | ~80-300 ms | ~20-100 ms | Instant (bare metal) | ~2 ms |
-| **Minimum Bare-Metal Flash / SRAM** | **`2,896 B` Flash / `1,528 B` SRAM** (`ASMIE-NANO`, 0 `malloc`) | Not MCU-capable | Not MCU-capable | Not MCU-capable | ~50-200 KB+ | ~20-50 KB+ Flash | Not MCU-capable |
+| **Measured Peak FMA Compute Saturation** | **79.9% 1T** (`63.70 GF` vs peak; **1.38x-2.69x** vs OpenBLAS, **`212.50 GF/s` 6T**) | High (via GGML/BLAS) | Specialized (ternary only) | High (via MLAS/OpenBLAS) | Moderate-High | Low (int8 conv focus) | Low (~1-2% scalar) |
+| **Host Shared Library / CLI Size** | **`895 KB` `.so` / `969 KB` CLI** | ~4-15 MB+ | ~5-12 MB+ | ~30-150 MB+ | ~1-10 MB+ | N/A (embedded lib) | ~50 KB (toy F32 only) |
+| **Cold-Start Process Latency** | **`1.78 ms`** (`min 1.72 ms`) | ~15-50 ms | ~20-80 ms | ~80-300 ms | ~20-100 ms | Instant (bare metal) | ~2 ms |
+| **Minimum Bare-Metal Flash / SRAM** | **`2,896 B` Flash / `1,528 B` SRAM** (`ASMIE-NANO`, `+0 B` lock, 0 `malloc`) | Not MCU-capable | Not MCU-capable | Not MCU-capable | ~50-200 KB+ | ~20-50 KB+ Flash | Not MCU-capable |
 | **Model Formats (Zero-Dep Native)** | **5** (`.asmie`, GGUF v2/v3, SafeTensors, ONNX, llama2.c) + `ASMN` + `.asml` | GGUF only | GGUF (ternary) | ONNX only | `.pte` only | `.tflite` only | `.bin` only |
-| **2026 Frontier Built-In** | **TurboQuant 3-bit KV (`10.24x`), OCP `MXFP4`, Gated DeltaNet, `.asml` LoRA, `ASPX` Prefix, Audio Mel + SigLIP Vision** | Partial (`MXFP4`, LoRA, KV Q4) | Ternary only | Static graph only | Mobile graphs | TinyML CNNs | Dense LLaMA FP32 |
+| **2026 Frontier Built-In** | **Adaptive 2/3/4-bit TurboQuant+QJL KV (`10.24x-12.8x`), OCP `MXFP4`, Gated DeltaNet (`52.19 GF/s`), `.asml` LoRA, `ASPX` Prefix (`7.49x` TTFT), XGrammar (`339x`), Audio Mel + SigLIP Vision** | Partial (`MXFP4`, LoRA, KV Q4) | Ternary only | Static graph only | Mobile graphs | TinyML CNNs | Dense LLaMA FP32 |
 | **Scale Range (Single Codebase)** | **8 KB Cortex-M3 MCU -> 671B+ Streaming MoE** | Desktop / Server | Desktop / Server | Desktop / Server | Mobile / Edge | MCU only | Micro / Small |
 
 ---

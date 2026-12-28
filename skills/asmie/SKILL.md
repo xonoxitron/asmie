@@ -1,9 +1,9 @@
 ---
 name: asmie
-description: Build, pick models, prove roofline performance, serve, verify, benchmark, and integrate ASMIE (Assembly Inference Engine v0.4.1) via asmie-up, its agent-native --json CLI (TurboQuant 3-bit KV, hot-swap .asml LoRA, ASPX Radix Prefix, --spec-ngram, OCP MXFP4, Gated DeltaNet, offline Whisper Mel + SigLIP vision), OpenAI+Ollama sidecar, stdio MCP 2025-06-18 server, <3 KB Nano-MCU engine, 6 zero-dep SDKs, SHA-256 receipts, and Linux sandbox.
+description: Build, pick models, prove roofline performance, serve, verify, benchmark, and integrate ASMIE (Assembly Inference Engine v0.5.0) via asmie-up, its agent-native --json CLI (ASMIE_0.5 SOTA CPU accel, 0-malloc hot-path gate, Adaptive TurboQuant KV, hot-swap .asml LoRA, ASPX Radix Prefix, --spec-ngram/--spec-tree, OCP MXFP4, Gated DeltaNet, offline Whisper Mel + SigLIP vision), OpenAI+Ollama sidecar, stdio MCP 2025-06-18 server, <3 KB Nano-MCU engine, 6 zero-dep SDKs, SHA-256 receipts, and Linux sandbox.
 ---
 
-# ASMIE: Agent Skill Reference (`v0.4.1`)
+# ASMIE: Agent Skill Reference (`v0.5.0`)
 
 Use this skill when picking models, building, proving hardware rooflines, invoking, serving, automating, benchmarking, or embedding **ASMIE (Assembly Inference Engine)** in AI agent pipelines, CI/CD gates, edge multimodal/IoT deployments, or bare-metal microcontroller targets.
 
